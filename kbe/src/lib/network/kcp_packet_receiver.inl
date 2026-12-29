@@ -18,13 +18,6 @@ You should have received a copy of the GNU Lesser General Public License
 along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-<<<<<<<< HEAD:kbe/src/server/cellapp/space.inl
-
-namespace KBEngine { 
-
-
-}
-========
 namespace KBEngine {
 namespace Network
 {
@@ -32,4 +25,3 @@ namespace Network
 
 }
 }
->>>>>>>> master:kbe/src/lib/network/kcp_packet_receiver.inl
