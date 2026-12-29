@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_DB_INTERFACE_H
 #define KBE_DB_INTERFACE_H
@@ -7,6 +25,7 @@
 #include "common/singleton.h"
 #include "helper/debug_helper.h"
 #include "db_interface/entity_table.h"
+#include "db_interface/db_transaction_result.h"
 #include "server/serverconfig.h"
 
 namespace KBEngine { 
@@ -42,6 +61,8 @@ public:
 		memset(db_ip_, 0, sizeof(db_ip_));
 		memset(db_username_, 0, sizeof(db_username_));
 		memset(db_password_, 0, sizeof(db_password_));
+		memset(db_authSource_, 0, sizeof(db_authSource_));
+		memset(db_replicaSet_, 0, sizeof(db_replicaSet_));
 		memset(db_name_, 0, sizeof(db_name_));
 		strncpy(name_, name, MAX_NAME - 1);
 		int dbIndex = g_kbeSrvConfig.dbInterfaceName2dbInterfaceIndex(this->name());
@@ -83,30 +104,20 @@ public:
 	/**
 		查询表
 	*/
-	virtual bool query(const char* cmd, uint32 size, bool printlog = true, MemoryStream * result = NULL) = 0;
-	bool query(const char* cmd, size_t size, bool printlog = true, MemoryStream * result = NULL)
-	{
-		KBE_ASSERT(size <= std::numeric_limits<uint32>::max());
-		return query(cmd, static_cast<uint32>(size), printlog, result);
-	}
+	virtual bool query(const char* cmd, size_t size, bool printlog = true, MemoryStream * result = NULL) = 0;
 	virtual bool query(const std::string& cmd, bool printlog = true, MemoryStream * result = NULL)
 	{
 		return query(cmd.c_str(), cmd.size(), printlog, result);
 	}
 
-	/**
-		Check whether executeRawDatabaseCommand can run on this database interface.
-	*/
+	// 该检查只保护脚本直接提交的原始命令，内部参数化持久化语句不经过此策略。
+	// This check protects only script-submitted raw commands; internal parameterized persistence statements bypass this policy.
 	bool checkRawDatabaseCommandAllowed(const std::string& command, std::string& error) const;
 
 	/**
 		返回这个接口的名称
 	*/
 	const char* name() const { return name_; }
-
-	/**
-		返回数据库类型，executeRawDatabaseCommand的安全检查会按这个类型读取黑名单。
-	*/
 	const char* dbType() const { return db_type_; }
 
 	/**
@@ -148,8 +159,11 @@ public:
 		锁住接口操作
 	*/
 	virtual bool lock() = 0;
-	virtual bool unlock() = 0;
-	virtual bool rollback() { return true; }
+	virtual DBTransactionResult unlock() = 0;
+	virtual bool rollback() = 0;
+	// PostgreSQL 等数据库可以保留事务化 DDL；不允许事务内执行索引命令的后端应覆盖此能力。
+	// Databases such as PostgreSQL retain transactional DDL; backends that forbid index commands in transactions override this capability.
+	virtual bool supportsTransactionalSchemaSynchronization() const { return true; }
 
 	/**
 		处理异常
@@ -161,11 +175,6 @@ public:
 	*/
 	virtual const std::string& lastquery() const{ return lastquery_; }
 
-	/**
-		获得自增起始id
-	*/
-	virtual  const char* getAutoIncrementInit() const { return NULL; }
-
 protected:
 	char name_[MAX_BUF];									// 数据库接口的名称
 	char db_type_[MAX_BUF];									// 数据库的类别
@@ -173,14 +182,16 @@ protected:
 	char db_ip_[MAX_IP];									// 数据库的ip地址
 	char db_username_[MAX_BUF];								// 数据库的用户名
 	char db_password_[MAX_BUF * 10];						// 数据库的密码
+	// MongoDB 的独立认证数据库；其他数据库适配层忽略该字段。
+	// Separate MongoDB authentication database; other database adapters ignore this field.
+	char db_authSource_[MAX_BUF];
+	// MongoDB 副本集发现名称；其他数据库适配层忽略该字段。
+	// MongoDB replica-set discovery name; other database adapters ignore this field.
+	char db_replicaSet_[MAX_BUF];
 	char db_name_[MAX_BUF];									// 数据库名
 	uint16 db_numConnections_;								// 数据库最大连接
 	std::string lastquery_;									// 最后一次查询描述
 	uint16 dbIndex_;										// 对应的数据库接口索引
-	bool db_mysql_ssl_;									// 是否使用mysql ssl连接
-	std::string db_mysql_caPath_; // mysql CA证书路径
-	std::string db_mysql_clientCertPath_; // mysql客户端证书路径
-	std::string db_mysql_clientKeyPath_; // mysql客户端私钥路径
 };
 
 /*

@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 namespace KBEngine { 
@@ -100,10 +118,15 @@ INLINE ENGINE_COMPONENT_INFO& ServerConfig::getComponent(COMPONENT_TYPE componen
 //-------------------------------------------------------------------------------------	
 INLINE int16 ServerConfig::gameUpdateHertz(void) const { return gameUpdateHertz_;}
 
-
-//-------------------------------------------------------------------------------------	
+//-------------------------------------------------------------------------------------
 INLINE float ServerConfig::asyncioRepeatOffset(void) const { return asyncioRepeatOffset_; }
 
+//-------------------------------------------------------------------------------------
+INLINE bool ServerConfig::performanceProbesEnabled(void) const { return performanceProbesEnabled_; }
+
+// 管理协议统一使用共享 token，避免 Python、Profiler、生命周期和集群控制裸奔。
+// Management protocols share one token so Python, profiling, lifecycle, and cluster controls are not exposed unauthenticated.
+INLINE const std::string& ServerConfig::managementAdminToken(void) const { return managementAdminToken_; }
 
 //-------------------------------------------------------------------------------------	
 INLINE std::string ServerConfig::interfacesAddress(void) const { return interfacesAddress_; }
@@ -111,7 +134,7 @@ INLINE int32 ServerConfig::interfacesPortMin(void) const { return interfacesPort
 INLINE int32 ServerConfig::interfacesPortMax(void) const { return interfacesPort_max_; }
 
 //-------------------------------------------------------------------------------------	
-INLINE std::vector< Network::Address > ServerConfig::interfacesAddrs(void) const { return interfacesAddrs_;}
+INLINE std::vector< Network::Address > ServerConfig::interfacesAddrs(void) const { return interfacesAddrs_; }
 
 //-------------------------------------------------------------------------------------	
 INLINE DBInterfaceInfo* ServerConfig::dbInterface(const std::string& name)

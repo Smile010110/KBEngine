@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "bundle.h"
@@ -13,20 +31,11 @@
 #endif
 
 #include "common/blowfish.h"
-#include <limits>
 
 
 namespace KBEngine { 
 namespace Network
 {
-namespace
-{
-inline int toIntSize(size_t v)
-{
-	KBE_ASSERT(v <= static_cast<size_t>(std::numeric_limits<int>::max()));
-	return static_cast<int>(v);
-}
-}
 
 //-------------------------------------------------------------------------------------
 static ObjectPool<Bundle> _g_objPool("Bundle");
@@ -401,7 +410,7 @@ void Bundle::finiMessage(bool isSend)
 
 //-------------------------------------------------------------------------------------
 void Bundle::debugCurrentMessages(MessageID currMsgID, const Network::MessageHandler* pCurrMsgHandler,
-	Network::Packet* pCurrPacket, Network::Bundle::Packets& packets, Network::MessageLength1 currMsgLength,
+	Network::Packet* pCurrPacket, Network::Bundle::Packets& packets, size_t currMsgLength,
 	Network::Channel* pChannel)
 {
 	if (currMsgID == 0)
@@ -422,7 +431,7 @@ void Bundle::debugCurrentMessages(MessageID currMsgID, const Network::MessageHan
 	if (currMsgLength >= MemoryStream::MAX_SIZE)
 	{
 		DebugHelper::getSingleton().set_errorcolor();
-		printf("%s", fmt::format("ERROR: Bundle::debugCurrentMessages(): is too big, size=%d\n", currMsgLength).c_str());
+		printf("%s", fmt::format("ERROR: Bundle::debugCurrentMessages(): is too big, size={}\n", currMsgLength).c_str());
 		DebugHelper::getSingleton().set_normalcolor();
 		
 		return;
@@ -430,19 +439,20 @@ void Bundle::debugCurrentMessages(MessageID currMsgID, const Network::MessageHan
 
 	MemoryStream* pMemoryStream = MemoryStream::createPoolObject(OBJECTPOOL_POINT);
 	
-	// 通过消息长度找到消息头，然后将消息内容输出
-	int msglen = currMsgLength;
+	// 包位置和长度均使用size_t，从消息协议长度扩展后再计算可避免64位平台上的窄化。
+	// Packet positions and lengths use size_t; widening the protocol length before arithmetic avoids narrowing on 64-bit platforms.
+	size_t msglen = static_cast<size_t>(currMsgLength);
 	if(pCurrPacket)
 	{
 		// 如果当前消息所有内容都在当前包中，直接输出内容即可
-		msglen -= toIntSize(pCurrPacket->length());
-		if(msglen <= 0)
+		if(pCurrPacket->length() >= msglen)
 		{
 			pMemoryStream->append(pCurrPacket->data() + pCurrPacket->wpos() - currMsgLength, currMsgLength);
 		}
 		else
 		{
-			int idx = 0;
+			msglen -= pCurrPacket->length();
+			size_t idx = 0;
 
 			Network::Bundle::Packets::reverse_iterator packiter = packets.rbegin();
 			for (; packiter != packets.rend(); ++packiter)
@@ -456,9 +466,9 @@ void Bundle::debugCurrentMessages(MessageID currMsgID, const Network::MessageHan
 					continue;
 
 				// 如果所有内容都在包中
-				if(toIntSize(pPacket->length()) >= msglen)
+				if(pPacket->length() >= msglen)
 				{
-					int wpos = toIntSize(pPacket->length()) - msglen;
+					size_t wpos = pPacket->length() - msglen;
 					pMemoryStream->append(pPacket->data() + wpos, msglen);
 					
 					for(size_t i = packets.size() - idx; i < packets.size(); ++i)
@@ -479,7 +489,7 @@ void Bundle::debugCurrentMessages(MessageID currMsgID, const Network::MessageHan
 				}
 				else
 				{
-					msglen -= toIntSize(pPacket->length());
+					msglen -= pPacket->length();
 				}
 			}
 		}
@@ -494,11 +504,8 @@ void Bundle::debugCurrentMessages(MessageID currMsgID, const Network::MessageHan
 
 	KBE_ASSERT(currMsgLength == pMemoryStream->length());
 	
-#pragma warning(push)
-#pragma warning(disable:4267)
-	TRACE_MESSAGE_PACKET(false, pMemoryStream, pCurrMsgHandler, toIntSize(pMemoryStream->length()),
+	TRACE_MESSAGE_PACKET(false, pMemoryStream, pCurrMsgHandler, pMemoryStream->length(),
 		(pChannel != NULL ? pChannel->c_str() : "None"), false);
-#pragma warning(pop)
 					
 	MemoryStream::reclaimPoolObject(pMemoryStream);
 }
@@ -506,33 +513,38 @@ void Bundle::debugCurrentMessages(MessageID currMsgID, const Network::MessageHan
 //-------------------------------------------------------------------------------------
 bool Bundle::revokeMessage(int32 size)
 {
+	// 先保留负数输入的失败语义，再将已验证的长度扩展到包位置所用的size_t。
+	// Preserve failure semantics for negative input, then widen the validated length to the size_t used by packet positions.
+	const bool validSize = size >= 0;
+	size_t remaining = size > 0 ? static_cast<size_t>(size) : 0;
+
 	if(pCurrPacket_)
 	{
-		if(size >= (int32)pCurrPacket_->wpos())
+		if(remaining >= pCurrPacket_->wpos())
 		{
-			size -= toIntSize(pCurrPacket_->wpos());
+			remaining -= pCurrPacket_->wpos();
 			RECLAIM_PACKET(isTCPPacket_, pCurrPacket_);
 			pCurrPacket_ = NULL;
 		}
 		else
 		{
-			pCurrPacket_->wpos(toIntSize(pCurrPacket_->wpos() - size));
-			size = 0;
+			pCurrPacket_->wpos(pCurrPacket_->wpos() - remaining);
+			remaining = 0;
 		}
 	}
 	
-	while(size > 0 && packets_.size() > 0)
+	while(remaining > 0 && packets_.size() > 0)
 	{
 		Network::Packet* pPacket = packets_.back();
-		if(pPacket->wpos() > (size_t)size)
+		if(pPacket->wpos() > remaining)
 		{
-			pPacket->wpos(toIntSize(pPacket->wpos() - size));
-			size = 0;
+			pPacket->wpos(pPacket->wpos() - remaining);
+			remaining = 0;
 			break;
 		}
 		else
 		{
-			size -= toIntSize(pPacket->wpos());
+			remaining -= pPacket->wpos();
 			RECLAIM_PACKET(isTCPPacket_, pPacket);
 			packets_.pop_back();
 		}
@@ -553,7 +565,7 @@ bool Bundle::revokeMessage(int32 size)
 	currMsgLengthPos_ = 0;
 	pCurrMsgHandler_ = NULL;
 
-	return size == 0;
+	return validSize && remaining == 0;
 }
 
 //-------------------------------------------------------------------------------------

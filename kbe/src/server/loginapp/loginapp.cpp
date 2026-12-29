@@ -1,6 +1,27 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
 
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+
+#include "jwsmtp.h"
 #include "loginapp.h"
+#include <memory>
 #include "profile.h"	
 #include "http_cb_handler.h"
 #include "loginapp_interface.h"
@@ -11,6 +32,8 @@
 #include "thread/threadpool.h"
 #include "common/kbeversion.h"
 #include "server/components.h"
+#include "server/asyncio_helper.h"
+#include "server/plugin_runtime.h"
 #include "server/telnet_server.h"
 #include "server/sendmail_threadtasks.h"
 #include "client_lib/client_interface.h"
@@ -129,10 +152,11 @@ void Loginapp::onChannelDeregister(Network::Channel * pChannel)
                                                     const_cast<char*>("s"), 
                                                     extra.c_str());
 
-                if(pyResult != NULL) {
+                if(pyResult != NULL)
+                {
 					AsyncioHelper::submitCoroutine(pyResult);
-					Py_DECREF(pyResult);
-				}
+                    Py_DECREF(pyResult);
+                }
                 else
                 {
                     SCRIPT_ERROR_CHECK();
@@ -159,7 +183,8 @@ bool Loginapp::inInitialize()
 //-------------------------------------------------------------------------------------
 bool Loginapp::initializeEnd()
 {
-	PythonApp::initializeEnd();
+	if (!PythonApp::initializeEnd())
+		return false;
 
 	// 添加一个timer， 每秒检查一些状态
 	mainProcessTimer_ = this->dispatcher().addTimer(1000000 / 50, this,
@@ -172,7 +197,8 @@ bool Loginapp::initializeEnd()
 										const_cast<char*>("onLoginAppReady"), 
 										const_cast<char*>(""));
 
-	if(pyResult != NULL) {
+	if(pyResult != NULL)
+	{
 		AsyncioHelper::submitCoroutine(pyResult);
 		Py_DECREF(pyResult);
 	}
@@ -187,7 +213,10 @@ bool Loginapp::initializeEnd()
 		g_kbeSrvConfig.getLoginApp().telnet_port);
 
 	Components::getSingleton().extraData4(pTelnetServer_->port());
-	return ret;
+	if (!ret)
+		return false;
+
+	return PluginRuntime::instance().onComponentReady(true);
 }
 
 //-------------------------------------------------------------------------------------		
@@ -245,11 +274,15 @@ void Loginapp::onSignalled(int sigNum)
 }
 
 //-------------------------------------------------------------------------------------
-void Loginapp::onDbmgrInitCompleted(Network::Channel* pChannel, COMPONENT_ORDER startGlobalOrder, 
+void Loginapp::onDbmgrInitCompleted(Network::Channel* pChannel, COMPONENT_ORDER startGlobalOrder,
 	COMPONENT_ORDER startGroupOrder, const std::string& digest)
 {
-	if(pChannel->isExternal())
+	if (!Components::getSingleton().isExpectedComponentChannel(DBMGR_TYPE, pChannel))
+	{
+		WARNING_MSG(fmt::format("Loginapp::onDbmgrInitCompleted: rejected non-DBMgr source, addr={}.\n",
+			pChannel->c_str()));
 		return;
+	}
 
 	INFO_MSG(fmt::format("Loginapp::onDbmgrInitCompleted:startGlobalOrder={0}, startGroupOrder={1}, digest={2}.\n",
 		startGlobalOrder, startGroupOrder, digest));
@@ -493,8 +526,10 @@ bool Loginapp::_createAccount(Network::Channel* pChannel, std::string& accountNa
         user_name = regex_replace(accountName, _g_mail_pattern, std::string("$1") );
         domain_name = regex_replace(accountName, _g_mail_pattern, std::string("$2") );
 		*/
-		WARNING_MSG(fmt::format("Loginapp::_createAccount: invalid email={}\n", 
-			accountName));
+		// Account names can be email addresses. Log only structural metadata so
+		// production diagnostics do not retain PII. 账户名可能是邮箱，仅记录结构信息以避免持久化个人信息。
+		WARNING_MSG(fmt::format("Loginapp::_createAccount: invalid email, size={}\n",
+			accountName.size()));
 
 		Network::Bundle* pBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
 		(*pBundle).newMessage(ClientInterface::onCreateAccountResult);
@@ -506,7 +541,7 @@ bool Loginapp::_createAccount(Network::Channel* pChannel, std::string& accountNa
     }
 
 	DEBUG_MSG(fmt::format("Loginapp::_createAccount: accountName={}, passwordsize={}, type={}, oldType={}.\n",
-		accountName.c_str(), password.size(), static_cast<int>(type) , static_cast<int>(oldType)));
+		accountName.c_str(), password.size(), static_cast<int>(type), static_cast<int>(oldType)));
 
 	ptinfos = new PendingLoginMgr::PLInfos;
 	ptinfos->accountName = accountName;
@@ -593,7 +628,8 @@ void Loginapp::onReqCreateAccountResult(Network::Channel* pChannel, MemoryStream
 										failedcode,
 										retdatas.c_str(), retdatas.length());
 
-	if(pyResult != NULL) {
+	if(pyResult != NULL)
+	{
 		AsyncioHelper::submitCoroutine(pyResult);
 		Py_DECREF(pyResult);
 	}
@@ -605,7 +641,7 @@ void Loginapp::onReqCreateAccountResult(Network::Channel* pChannel, MemoryStream
 	DEBUG_MSG(fmt::format("Loginapp::onReqCreateAccountResult: accountName={}, failedcode={}.\n",
 		accountName.c_str(), failedcode));
 
-	PendingLoginMgr::PLInfos* ptinfos = pendingCreateMgr_.remove(accountName);
+	std::unique_ptr<PendingLoginMgr::PLInfos> ptinfos(pendingCreateMgr_.remove(accountName));
 	if(ptinfos == NULL)
 		return;
 
@@ -621,7 +657,6 @@ void Loginapp::onReqCreateAccountResult(Network::Channel* pChannel, MemoryStream
 	(*pBundle).appendBlob(retdatas);
 
 	pClientChannel->send(pBundle);
-	SAFE_RELEASE(ptinfos);
 }
 
 //-------------------------------------------------------------------------------------
@@ -648,7 +683,7 @@ void Loginapp::onReqCreateMailAccountResult(Network::Channel* pChannel, MemorySt
 			if(strlen((const char*)&g_kbeSrvConfig.getLoginApp().externalAddress) > 0)
 				http_host = g_kbeSrvConfig.getLoginApp().externalAddress;
 			else
-				http_host = inet_ntoa((struct in_addr&)Loginapp::getSingleton().networkInterface().extTcpAddr().ip);
+				http_host = inet_ntoa((struct in_addr&)Loginapp::getSingleton().networkInterface().extaddr().ip);
 		}
 		else
 		{
@@ -670,7 +705,7 @@ void Loginapp::onReqCreateMailAccountResult(Network::Channel* pChannel, MemorySt
 			g_kbeSrvConfig.getLoginApp().http_cbport));
 	}
 
-	PendingLoginMgr::PLInfos* ptinfos = pendingCreateMgr_.remove(accountName);
+	std::unique_ptr<PendingLoginMgr::PLInfos> ptinfos(pendingCreateMgr_.remove(accountName));
 	if(ptinfos == NULL)
 		return;
 
@@ -687,14 +722,12 @@ void Loginapp::onReqCreateMailAccountResult(Network::Channel* pChannel, MemorySt
 	(*pBundle).appendBlob(retdatas);
 
 	pClientChannel->send(pBundle);
-
-	SAFE_RELEASE(ptinfos);
 }
 
 //-------------------------------------------------------------------------------------
 void Loginapp::onAccountActivated(Network::Channel* pChannel, std::string& code, bool success)
 {
-	DEBUG_MSG(fmt::format("Loginapp::onAccountActivated: code={}, success={}\n", code, success));
+	DEBUG_MSG(fmt::format("Loginapp::onAccountActivated: success={}\n", success));
 	if(!pHttpCBHandler)
 	{
 		WARNING_MSG("Loginapp::onAccountActivated: pHttpCBHandler is NULL!\n");
@@ -707,7 +740,7 @@ void Loginapp::onAccountActivated(Network::Channel* pChannel, std::string& code,
 //-------------------------------------------------------------------------------------
 void Loginapp::onAccountBindedEmail(Network::Channel* pChannel, std::string& code, bool success)
 {
-	DEBUG_MSG(fmt::format("Loginapp::onAccountBindedEmail: code={}, success={}\n", code, success));
+	DEBUG_MSG(fmt::format("Loginapp::onAccountBindedEmail: success={}\n", success));
 	if(!pHttpCBHandler)
 	{
 		WARNING_MSG("Loginapp::onAccountBindedEmail: pHttpCBHandler is NULL!\n");
@@ -720,7 +753,7 @@ void Loginapp::onAccountBindedEmail(Network::Channel* pChannel, std::string& cod
 //-------------------------------------------------------------------------------------
 void Loginapp::onAccountResetPassword(Network::Channel* pChannel, std::string& code, bool success)
 {
-	DEBUG_MSG(fmt::format("Loginapp::onAccountResetPassword: code={}, success={}\n", code, success));
+	DEBUG_MSG(fmt::format("Loginapp::onAccountResetPassword: success={}\n", success));
 	if(!pHttpCBHandler)
 	{
 		WARNING_MSG("Loginapp::onAccountResetPassword: pHttpCBHandler is NULL!\n");
@@ -739,7 +772,7 @@ void Loginapp::reqAccountResetPassword(Network::Channel* pChannel, std::string& 
 	INFO_MSG(fmt::format("Loginapp::reqAccountResetPassword: accountName({})\n",
 		accountName));
 
-	if (!g_kbeSrvConfig.getDBMgr().account_registration_enable)
+	if (!g_kbeSrvConfig.getDBMgr().account_reset_password_enable)
 	{
 		ERROR_MSG(fmt::format("Loginapp::reqAccountResetPassword({}): not available! modify kbengine[_defs].xml->dbmgr->account_resetPassword.\n",
 			accountName));
@@ -791,8 +824,8 @@ void Loginapp::reqAccountResetPassword(Network::Channel* pChannel, std::string& 
 void Loginapp::onReqAccountResetPasswordCB(Network::Channel* pChannel, std::string& accountName, std::string& email,
 	SERVER_ERROR_CODE failedcode, std::string& code)
 {
-	INFO_MSG(fmt::format("Loginapp::onReqAccountResetPasswordCB: {}, email={}, failedcode={}!\n", 
-		accountName, email, failedcode));
+	INFO_MSG(fmt::format("Loginapp::onReqAccountResetPasswordCB: accountNameSize={}, emailSize={}, failedcode={}!\n",
+		accountName.size(), email.size(), failedcode));
 
 	if(failedcode == SERVER_SUCCESS)
 	{
@@ -804,7 +837,7 @@ void Loginapp::onReqAccountResetPasswordCB(Network::Channel* pChannel, std::stri
 			if(strlen((const char*)&g_kbeSrvConfig.getLoginApp().externalAddress) > 0)
 				http_host = g_kbeSrvConfig.getLoginApp().externalAddress;
 			else
-				http_host = inet_ntoa((struct in_addr&)Loginapp::getSingleton().networkInterface().extTcpAddr().ip);
+				http_host = inet_ntoa((struct in_addr&)Loginapp::getSingleton().networkInterface().extaddr().ip);
 		}
 		else
 		{
@@ -834,8 +867,9 @@ void Loginapp::onReqAccountBindEmailAllocCallbackLoginapp(Network::Channel* pCha
 	if (pChannel->isExternal())
 		return;
 
-	INFO_MSG(fmt::format("Loginapp::onReqAccountBindEmailAllocCallbackLoginapp: {}, email={}, failedcode={}! reqBaseappID={}\n",
-		accountName, email, failedcode, reqBaseappID));
+	INFO_MSG(fmt::format("Loginapp::onReqAccountBindEmailAllocCallbackLoginapp: accountNameSize={}, "
+		"emailSize={}, failedcode={}! reqBaseappID={}\n",
+		accountName.size(), email.size(), failedcode, reqBaseappID));
 
 	Components::COMPONENTS& loginapps = Components::getSingleton().getComponents(LOGINAPP_TYPE);
 
@@ -845,7 +879,7 @@ void Loginapp::onReqAccountBindEmailAllocCallbackLoginapp(Network::Channel* pCha
 		if (strlen((const char*)&g_kbeSrvConfig.getLoginApp().externalAddress) > 0)
 			http_host = g_kbeSrvConfig.getLoginApp().externalAddress;
 		else
-			http_host = inet_ntoa((struct in_addr&)Loginapp::getSingleton().networkInterface().extTcpAddr().ip);
+			http_host = inet_ntoa((struct in_addr&)Loginapp::getSingleton().networkInterface().extaddr().ip);
 	}
 	else
 	{
@@ -1102,8 +1136,10 @@ void Loginapp::login(Network::Channel* pChannel, MemoryStream& s)
 	if(ctype < UNKNOWN_CLIENT_COMPONENT_TYPE || ctype >= CLIENT_TYPE_END)
 		ctype = UNKNOWN_CLIENT_COMPONENT_TYPE;
 
-	INFO_MSG(fmt::format("Loginapp::login: new client[{0}], loginName={1}, datas={2}.\n",
-		COMPONENT_CLIENT_NAME[ctype], loginName, datas));
+	// Login extension data may carry provider assertions or device tokens.
+	// 登录扩展数据可能包含平台凭据或设备令牌，因此只能记录长度。
+	INFO_MSG(fmt::format("Loginapp::login: new client[{}], loginNameSize={}, datasSize={}.\n",
+		COMPONENT_CLIENT_NAME[ctype], loginName.size(), datas.size()));
 
 	pChannel->extra(loginName);
 
@@ -1118,8 +1154,8 @@ void Loginapp::login(Network::Channel* pChannel, MemoryStream& s)
 //-------------------------------------------------------------------------------------
 void Loginapp::_loginFailed(Network::Channel* pChannel, std::string& loginName, SERVER_ERROR_CODE failedcode, std::string& datas, bool force)
 {
-	INFO_MSG(fmt::format("Loginapp::loginFailed: loginName={0} login failed. failedcode={1}, datas={2}.\n",
-		loginName, SERVER_ERR_STR[failedcode], datas));
+	INFO_MSG(fmt::format("Loginapp::loginFailed: loginNameSize={}, failedcode={}, datasSize={}.\n",
+		loginName.size(), SERVER_ERR_STR[failedcode], datas.size()));
 	
 	PendingLoginMgr::PLInfos* infos = NULL;
 
@@ -1235,7 +1271,8 @@ void Loginapp::onLoginAccountQueryResultFromDbmgr(Network::Channel* pChannel, Me
 										retcode,
 										datas.c_str(), datas.length());
 
-	if(pyResult != NULL) {
+	if(pyResult != NULL)
+	{
 		AsyncioHelper::submitCoroutine(pyResult);
 		Py_DECREF(pyResult);
 	}
@@ -1299,8 +1336,8 @@ void Loginapp::onLoginAccountQueryResultFromDbmgr(Network::Channel* pChannel, Me
 }
 
 //-------------------------------------------------------------------------------------
-void Loginapp::onLoginAccountQueryBaseappAddrFromBaseappmgr(Network::Channel* pChannel, std::string& loginName, 
-															std::string& accountName, std::string& addr, uint16 tcp_port, uint16 udp_port)
+void Loginapp::onLoginAccountQueryBaseappAddrFromBaseappmgr(Network::Channel* pChannel, std::string& loginName,
+													std::string& accountName, std::string& addr, uint16 tcp_port, uint16 udp_port)
 {
 	if(pChannel->isExternal())
 		return;
@@ -1335,12 +1372,12 @@ void Loginapp::onLoginAccountQueryBaseappAddrFromBaseappmgr(Network::Channel* pC
 
 	Network::Bundle* pBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
 	(*pBundle).newMessage(ClientInterface::onLoginSuccessfully);
-
 	uint16 f_tcp_port = ntohs(tcp_port);
 	uint16 f_udp_port = ntohs(udp_port);
-
 	(*pBundle) << accountName;
 	(*pBundle) << addr;
+	// Nex 2.8 SDK始终按TCP端口、UDP端口、BLOB的顺序解码，两个端口字段都必须存在才能保持后续流边界正确。
+	// The Nex 2.8 SDK always decodes TCP port, UDP port, then BLOB; both port fields are required to preserve the remaining stream boundary.
 	(*pBundle) << f_tcp_port;
 	(*pBundle) << f_udp_port;
 	(*pBundle).appendBlob(infos->datas);

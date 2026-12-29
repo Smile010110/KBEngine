@@ -1,237 +1,149 @@
 #!/bin/sh
-set -e
+set -eu
 
+CONFIGURATION="${1:-Release}"
+ROOT_DIR="$(CDPATH='' cd "$(dirname "$0")/../.." && pwd)"
+SOURCE_DIR="$ROOT_DIR/kbe/src"
+VCPKG_ROOT="$ROOT_DIR/kbe/vcpkg"
+export VCPKG_ROOT
 
-# =========================================
-# 发行版检测与包管理器选择
-# =========================================
-UPDATED=0
-
-if command -v apt-get >/dev/null 2>&1; then
-    INSTALL_CMD="sudo apt-get install -y"
-    PKG_CHECK="dpkg -s"
-    PKG_UPDATE="sudo apt-get update -y"
-elif command -v dnf >/dev/null 2>&1; then
-    INSTALL_CMD="sudo dnf install -y"
-    PKG_CHECK="rpm -q"
-    PKG_UPDATE="sudo dnf makecache -y"
-elif command -v yum >/dev/null 2>&1; then
-    INSTALL_CMD="sudo yum install -y"
-    PKG_CHECK="rpm -q"
-    PKG_UPDATE="sudo yum makecache -y"
-elif command -v zypper >/dev/null 2>&1; then
-    INSTALL_CMD="sudo zypper install -y"
-    PKG_CHECK="rpm -q"
-    PKG_UPDATE="sudo zypper refresh"
-elif command -v pacman >/dev/null 2>&1; then
-    INSTALL_CMD="sudo pacman -S --noconfirm --needed"
-    PKG_CHECK="pacman -Qi"
-    PKG_UPDATE="sudo pacman -Sy"
-elif command -v apk >/dev/null 2>&1; then
-    INSTALL_CMD="sudo apk add --no-cache"
-    PKG_CHECK="apk info"
-    PKG_UPDATE=""
-else
-    echo "[ERROR] 未知的包管理器，请手动安装依赖"
+error() {
+    echo "[ERROR] $*" >&2
     exit 1
-fi
-
-update_pkg_index() {
-    if [ "$UPDATED" -eq 0 ]; then
-        if [ -n "$PKG_UPDATE" ]; then
-            echo "[INFO] 更新软件源..."
-            $PKG_UPDATE || true
-        fi
-        UPDATED=1
-    fi
 }
 
+if [ "$(uname -s)" != "Linux" ]; then
+    error "This script only supports Linux. On macOS, run install_macos.sh."
+fi
 
-update_pkg_index
+case "$CONFIGURATION" in
+    Debug|Release|--prepare-only) ;;
+    *) error "Expected Debug, Release or --prepare-only." ;;
+esac
 
+getconf GNU_LIBC_VERSION >/dev/null 2>&1 || error "The Linux mirror requires glibc."
+case "$(uname -m)" in
+    x86_64) bootstrap=vcpkg-glibc; hash_key=VCPKG_GLIBC_SHA ;;
+    aarch64|arm64) bootstrap=vcpkg-glibc-arm64; hash_key=VCPKG_GLIBC_ARM64_SHA ;;
+    *) error "The Linux mirror only supports x86_64 and ARM64." ;;
+esac
 
+if [ "$CONFIGURATION" != "--prepare-only" ]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+        error "Building libpq on Linux requires Python 3.7 or later. Install python3 first."
+    fi
+    kbe_python_version="$(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>/dev/null)" ||
+        error "Cannot run python3. Check your Python installation."
+    if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 7) else 1)' >/dev/null 2>&1; then
+        error "Building libpq on Linux requires Python 3.7 or later. Found $kbe_python_version."
+    fi
+    echo "[INFO] Host Python: $kbe_python_version"
+    sh "$ROOT_DIR/install/linux/install_dependencies.sh"
+    sh "$ROOT_DIR/install/linux/verify_build_dependencies.sh"
+fi
 
-install_dep() {
-    NAME="$1"
-    IGNORE_FAIL="$2"
-    shift 2
-    for PKG in "$@"; do
-        # 检查是否已安装
-        if $PKG_CHECK "$PKG" >/dev/null 2>&1; then
-            echo "[INFO] $NAME 已安装 ($PKG)"
-            return 0
-        fi
-    done
-    # 尝试安装候选包
-    for PKG in "$@"; do
-        echo "[INFO] 尝试安装 $NAME ($PKG)"
-        if $INSTALL_CMD "$PKG" >/dev/null 2>&1; then
-            echo "[INFO] 安装成功: $PKG"
-            return 0
-        fi
-    done
-    echo "[WARN] 未能安装 $NAME，请手动安装 (候选: $*)"
-    if [ "$IGNORE_FAIL" = true ]; then
-        return 0
+ensure_checkout() {
+    checkout_dir="$1"
+    repository="$2"
+    revision="$3"
+    shift 3
+    if [ ! -e "$checkout_dir/.git" ]; then
+        [ ! -e "$checkout_dir" ] || error "$checkout_dir is not a Git worktree. Move it aside and retry."
+        git init -q "$checkout_dir"
+        git -C "$checkout_dir" remote add origin "$repository"
+    fi
+    # Retry an interrupted fetch, but never switch an existing checkout.
+    if head="$(git -C "$checkout_dir" rev-parse --verify --quiet HEAD)"; then
+        [ "$head" = "$revision" ] ||
+            error "Found $head in $checkout_dir. Check out $revision or move the directory aside and retry."
     else
-        return 1
+        [ "$(git -C "$checkout_dir" remote get-url origin)" = "$repository" ] ||
+            error "Unexpected origin for the empty worktree at $checkout_dir."
+        echo "[INFO] Fetching $repository at $revision"
+        git -C "$checkout_dir" fetch --no-tags "$@" origin "$revision"
+        git -C "$checkout_dir" checkout -q --detach "$revision"
     fi
 }
 
+ensure_vcpkg() {
+    command -v git >/dev/null 2>&1 || error "Required tool not found: git"
+    command -v cmake >/dev/null 2>&1 || error "Required tool not found: cmake"
+    mirror="$VCPKG_ROOT/downloads/mirror-linux"
+    downloads="${VCPKG_DOWNLOADS:-$VCPKG_ROOT/downloads}"
+    case "$downloads" in
+        /*) ;;
+        *) error "VCPKG_DOWNLOADS must be an absolute path." ;;
+    esac
 
+    # The manifest baseline and overrides need historical ports. Only the mirror can be shallow.
+    ensure_checkout "$VCPKG_ROOT" https://gitcode.com/GitHub_Trending/vc/vcpkg.git \
+        d7d5eee2611cd25a114e65ac4d148738f206be81
+    [ "$(git -C "$VCPKG_ROOT" rev-parse --is-shallow-repository)" = false ] ||
+        error "A full vcpkg history is required. Unshallow $VCPKG_ROOT or move it aside and retry."
+    git -C "$VCPKG_ROOT" diff --exit-code --stat HEAD ||
+        error "The vcpkg checkout at $VCPKG_ROOT has local changes. Move it aside and retry."
+    ensure_checkout "$mirror" https://gitcode.com/KBEngineLab/kbe-vcpkg-proxy-v2-linux.git \
+        2638956cf7d95b35c545b4ff8e768b96307ee659 --depth=1
 
-# 检测是否为 CentOS / RHEL / Fedora
-is_centos() {
-    [ -f /etc/os-release ] && grep -qiE 'centos|rhel|fedora' /etc/os-release
+    # Restore missing files without overwriting edits or copying untracked files.
+    git -C "$mirror" ls-files --deleted -z | git -C "$mirror" checkout-index --stdin -z
+    git -C "$mirror" diff --exit-code --stat HEAD ||
+        error "The mirror at $mirror has local changes. Move it aside and retry."
+    expected="$(sed -n "s/^$hash_key=//p" "$VCPKG_ROOT/scripts/vcpkg-tool-metadata.txt")"
+    actual="$(sha512sum "$mirror/$bootstrap")"
+    [ "${actual%% *}" = "$expected" ] || error "SHA512 mismatch for $bootstrap at the pinned vcpkg revision."
+
+    mkdir -p "$downloads"
+    packages="$(git -C "$mirror" ls-files -- ':!.gitattributes' ':!vcpkg-*')"
+    [ -n "$packages" ] || error "The Linux mirror contains no packages."
+    printf '%s\n' "$packages" | while IFS= read -r name; do
+        cmake -E copy_if_different "$mirror/$name" "$downloads"
+    done
+    cmake -E copy_if_different "$mirror/$bootstrap" "$VCPKG_ROOT/vcpkg"
+    chmod +x "$VCPKG_ROOT/vcpkg"
+    echo "[INFO] Linux mirror ready: $downloads ($bootstrap)"
 }
 
-# =========================================
-# 构建类型
-# =========================================
-KBE_CONFIG=${1:-Release}
-echo "[INFO] 使用构建类型: $KBE_CONFIG"
+cmake_meets_minimum_version() {
+    kbe_cmake_version="$("$1" --version | awk 'NR == 1 { print $3 }')"
+    awk -v version="$kbe_cmake_version" 'BEGIN {
+        count = split(version, parts, ".")
+        valid = count >= 2 && parts[1] ~ /^[0-9]+$/ && parts[2] ~ /^[0-9]+$/
+        supported = parts[1] > 3 || (parts[1] == 3 && parts[2] >= 25)
+        exit !(valid && supported)
+    }'
+}
 
-# =========================================
-# 基础工具
-# =========================================
-install_dep "Git" false git
-install_dep "GCC" false gcc
-install_dep "G++" false g++ gcc-c++
-install_dep "Make" false make
-install_dep "Ninja" false ninja-build ninja
-install_dep "Autoconf" false autoconf
-install_dep "Libtool" false libtool-bin libtool
-install_dep "CMake" false cmake
-install_dep "pkg-config" false pkg-config pkgconf-pkg-config pkgconf
-
-install_dep "curl" false curl
-install_dep "zip" false zip
-install_dep "unzip" false unzip
-install_dep "tar" false tar
-
-# 安装 Build Tools，只在非 CentOS 系列执行
-if ! is_centos; then
-    install_dep "Build Tools"  false build-essential "@development-tools" base-devel
-else
-    echo "[INFO] Skipping 'Build Tools' installation on CentOS/RHEL/Fedora"
-fi
-
-
-
-# =========================================
-# 额外依赖
-# =========================================
-
-if is_centos; then
-    # 安装 dnf-plugins-core
-    install_dep "dnf-plugins-core" true dnf-plugins-core 
-    sudo dnf config-manager --set-enabled crb  || true
-else
-    echo "[INFO] 非 CentOS/RHEL/Fedora 系统，跳过 dnf-plugins-core 安装"
-fi
-
-
-install_dep "TIRPC"  false libtirpc-dev libtirpc-devel
-install_dep "libffi"  false libffi-dev libffi-devel libffi
-install_dep "UUID"  false uuid-dev libuuid-devel util-linux-dev
-install_dep "BZip2"  false libbz2-dev bzip2-devel libbz2-devel bzip2
-install_dep "Zlib"  false zlib1g-dev zlib-devel zlib-dev
-install_dep "CURL Dev"  false libcurl4-openssl-dev libcurl-devel curl-dev
-install_dep "Bison"  false bison
-install_dep "Flex"   false flex
-
-if is_centos; then
-    # 安装 Perl
-    install_dep "perl" false perl
-    install_dep "perl-core" false perl-core
-    install_dep "perl-IPC-Cmd" false perl-IPC-Cmd
-    install_dep "perl-FindBin" true perl-FindBin
-else
-    echo "[INFO] 非 CentOS/RHEL/Fedora 系统，跳过 perl安装"
-fi
-
-# =========================================
-# Proxy 可访问性检查
-# =========================================
-echo "[检测] 尝试访问 Proxy 仓库..."
-if ! command -v git >/dev/null 2>&1; then
-    echo "[WARN] 未安装 git，稍后会自动安装"
-fi
-
-if ! git ls-remote https://gitcode.com/KBEngineLab/kbe-vcpkg-proxy.git >/dev/null 2>&1; then
-    echo "[ERROR] 无法访问 Proxy 仓库，请确保网络可用"
-    exit 1
-fi
-echo "[成功] Proxy 仓库可访问"
-
-
-# =========================================
-# vcpkg 安装
-# =========================================
-VCPKG_DIR="$HOME/kbe-vcpkg-gitcode"
-echo "[INFO] 检查vcpkg目录..."
-
-if [ ! -d "$VCPKG_DIR" ] || [ ! -f "$VCPKG_DIR/bootstrap-vcpkg.sh" ]; then
-    echo "[INFO] 克隆 vcpkg"
-    git clone https://gitcode.com/KBEngineLab/kbe-vcpkg-proxy.git "$VCPKG_DIR"
-else
-    echo "[INFO] vcpkg 已存在: $VCPKG_DIR"
-fi
-
-
-git -C "$VCPKG_DIR" reset --hard HEAD
-git -C "$VCPKG_DIR" pull
-
-
-# =========================================
-# downloads目录处理
-# =========================================
-DOWNLOADS_PATH="$VCPKG_DIR/downloads"
-echo "[INFO] 检查downloads目录..."
-
-if [ ! -d "$DOWNLOADS_PATH" ]; then
-    echo "[INFO] Downloads目录不存在，克隆仓库..."
-    git clone https://gitcode.com/KBEngineLab/kbe-vcpkg-proxy-linux-download.git "$DOWNLOADS_PATH"
-else
-    echo "[INFO] Downloads目录已存在，检查.git目录..."
-    if [ ! -d "$DOWNLOADS_PATH/.git" ]; then
-        echo "[INFO] .git目录不存在，删除并重新克隆..."
-        rm -rf "$DOWNLOADS_PATH"
-        git clone https://gitcode.com/KBEngineLab/kbe-vcpkg-proxy-linux-download.git "$DOWNLOADS_PATH"
-    else
-        echo "[INFO] 更新downloads仓库..."
-        cd "$DOWNLOADS_PATH"
-        git pull
-        cd -
+select_cmake() {
+    CMAKE_COMMAND="$(command -v cmake)"
+    if cmake_meets_minimum_version "$CMAKE_COMMAND"; then
+        return
     fi
+
+    echo "[WARN] System CMake is older than 3.25. Fetching CMake via vcpkg."
+    if ! kbe_vcpkg_fetch_output="$("$VCPKG_ROOT/vcpkg" fetch cmake --x-stderr-status)"; then
+        error "Failed to fetch CMake via vcpkg. Check the CMake archive in the Linux mirror."
+    fi
+    kbe_fetched_cmake="$(printf '%s\n' "$kbe_vcpkg_fetch_output" | tail -n 1)"
+    [ -x "$kbe_fetched_cmake" ] || error "The CMake executable from vcpkg is missing or not executable."
+    cmake_meets_minimum_version "$kbe_fetched_cmake" || error "The CMake version from vcpkg is older than 3.25."
+    CMAKE_COMMAND="$kbe_fetched_cmake"
+}
+
+ensure_vcpkg
+[ "$CONFIGURATION" != "--prepare-only" ] || exit 0
+export X_VCPKG_ASSET_SOURCES='clear;x-block-origin'
+select_cmake
+
+cd "$SOURCE_DIR"
+"$CMAKE_COMMAND" --fresh --preset linux-ninja
+"$CMAKE_COMMAND" --build "$SOURCE_DIR/out/build/linux-ninja" --config "$CONFIGURATION" \
+    --target kbe_servers kbe_tests --parallel
+
+echo "[SUCCESS] Task completed."
+echo "[OUTPUT] CMake build directory: kbe/src/out/build/linux-ninja"
+echo "[OUTPUT] Runtime directory: kbe/bin/server"
+if [ -z "${CI:-}" ] && [ -t 0 ] && [ -t 1 ]; then
+    printf "Press Enter to exit..."
+    IFS= read -r _ || true
 fi
-
-# =========================================
-# 运行bootstrap脚本
-# =========================================
-echo "[INFO] 运行bootstrap-vcpkg.sh..."
-OLDPWD=$(pwd)
-cd "$VCPKG_DIR"
-./bootstrap-vcpkg.sh
-cd "$OLDPWD"
-
-# =========================================
-# 构建 KBEngine-Nex
-# =========================================
-echo "[INFO] 进入 ../../kbe/src/"
-cd "$(dirname "$0")/../../kbe/src/"
-
-echo "[INFO] 配置 CMake"
-
-cmake -G Ninja -B build -S . \
-    -DCMAKE_MAKE_PROGRAM="$(command -v ninja)" \
-    -DCMAKE_TOOLCHAIN_FILE="$VCPKG_DIR/scripts/buildsystems/vcpkg.cmake" \
-    -DKBE_CONFIG="$KBE_CONFIG"
-
-echo "[INFO] 设置并行编译线程数"
-export CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)
-
-echo "[INFO] 开始编译 KBEngine-Nex"
-cmake --build build -j"$(nproc)"
-
-echo "[INFO] 安装完成"

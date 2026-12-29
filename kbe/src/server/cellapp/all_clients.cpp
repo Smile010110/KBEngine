@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "all_clients.h"
@@ -33,9 +51,9 @@ SCRIPT_INIT(AllClientsComponent, 0, 0, 0, 0, 0)
 
 //-------------------------------------------------------------------------------------
 AllClientsComponent::AllClientsComponent(PropertyDescription* pComponentPropertyDescription, AllClients* pAllClients):
-	ScriptObject(getScriptType(), false),
-	pAllClients_(pAllClients),
-	pComponentPropertyDescription_(pComponentPropertyDescription)
+ScriptObject(getScriptType(), false),
+pAllClients_(pAllClients),
+pComponentPropertyDescription_(pComponentPropertyDescription)
 {
 	Py_INCREF(pAllClients_);
 }
@@ -57,34 +75,30 @@ ScriptDefModule* AllClientsComponent::pComponentScriptDefModule()
 PyObject* AllClientsComponent::onScriptGetAttribute(PyObject* attr)
 {
 	ENTITY_ID entityID = pAllClients_->id();
-
 	Entity* pEntity = Cellapp::getSingleton().findEntity(entityID);
 	if (pEntity == NULL)
 	{
-		PyErr_Format(PyExc_AssertionError, "AllClientsComponent::onScriptGetAttribute: not found entity(%d).",
-			entityID);
-
-		return 0;
+		PyErr_Format(PyExc_AssertionError, "AllClientsComponent::onScriptGetAttribute: not found entity(%d).", entityID);
+		return NULL;
 	}
 
 	if (!pEntity->isReal())
 	{
 		PyErr_Format(PyExc_AssertionError, "AllClientsComponent::onScriptGetAttribute: %s not is real entity(%d).",
 			pEntity->scriptName(), pEntity->id());
-
-		return 0;
+		return NULL;
 	}
 
 	const char* ccattr = PyUnicode_AsUTF8AndSize(attr, NULL);
-
 	ScriptDefModule* pScriptDefModule = pComponentScriptDefModule();
 	MethodDescription* pMethodDescription = pScriptDefModule->findClientMethodDescription(ccattr);
-
 	if (pMethodDescription != NULL)
 	{
-		return new ClientsRemoteEntityMethod(pComponentPropertyDescription_, pScriptDefModule, pMethodDescription, pAllClients_->isOtherClients(), entityID);
+		// 广播头中的挂载编号由宿主分配，组件模块仅用于查找实际的客户端方法。
+		return new ClientsRemoteEntityMethod(pComponentPropertyDescription_, pEntity->pScriptModule(),
+			pMethodDescription, pAllClients_->isOtherClients(), entityID);
 	}
-	
+
 	return ScriptObject::onScriptGetAttribute(attr);
 }
 
@@ -92,7 +106,7 @@ PyObject* AllClientsComponent::onScriptGetAttribute(PyObject* attr)
 PyObject* AllClientsComponent::tp_repr()
 {
 	char s[1024];
-	c_str(s, 1024);
+	c_str(s, sizeof(s));
 	return PyUnicode_FromString(s);
 }
 
@@ -108,9 +122,9 @@ PyObject* AllClientsComponent::tp_str()
 	return tp_repr();
 }
 
-//-------------------------------------------------------------------------------------
 SCRIPT_METHOD_DECLARE_BEGIN(AllClients)
 SCRIPT_METHOD_DECLARE_END()
+
 
 SCRIPT_MEMBER_DECLARE_BEGIN(AllClients)
 SCRIPT_MEMBER_DECLARE_END()
@@ -170,14 +184,14 @@ PyObject* AllClients::onScriptGetAttribute(PyObject* attr)
 	{
 		return new ClientsRemoteEntityMethod(NULL, pScriptModule_, pMethodDescription, otherClients_, id_);
 	}
-	else
+
+	// 组件名返回二级代理，让 component.allClients.method() 保留父属性 UID 后再分发方法。
+	// A component name returns a second-level proxy so component.allClients.method() preserves the parent property UID before dispatch.
+	PropertyDescription* pComponentPropertyDescription =
+		const_cast<ScriptDefModule*>(pScriptModule_)->findComponentPropertyDescription(ccattr);
+	if (pComponentPropertyDescription != NULL)
 	{
-		// 是否是组件方法调用
-		PropertyDescription* pComponentPropertyDescription = const_cast<ScriptDefModule*>(pScriptModule_)->findComponentPropertyDescription(ccattr);
-		if (pComponentPropertyDescription)
-		{
-			return new AllClientsComponent(pComponentPropertyDescription, this);
-		}
+		return new AllClientsComponent(pComponentPropertyDescription, this);
 	}
 
 	return ScriptObject::onScriptGetAttribute(attr);

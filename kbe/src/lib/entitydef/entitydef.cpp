@@ -1,21 +1,37 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "entitydef.h"
 #include "scriptdef_module.h"
+#include "method_utype_allocator.h"
+#include "resmgr/plugins/plugin_manager.h"
 #include "datatypes.h"
 #include "common.h"
-#include "py_entitydef.h"
-#include "entity_component.h"
 #include "pyscript/py_memorystream.h"
 #include "resmgr/resmgr.h"
-#include "resmgr/plugins/plugin_manager.h"
 #include "common/smartpointer.h"
 #include "entitydef/volatileinfo.h"
 #include "entitydef/entity_call.h"
-#include "entitydef/entity_component_call.h"
-#include "pyscript/py_platform.h"
-#include <algorithm>
+
+#include <cmath>
 #include <set>
 #include <sys/stat.h>
 
@@ -24,49 +40,6 @@
 #endif
 
 namespace KBEngine{
-
-namespace
-{
-
-std::string normalizePluginPath(std::string path)
-{
-	std::replace(path.begin(), path.end(), '\\', '/');
-	return path;
-}
-
-bool pluginFileExists(const std::string& path)
-{
-	return access(path.c_str(), 0) == 0;
-}
-
-bool pluginEntityScriptExists(const PluginEntityDescriptor& entity, const std::string& folder)
-{
-	std::string file = normalizePluginPath(entity.pluginRootPath + "/" + folder + "/" + entity.name + ".py");
-	return pluginFileExists(file) || pluginFileExists(file + "c");
-}
-
-std::string findPluginComponentDefFile(const std::string& componentTypeName, std::string* pluginDefFilePath)
-{
-	const std::vector<PluginDescriptor>& plugins = PluginManager::instance().plugins();
-	for (std::vector<PluginDescriptor>::const_iterator iter = plugins.begin(); iter != plugins.end(); ++iter)
-	{
-		std::string defFile = normalizePluginPath(iter->rootPath + "/entity_defs/components/" + componentTypeName + ".def");
-		if (!pluginFileExists(defFile))
-			continue;
-
-		if (pluginDefFilePath)
-			*pluginDefFilePath = normalizePluginPath(iter->rootPath + "/entity_defs/");
-
-		INFO_MSG(fmt::format("EntityDef::loadComponents: use plugin component def [{}] from plugin [{}].\n",
-			defFile, iter->name));
-		return defFile;
-	}
-
-	return "";
-}
-
-}
-
 std::vector<ScriptDefModulePtr>	EntityDef::__scriptModules;
 std::vector<ScriptDefModulePtr>	EntityDef::__oldScriptModules;
 
@@ -76,428 +49,263 @@ std::map<std::string, ENTITY_SCRIPT_UID> EntityDef::__oldScriptTypeMappingUType;
 COMPONENT_TYPE EntityDef::__loadComponentType;
 std::vector<PyTypeObject*> EntityDef::__scriptBaseTypes;
 std::string EntityDef::__entitiesPath;
+EntityDef::Context EntityDef::__context;
 
 KBE_MD5 EntityDef::__md5;
+KBE_MD5 EntityDef::__clientMd5;
 bool EntityDef::_isInit = false;
 bool g_isReload = false;
 
 bool EntityDef::__entityAliasID = false;
 bool EntityDef::__entitydefAliasID = false;
 
-EntityDef::Context EntityDef::__context;
-
-// 方法产生时自动产生utype用的
-ENTITY_METHOD_UID g_methodUtypeAuto = 1;
-std::vector<ENTITY_METHOD_UID> g_methodCusUtypes;
-
-ENTITY_PROPERTY_UID g_propertyUtypeAuto = 1;
-std::vector<ENTITY_PROPERTY_UID> g_propertyUtypes;
-
-// 产生新的脚本模块时自动产生utype
-ENTITY_SCRIPT_UID g_scriptUtype = 1;
-
-// 获得某个entity的函数地址
-EntityDef::GetEntityFunc EntityDef::__getEntityFunc;
-
-static std::map<std::string, std::vector<PropertyDescription*> > g_logComponentPropertys;
-// 记录脚本模块文件的版本戳。key 使用 Python 模块名，例如 Avatar、interfaces.Teleport。
-// 初始化加载时建立基线；热更时只有版本戳变化的模块才真正 PyImport_ReloadModule。
-static std::map<std::string, uint64> g_scriptModuleStamps;
+// 文件戳按物理路径记录，避免包名别名绕过变更检测。
+// File stamps are keyed by physical path so package aliases cannot bypass change detection.
 static std::map<std::string, uint64> g_scriptFileStamps;
-// 本轮 reload 中实际检测到变更并执行 reload 的脚本文件列表，用于最终日志输出。
-static std::vector<std::string> g_reloadChangedFiles;
-// 本轮 reload 中检查过但未变化的脚本文件列表，只在汇总中输出数量，避免日志刷屏。
-static std::vector<std::string> g_reloadSkippedFiles;
-// changed/skipped 日志按物理文件去重。历史脚本可能同时存在 interfaces.Teleport 和 Teleport 两个模块名，
-// 它们指向同一个 Teleport.py；reload 可以分别处理两个模块对象，但汇总日志只展示一个文件。
-static std::set<std::string> g_reloadChangedFileKeys;
-static std::set<std::string> g_reloadSkippedFileKeys;
-// 本轮 reload 的结构化统计。EntityDef::reload 返回它，上层据此决定是否继续刷新在线对象。
 static ReloadScriptDefStats g_reloadStats;
 
-//-------------------------------------------------------------------------------------
-static uint64 getScriptFileStamp(const std::string& filePath)
+static std::string normalizeScriptPath(std::string path)
 {
-	// 使用“最后修改时间 + 文件大小”作为热更判断依据。
-	// Windows 下优先读取 FILETIME，精度高于 stat 的秒级 st_mtime，避免连续快速保存时漏判。
+	strutil::kbe_replace(path, "\\", "/");
+#if KBE_PLATFORM == PLATFORM_WIN32
+	std::transform(path.begin(), path.end(), path.begin(), ::tolower);
+#endif
+	return path;
+}
+
+static uint64 scriptFileStamp(const std::string& filePath)
+{
 #if KBE_PLATFORM == PLATFORM_WIN32
 	WIN32_FILE_ATTRIBUTE_DATA fileInfo;
 	if (GetFileAttributesExA(filePath.c_str(), GetFileExInfoStandard, &fileInfo))
 	{
-		ULARGE_INTEGER mtime;
-		mtime.HighPart = fileInfo.ftLastWriteTime.dwHighDateTime;
-		mtime.LowPart = fileInfo.ftLastWriteTime.dwLowDateTime;
-
+		ULARGE_INTEGER modified;
+		modified.HighPart = fileInfo.ftLastWriteTime.dwHighDateTime;
+		modified.LowPart = fileInfo.ftLastWriteTime.dwLowDateTime;
 		ULARGE_INTEGER size;
 		size.HighPart = fileInfo.nFileSizeHigh;
 		size.LowPart = fileInfo.nFileSizeLow;
-
-		return (uint64)(mtime.QuadPart ^ (size.QuadPart << 1));
+		return static_cast<uint64>(modified.QuadPart ^ (size.QuadPart << 1));
 	}
 #endif
 
-	// 非 Windows 平台保留 stat 兜底；加入 st_size 后，即使同一秒内保存且大小变化也能识别。
 	struct stat st;
 	if (stat(filePath.c_str(), &st) != 0)
 		return 0;
-
-	return ((uint64)st.st_mtime << 32) ^ (uint64)st.st_size;
+	return (static_cast<uint64>(st.st_mtime) << 32) ^ static_cast<uint64>(st.st_size);
 }
 
-//-------------------------------------------------------------------------------------
-static std::string getPyModuleFilePath(PyObject* pyModule)
+static std::string pythonModuleFile(PyObject* pyModule)
 {
-	// 从 Python 模块对象拿到真实文件路径。这里统一转为 / 分隔，方便后续日志和路径比较。
-	// 失败时返回空字符串，调用方会保守地认为模块需要 reload。
-	PyObject* fileobj = PyModule_GetFilenameObject(pyModule);
-	if (!fileobj)
+	PyObject* pyFile = PyModule_GetFilenameObject(pyModule);
+	if (!pyFile)
 	{
 		PyErr_Clear();
 		return "";
 	}
 
-	const char* filePath = PyUnicode_AsUTF8(fileobj);
-	std::string result = filePath ? filePath : "";
-	Py_DECREF(fileobj);
-
-	if (result.size() > 0)
-		result = normalizePluginPath(result);
-
+	const char* file = PyUnicode_AsUTF8(pyFile);
+	std::string result = file ? normalizeScriptPath(file) : "";
+	if (!file)
+		PyErr_Clear();
+	Py_DECREF(pyFile);
 	return result;
 }
 
-//-------------------------------------------------------------------------------------
-static bool isTrackedScriptFileChanged(const std::string& moduleName, const std::string& filePath, uint64& currStamp, bool& firstTrack)
+static std::vector<std::string> reloadScriptRoots()
 {
-	// 返回 true 表示需要 reload。
-	// 如果模块第一次进入跟踪表，只记录当前文件版本戳作为基线，不把它当成变更。
-	// 这样第一次 reloadScript(False) 不会因为“没有历史记录”而把所有已加载依赖都 reload 一遍。
-	// 正常启动加载完成后会提前建立依赖模块基线；这里仍然保留懒加载兜底，覆盖后续才 import 的脚本。
-	firstTrack = false;
-	currStamp = getScriptFileStamp(filePath);
-	if (currStamp == 0)
-		return true;
+	std::vector<std::string> roots;
+	std::string componentRoot = Resmgr::getSingleton().getPyUserScriptsPath();
+	const char* componentFolder = getComponentFolder(g_componentType);
+	if (componentFolder[0] != '\0')
+		componentRoot += componentFolder;
+	roots.push_back(normalizeScriptPath(componentRoot));
 
-	std::map<std::string, uint64>::iterator iter = g_scriptModuleStamps.find(moduleName);
-	if (iter == g_scriptModuleStamps.end())
-	{
-		g_scriptModuleStamps[moduleName] = currStamp;
-		std::map<std::string, uint64>::iterator fileIter = g_scriptFileStamps.find(filePath);
-		if (fileIter != g_scriptFileStamps.end() && fileIter->second != currStamp)
-		{
-			fileIter->second = currStamp;
-			return true;
-		}
+	std::vector<std::string> pluginRoots = PluginManager::instance().getComponentPythonPaths(g_componentType);
+	for (std::vector<std::string>::iterator iter = pluginRoots.begin(); iter != pluginRoots.end(); ++iter)
+		roots.push_back(normalizeScriptPath(*iter));
+	return roots;
+}
 
-		g_scriptFileStamps[filePath] = currStamp;
-		firstTrack = true;
+static bool isReloadableScriptFile(const std::string& filePath, const std::vector<std::string>& roots)
+{
+	if (filePath.size() < 3 || filePath.substr(filePath.size() - 3) != ".py")
 		return false;
-	}
 
-	if (iter->second != currStamp)
+	for (std::vector<std::string>::const_iterator iter = roots.begin(); iter != roots.end(); ++iter)
 	{
-		iter->second = currStamp;
-		g_scriptFileStamps[filePath] = currStamp;
-		return true;
+		if (filePath.compare(0, iter->size(), *iter) == 0)
+			return true;
 	}
-
-	g_scriptFileStamps[filePath] = currStamp;
 	return false;
 }
 
-//-------------------------------------------------------------------------------------
-static void rememberReloadFile(bool changed, const std::string& moduleName, const std::string& filePath)
+static std::set<std::string> pluginEntryModuleNames()
 {
-	// 统一记录本轮 reload 的文件检查结果。changed 列表会逐条打印，
-	// skipped 列表只统计数量，避免每次热更输出大量未变化文件。
-	// key 优先使用文件路径，保证同一个 .py 被多个模块名引用时只在汇总里出现一次。
-	std::string key = filePath.empty() ? moduleName : filePath;
-	std::string text = fmt::format("{} ({})", filePath, moduleName);
-	if (changed)
+	std::set<std::string> names;
+	const std::vector<PluginDescriptor>& plugins = PluginManager::instance().plugins();
+	const char* componentFolder = getComponentFolder(g_componentType);
+	for (std::vector<PluginDescriptor>::const_iterator plugin = plugins.begin(); plugin != plugins.end(); ++plugin)
 	{
-		if (g_reloadChangedFileKeys.insert(key).second)
-			g_reloadChangedFiles.push_back(text);
+		std::map<COMPONENT_TYPE, PluginComponentDescriptor>::const_iterator component =
+			plugin->components.find(g_componentType);
+		if (component == plugin->components.end() || component->second.entry.empty())
+			continue;
+
+		std::string entry = component->second.entry;
+		if (entry.size() > 3 && entry.substr(entry.size() - 3) == ".py")
+			entry.erase(entry.size() - 3);
+		strutil::kbe_replace(entry, "\\", ".");
+		strutil::kbe_replace(entry, "/", ".");
+		if (entry.compare(0, 8, "plugins.") == 0)
+			names.insert(entry);
+		else if (componentFolder[0] != '\0')
+			names.insert("plugins." + plugin->name + "." + componentFolder + "." + entry);
 	}
-	else
-	{
-		if (g_reloadSkippedFileKeys.insert(key).second)
-			g_reloadSkippedFiles.push_back(text);
-	}
+	return names;
 }
 
-//-------------------------------------------------------------------------------------
-static std::string getPythonModuleLeafName(const std::string& moduleName)
+static void collectDeclaredTypes(PyObject* module, const std::string& moduleName,
+	std::map<std::string, PyObject*>& oldTypes)
 {
-	// 将 interfaces.Teleport 规约为 Teleport，用来兼容历史脚本的裸 import。
-	// 同一个文件可能被 Python 以 Teleport 和 interfaces.Teleport 两个名字加载，
-	// 类对象的 __module__ 不一定和当前遍历到的模块名完全一致。
-	std::string::size_type pos = moduleName.find_last_of('.');
-	return pos == std::string::npos ? moduleName : moduleName.substr(pos + 1);
-}
-
-//-------------------------------------------------------------------------------------
-static void collectModuleTypes(PyObject* pyModule, const std::string& moduleName, std::map<std::string, PyObject*>& oldTypes)
-{
-	// reload dependency module 前收集旧类对象。
-	// 例如 Avatar 继承旧的 interfaces.Teleport.Teleport；只 reload Teleport.py 时，
-	// Avatar 的基类指针不会自动变成新类对象，所以后续需要把新类属性拷贝回旧类对象。
-	// 这里兼容两种模块名：完整包名 interfaces.Teleport 和历史裸名 Teleport。
-	std::string moduleLeafName = getPythonModuleLeafName(moduleName);
-	PyObject* pyDict = PyModule_GetDict(pyModule);
-	if (!pyDict)
-		return;
-
+	PyObject* dict = PyModule_GetDict(module);
 	PyObject* key = NULL;
 	PyObject* value = NULL;
 	Py_ssize_t pos = 0;
-	while (PyDict_Next(pyDict, &pos, &key, &value))
+	while (dict && PyDict_Next(dict, &pos, &key, &value))
 	{
 		if (!PyUnicode_Check(key) || !PyType_Check(value))
 			continue;
-
-		PyObject* pyTypeModule = PyObject_GetAttrString(value, "__module__");
-		if (!pyTypeModule)
+		PyObject* typeModule = PyObject_GetAttrString(value, "__module__");
+		if (!typeModule)
 		{
 			PyErr_Clear();
 			continue;
 		}
-
-		const char* typeModule = PyUnicode_AsUTF8(pyTypeModule);
-		std::string typeModuleName = typeModule ? typeModule : "";
-		bool sameModule = typeModuleName == moduleName ||
-			getPythonModuleLeafName(typeModuleName) == moduleLeafName;
-		Py_DECREF(pyTypeModule);
-
-		if (!sameModule)
+		const char* typeModuleName = PyUnicode_AsUTF8(typeModule);
+		bool declaredHere = typeModuleName && moduleName == typeModuleName;
+		Py_DECREF(typeModule);
+		if (!declaredHere)
 			continue;
-
-		const char* name = PyUnicode_AsUTF8(key);
-		if (!name)
+		const char* typeName = PyUnicode_AsUTF8(key);
+		if (!typeName)
 		{
 			PyErr_Clear();
 			continue;
 		}
-
 		Py_INCREF(value);
-		oldTypes[name] = value;
+		oldTypes[typeName] = value;
 	}
 }
 
-//-------------------------------------------------------------------------------------
-static bool shouldSkipTypeAttr(const std::string& attrName)
+static void patchOldTypes(PyObject* reloadedModule, std::map<std::string, PyObject*>& oldTypes)
 {
-	// __dict__/__weakref__ 是 Python 类型对象上的特殊描述符，不应从新类拷贝覆盖旧类。
-	return attrName == "__dict__" || attrName == "__weakref__";
-}
-
-//-------------------------------------------------------------------------------------
-static bool shouldReportStaleTypeAttr(const std::string& attrName)
-{
-	// 删除方法时旧类上会保留旧属性。为了让开发者知道“删除没有真正生效”，
-	// 只报告普通业务属性/方法；Python 内部双下划线属性噪声较大，不计入 stale attrs。
-	return !(attrName.size() >= 4 &&
-		attrName[0] == '_' && attrName[1] == '_' &&
-		attrName[attrName.size() - 1] == '_' && attrName[attrName.size() - 2] == '_');
-}
-
-//-------------------------------------------------------------------------------------
-static void patchOldTypeFromNewType(PyObject* pyOldType, PyObject* pyNewType)
-{
-	// 将 reload 后新类对象上的属性同步到 reload 前的旧类对象。
-	// 这样未修改的 Entity 主脚本不需要额外 reload，也能通过旧基类对象拿到新的 interface 方法实现。
-	// 注意这里主要解决“方法替换/新增”的场景；删除旧方法不会强行从旧类删除，以降低破坏性。
-	PyObject* pyNewDict = PyObject_GetAttrString(pyNewType, "__dict__");
-	if (!pyNewDict)
+	for (std::map<std::string, PyObject*>::iterator type = oldTypes.begin(); type != oldTypes.end(); ++type)
 	{
-		PyErr_Clear();
-		return;
-	}
-
-	PyObject* pyItems = PyMapping_Items(pyNewDict);
-	if (!pyItems)
-	{
-		Py_DECREF(pyNewDict);
-		PyErr_Clear();
-		return;
-	}
-
-	Py_ssize_t size = PyList_Size(pyItems);
-	for (Py_ssize_t i = 0; i < size; ++i)
-	{
-		PyObject* pyItem = PyList_GetItem(pyItems, i);
-		if (!pyItem || !PyTuple_Check(pyItem) || PyTuple_Size(pyItem) != 2)
-			continue;
-
-		PyObject* pyKey = PyTuple_GET_ITEM(pyItem, 0);
-		PyObject* pyValue = PyTuple_GET_ITEM(pyItem, 1);
-		if (!PyUnicode_Check(pyKey))
-			continue;
-
-		const char* key = PyUnicode_AsUTF8(pyKey);
-		if (!key)
+		PyObject* newType = PyObject_GetAttrString(reloadedModule, type->first.c_str());
+		if (!newType)
 		{
 			PyErr_Clear();
+			Py_DECREF(type->second);
 			continue;
 		}
 
-		if (shouldSkipTypeAttr(key))
-			continue;
-
-		if (PyObject_SetAttrString(pyOldType, key, pyValue) == -1)
+		if (PyType_Check(newType) && newType != type->second)
 		{
-			WARNING_MSG(fmt::format("EntityDef::patchOldTypeFromNewType: set attr({}) failed.\n", key));
-			PyErr_Clear();
-		}
-	}
-
-	Py_DECREF(pyItems);
-
-	PyObject* pyOldDict = PyObject_GetAttrString(pyOldType, "__dict__");
-	if (pyOldDict)
-	{
-		PyObject* pyOldItems = PyMapping_Items(pyOldDict);
-		if (pyOldItems)
-		{
-			Py_ssize_t oldSize = PyList_Size(pyOldItems);
-			for (Py_ssize_t i = 0; i < oldSize; ++i)
+			PyObject* newDict = PyObject_GetAttrString(newType, "__dict__");
+			PyObject* items = newDict ? PyMapping_Items(newDict) : NULL;
+			if (items)
 			{
-				PyObject* pyItem = PyList_GetItem(pyOldItems, i);
-				if (!pyItem || !PyTuple_Check(pyItem) || PyTuple_Size(pyItem) != 2)
-					continue;
-
-				PyObject* pyKey = PyTuple_GET_ITEM(pyItem, 0);
-				if (!PyUnicode_Check(pyKey))
-					continue;
-
-				const char* key = PyUnicode_AsUTF8(pyKey);
-				if (!key)
+				for (Py_ssize_t i = 0; i < PyList_Size(items); ++i)
 				{
-					PyErr_Clear();
-					continue;
+					PyObject* item = PyList_GetItem(items, i);
+					PyObject* attr = PyTuple_GET_ITEM(item, 0);
+					PyObject* value = PyTuple_GET_ITEM(item, 1);
+					const char* attrName = PyUnicode_Check(attr) ? PyUnicode_AsUTF8(attr) : NULL;
+					if (!attrName || strcmp(attrName, "__dict__") == 0 || strcmp(attrName, "__weakref__") == 0)
+						continue;
+					if (PyObject_SetAttrString(type->second, attrName, value) == -1)
+						PyErr_Clear();
 				}
-
-				if (!shouldReportStaleTypeAttr(key) || PyMapping_HasKey(pyNewDict, pyKey))
-					continue;
-
-				++g_reloadStats.staleAttrsKept;
-				WARNING_MSG(fmt::format("EntityDef::patchOldTypeFromNewType: stale attr kept on old class, attr={}. "
-					"Deleted script attributes are not removed during safe reload.\n", key));
+				Py_DECREF(items);
 			}
-
-			Py_DECREF(pyOldItems);
-		}
-		else
-		{
-			PyErr_Clear();
-		}
-
-		Py_DECREF(pyOldDict);
-	}
-	else
-	{
-		PyErr_Clear();
-	}
-
-	Py_DECREF(pyNewDict);
-	PyType_Modified((PyTypeObject*)pyOldType);
-}
-
-//-------------------------------------------------------------------------------------
-static void patchReloadedModuleTypes(PyObject* pyModule, const std::map<std::string, PyObject*>& oldTypes)
-{
-	// 对一个刚 reload 完的模块，把其中同名新类同步回 reload 前收集到的旧类对象。
-	// 如果新模块没有同名类或同名对象不再是 type，则跳过，避免误改普通变量。
-	std::map<std::string, PyObject*>::const_iterator iter = oldTypes.begin();
-	for (; iter != oldTypes.end(); ++iter)
-	{
-		PyObject* pyNewType = PyObject_GetAttrString(pyModule, iter->first.c_str());
-		if (!pyNewType)
-		{
-			PyErr_Clear();
-			continue;
+			else
+			{
+				PyErr_Clear();
+			}
+			Py_XDECREF(newDict);
+			PyType_Modified(reinterpret_cast<PyTypeObject*>(type->second));
 		}
 
-		if (PyType_Check(pyNewType) && pyNewType != iter->second)
-			patchOldTypeFromNewType(iter->second, pyNewType);
-
-		Py_DECREF(pyNewType);
+		Py_DECREF(newType);
+		Py_DECREF(type->second);
 	}
-}
-
-//-------------------------------------------------------------------------------------
-static void releaseCollectedTypes(std::map<std::string, PyObject*>& oldTypes)
-{
-	// collectModuleTypes 对旧类对象做了 INCREF，reload/patch 结束后统一释放。
-	std::map<std::string, PyObject*>::iterator iter = oldTypes.begin();
-	for (; iter != oldTypes.end(); ++iter)
-		Py_DECREF(iter->second);
-
 	oldTypes.clear();
 }
 
-//-------------------------------------------------------------------------------------
-static void rememberInitialScriptFileStamp(const std::string& moduleName, const std::string& filePath)
+static void releaseOldTypes(std::map<std::string, PyObject*>& oldTypes)
 {
-	// 进程启动时导入 Entity/Component 主模块会经过 loadScriptModule，
-	// 在这里记录初始文件版本戳，后续 reloadScript(False) 才能判断主模块是否真的变化。
-	if (filePath.empty())
-		return;
-
-	uint64 currStamp = getScriptFileStamp(filePath);
-	if (currStamp > 0)
-	{
-		g_scriptModuleStamps[moduleName] = currStamp;
-		g_scriptFileStamps[filePath] = currStamp;
-	}
+	for (std::map<std::string, PyObject*>::iterator type = oldTypes.begin(); type != oldTypes.end(); ++type)
+		Py_DECREF(type->second);
+	oldTypes.clear();
 }
 
-//-------------------------------------------------------------------------------------
-static std::string getCurrentComponentScriptPath(const std::string& entitiesPath)
+static void rememberLoadedScriptStamps()
 {
-	// 把 scripts 根目录收敛到当前进程真正可执行的脚本目录。
-	// cellapp 只看 scripts/cell，baseapp 只看 scripts/base，避免跨组件扫描导致 import 错误。
-	std::string dependencyPath = normalizePluginPath(entitiesPath);
-	while (dependencyPath.size() > 0 && dependencyPath[dependencyPath.size() - 1] != '/' && dependencyPath[dependencyPath.size() - 1] != '\\')
-		dependencyPath += "/";
-
-	switch (g_componentType)
-	{
-	case BASEAPP_TYPE:
-		dependencyPath += "base";
-		break;
-	case CELLAPP_TYPE:
-		dependencyPath += "cell";
-		break;
-	default:
-		return "";
-	}
-
-	return dependencyPath;
-}
-
-//-------------------------------------------------------------------------------------
-static void rememberLoadedDependencyScriptFileStamps(const std::string& entitiesPath)
-{
-	// 启动阶段 Entity 主脚本 import 的 interface/helper 模块不会经过 loadScriptModule。
-	// 如果不给这些已加载模块建立文件版本戳基线，第一次 reloadScript(False) 就只能把它们当成未知模块。
-	// 这里直接遍历 sys.modules，将当前组件脚本目录下已经加载的 .py 全部纳入追踪。
-	std::string dependencyPath = getCurrentComponentScriptPath(entitiesPath);
-	if (dependencyPath.empty() || access(dependencyPath.c_str(), 0) != 0)
-		return;
-
-	std::string rootPath = dependencyPath;
-	while (rootPath.size() > 0 && (rootPath[rootPath.size() - 1] == '/' || rootPath[rootPath.size() - 1] == '\\'))
-		rootPath.erase(rootPath.size() - 1, 1);
-
-	PyObject* sysModules = PyImport_GetModuleDict();
+	const std::vector<std::string> roots = reloadScriptRoots();
+	PyObject* modules = PyImport_GetModuleDict();
 	PyObject* key = NULL;
 	PyObject* value = NULL;
 	Py_ssize_t pos = 0;
-	uint32 tracked = 0;
-	while (PyDict_Next(sysModules, &pos, &key, &value))
+	while (PyDict_Next(modules, &pos, &key, &value))
+	{
+		if (!PyModule_Check(value))
+			continue;
+		std::string filePath = pythonModuleFile(value);
+		if (!isReloadableScriptFile(filePath, roots))
+			continue;
+		uint64 stamp = scriptFileStamp(filePath);
+		if (stamp > 0)
+			g_scriptFileStamps[filePath] = stamp;
+	}
+}
+
+static bool reloadChangedScriptModules()
+{
+	struct Candidate
+	{
+		std::string moduleName;
+		std::string filePath;
+		uint64 stamp;
+		PyObject* module;
+		bool pluginEntry;
+		std::map<std::string, PyObject*> oldTypes;
+	};
+
+	const std::vector<std::string> roots = reloadScriptRoots();
+	const std::set<std::string> pluginEntries = pluginEntryModuleNames();
+	std::vector<Candidate> candidates;
+	std::set<std::string> changedFiles;
+	std::set<std::string> unchangedFiles;
+	PyObject* modules = PyImport_GetModuleDict();
+	PyObject* key = NULL;
+	PyObject* value = NULL;
+	Py_ssize_t pos = 0;
+	while (PyDict_Next(modules, &pos, &key, &value))
 	{
 		if (!PyUnicode_Check(key) || !PyModule_Check(value))
 			continue;
+		std::string filePath = pythonModuleFile(value);
+		if (!isReloadableScriptFile(filePath, roots))
+			continue;
+
+		uint64 stamp = scriptFileStamp(filePath);
+		std::map<std::string, uint64>::const_iterator previous = g_scriptFileStamps.find(filePath);
+		if (stamp == 0 || (previous != g_scriptFileStamps.end() && previous->second == stamp))
+		{
+			unchangedFiles.insert(filePath);
+			continue;
+		}
 
 		const char* moduleName = PyUnicode_AsUTF8(key);
 		if (!moduleName)
@@ -505,47 +313,341 @@ static void rememberLoadedDependencyScriptFileStamps(const std::string& entities
 			PyErr_Clear();
 			continue;
 		}
-
-		std::string filePath = getPyModuleFilePath(value);
-		if (filePath.empty() || filePath.find(rootPath) != 0)
-			continue;
-
-		rememberInitialScriptFileStamp(moduleName, filePath);
-		++tracked;
+		Candidate candidate = { moduleName, filePath, stamp, value,
+			pluginEntries.find(moduleName) != pluginEntries.end(), std::map<std::string, PyObject*>() };
+		Py_INCREF(value);
+		if (!candidate.pluginEntry)
+			collectDeclaredTypes(value, moduleName, candidate.oldTypes);
+		candidates.push_back(candidate);
+		changedFiles.insert(filePath);
 	}
 
-	INFO_MSG(fmt::format("EntityDef::rememberLoadedDependencyScriptFileStamps: path={}, tracked={}.\n",
-		dependencyPath, tracked));
+	g_reloadStats.changedFiles = static_cast<uint32>(changedFiles.size());
+	g_reloadStats.skippedFiles = static_cast<uint32>(unchangedFiles.size());
+	std::map<std::string, bool> fileSucceeded;
+	for (std::set<std::string>::const_iterator iter = changedFiles.begin(); iter != changedFiles.end(); ++iter)
+		fileSucceeded[*iter] = true;
+
+	for (std::vector<Candidate>::iterator iter = candidates.begin(); iter != candidates.end(); ++iter)
+	{
+		// 插件入口由 PluginRuntime 统一执行 onFini -> reload -> onInit，通用扫描只负责发现变更。
+		// PluginRuntime owns onFini -> reload -> onInit for entry modules; the generic scan only detects their changes.
+		if (iter->pluginEntry)
+		{
+			Py_DECREF(iter->module);
+			continue;
+		}
+
+		PyObject* reloaded = PyImport_ReloadModule(iter->module);
+		Py_DECREF(iter->module);
+		if (!reloaded)
+		{
+			ERROR_MSG(fmt::format("EntityDef::reload: failed to reload module [{}], file=[{}].\n",
+				iter->moduleName, iter->filePath));
+			PyErr_Print();
+			fileSucceeded[iter->filePath] = false;
+			g_reloadStats.ok = false;
+			releaseOldTypes(iter->oldTypes);
+			continue;
+		}
+		patchOldTypes(reloaded, iter->oldTypes);
+		Py_DECREF(reloaded);
+		++g_reloadStats.reloadedModules;
+	}
+
+	for (std::vector<Candidate>::const_iterator iter = candidates.begin(); iter != candidates.end(); ++iter)
+	{
+		// 只有同一物理文件的所有模块别名都成功后才提交文件戳，失败项下一轮仍会重试。
+		// Commit a file stamp only after every module alias succeeds, so failures remain retryable.
+		if (fileSucceeded[iter->filePath])
+			g_scriptFileStamps[iter->filePath] = iter->stamp;
+	}
+
+	for (std::set<std::string>::const_iterator iter = changedFiles.begin(); iter != changedFiles.end(); ++iter)
+		INFO_MSG(fmt::format("EntityDef::reload: changed script file [{}].\n", *iter));
+	return g_reloadStats.ok;
 }
 
-//-------------------------------------------------------------------------------------
-static void logReloadChangedFiles()
+// 方法 UType 的查找发生在各自通信域，因此三个域必须独立分配。
+// Method UType lookup is scoped to its communication domain, so each domain owns an allocator.
+struct ModuleMethodUTypeAllocators
 {
-	// 本轮 EntityDef reload 完成后输出变更文件汇总。
-	// 只逐条打印真正 reload 的文件，未变化文件只给数量，方便从日志里直接定位本次热更内容。
-	g_reloadStats.changedFiles = (uint32)g_reloadChangedFiles.size();
-	g_reloadStats.skippedFiles = (uint32)g_reloadSkippedFiles.size();
+	MethodUTypeAllocator cell;
+	MethodUTypeAllocator base;
+	MethodUTypeAllocator client;
+};
 
-	if (g_reloadChangedFiles.empty())
+std::map<ScriptDefModule*, ModuleMethodUTypeAllocators> g_methodUTypeAllocators;
+
+ENTITY_PROPERTY_UID g_propertyUtypeAuto = 1;
+std::vector<ENTITY_PROPERTY_UID> g_propertyUtypes;
+
+static MethodUTypeAllocator& methodUTypeAllocator(ScriptDefModule* pScriptModule,
+	COMPONENT_TYPE domain)
+{
+	ModuleMethodUTypeAllocators& allocators = g_methodUTypeAllocators[pScriptModule];
+	if (domain == CELLAPP_TYPE)
+		return allocators.cell;
+	if (domain == BASEAPP_TYPE)
+		return allocators.base;
+
+	return allocators.client;
+}
+
+static MethodDescription* findMethodDescription(ScriptDefModule* pScriptModule,
+	COMPONENT_TYPE domain, ENTITY_METHOD_UID utype)
+{
+	if (domain == CELLAPP_TYPE)
+		return pScriptModule->findCellMethodDescription(utype);
+	if (domain == BASEAPP_TYPE)
+		return pScriptModule->findBaseMethodDescription(utype);
+
+	return pScriptModule->findClientMethodDescription(utype);
+}
+
+static bool assignMethodUType(const std::string& moduleName,
+	MethodDescription* pMethodDescription, ScriptDefModule* pScriptModule)
+{
+	const COMPONENT_TYPE domain = static_cast<COMPONENT_TYPE>(pMethodDescription->domain());
+	MethodUTypeAllocator& allocator = methodUTypeAllocator(pScriptModule, domain);
+	ENTITY_METHOD_UID utype = pMethodDescription->getUType();
+
+	if (utype != 0)
 	{
-		INFO_MSG(fmt::format("EntityDef::reload: no changed script files, skippedFiles={}.\n",
-			g_reloadSkippedFiles.size()));
-		return;
+		MethodDescription* pConflict = findMethodDescription(pScriptModule, domain, utype);
+		if (pConflict != NULL)
+		{
+			ERROR_MSG(fmt::format(
+				"EntityDef::assignMethodUType: {}.{}, 'Utype' {} conflicts with {}.{} in the same domain({}).\n",
+				moduleName, pMethodDescription->getName(), utype, moduleName,
+				pConflict->getName(), domain));
+			return false;
+		}
+
+		allocator.reserve(utype);
+		return true;
 	}
 
-	INFO_MSG(fmt::format("EntityDef::reload: changed script files count={}, skippedFiles={}.\n",
-		g_reloadChangedFiles.size(), g_reloadSkippedFiles.size()));
-
-	std::vector<std::string>::iterator iter = g_reloadChangedFiles.begin();
-	for (; iter != g_reloadChangedFiles.end(); ++iter)
+	// 暴露方法和 ClientMethods 属于客户端协议，从低位稳定增长；私有方法从高位增长，互不推移。
+	// Exposed methods and ClientMethods are client protocol. They grow from the low end,
+	// while private server methods grow from the high end so either side cannot renumber the other.
+	const bool clientVisible = domain == CLIENT_TYPE || pMethodDescription->isExposed() != MethodDescription::NO_EXPOSED;
+	const bool allocated = clientVisible ?
+		allocator.allocateClientVisible(utype) : allocator.allocateServerPrivate(utype);
+	if (!allocated)
 	{
-		INFO_MSG(fmt::format("EntityDef::reload: changed script file: {}\n", (*iter)));
+		ERROR_MSG(fmt::format(
+			"EntityDef::assignMethodUType: no free method UType remains for {}.{} in domain({}).\n",
+			moduleName, pMethodDescription->getName(), domain));
+		return false;
 	}
 
-	if (g_reloadStats.duplicateModulePatches > 0 || g_reloadStats.staleAttrsKept > 0)
+	pMethodDescription->setUType(utype);
+	return true;
+}
+
+template<typename T>
+static void appendClientDigestValue(KBE_MD5& digest, const T& value)
+{
+	digest.append(&value, sizeof(T));
+}
+
+static void appendClientDigestString(KBE_MD5& digest, const char* value)
+{
+	const size_t length = value == NULL ? 0 : std::strlen(value);
+	const uint32 wireLength = static_cast<uint32>(length);
+	appendClientDigestValue(digest, wireLength);
+	if (length > 0)
+		digest.append(value, length);
+}
+
+static void appendClientDigestDataTypeRef(KBE_MD5& digest, DataType* pDataType)
+{
+	const DATATYPE_UID dataTypeUType = pDataType->id();
+	appendClientDigestValue(digest, dataTypeUType);
+	appendClientDigestString(digest, pDataType->getName());
+	appendClientDigestString(digest, pDataType->aliasName());
+}
+
+static void appendClientDigestDataType(KBE_MD5& digest, DataType* pDataType)
+{
+	appendClientDigestDataTypeRef(digest, pDataType);
+	const DATATYPE dataType = pDataType->type();
+	const int32 wireDataType = static_cast<int32>(dataType);
+	appendClientDigestValue(digest, wireDataType);
+
+	if (dataType == DATA_TYPE_FIXEDARRAY)
 	{
-		INFO_MSG(fmt::format("EntityDef::reload: duplicateModulePatches={}, staleAttrsKept={}.\n",
-			g_reloadStats.duplicateModulePatches, g_reloadStats.staleAttrsKept));
+		FixedArrayType* pArrayType = static_cast<FixedArrayType*>(pDataType);
+		appendClientDigestDataTypeRef(digest, pArrayType->getDataType());
+	}
+	else if (dataType == DATA_TYPE_FIXEDDICT)
+	{
+		FixedDictType* pDictType = static_cast<FixedDictType*>(pDataType);
+		FixedDictType::FIXEDDICT_KEYTYPE_MAP& keyTypes = pDictType->getKeyTypes();
+		const uint32 keyCount = static_cast<uint32>(keyTypes.size());
+		appendClientDigestValue(digest, keyCount);
+		for (FixedDictType::FIXEDDICT_KEYTYPE_MAP::const_iterator iter = keyTypes.begin();
+			iter != keyTypes.end(); ++iter)
+		{
+			appendClientDigestString(digest, iter->first.c_str());
+			appendClientDigestDataTypeRef(digest, iter->second->dataType);
+		}
+	}
+	else if (dataType == DATA_TYPE_ENTITY_COMPONENT)
+	{
+		EntityComponentType* pComponentType = static_cast<EntityComponentType*>(pDataType);
+		ScriptDefModule* pComponentModule = pComponentType->pScriptDefModule();
+		appendClientDigestString(digest, pComponentModule->getName());
+		const ENTITY_SCRIPT_UID moduleUType = pComponentModule->getUType();
+		appendClientDigestValue(digest, moduleUType);
+	}
+}
+
+static void appendClientDigestProperty(KBE_MD5& digest, const PropertyDescription* pProperty)
+{
+	appendClientDigestString(digest, pProperty->getName());
+	appendClientDigestString(digest, pProperty->getDefaultValStr());
+	appendClientDigestDataTypeRef(digest, pProperty->getDataType());
+	const ENTITY_PROPERTY_UID propertyUType = pProperty->getUType();
+	const uint32 flags = pProperty->getFlags();
+	const int16 aliasID = pProperty->aliasID();
+	appendClientDigestValue(digest, propertyUType);
+	appendClientDigestValue(digest, flags);
+	appendClientDigestValue(digest, aliasID);
+}
+
+static void appendClientDigestMethod(KBE_MD5& digest, COMPONENT_TYPE domain,
+	const MethodDescription* pMethod)
+{
+	appendClientDigestValue(digest, domain);
+	appendClientDigestString(digest, pMethod->getName());
+	const ENTITY_METHOD_UID methodUType = pMethod->getUType();
+	const MethodDescription::EXPOSED_TYPE exposedType = pMethod->isExposed();
+	const int16 aliasID = pMethod->aliasID();
+	appendClientDigestValue(digest, methodUType);
+	appendClientDigestValue(digest, exposedType);
+	appendClientDigestValue(digest, aliasID);
+
+	std::vector<DataType*>& argTypes = const_cast<MethodDescription*>(pMethod)->getArgTypes();
+	const uint32 argCount = static_cast<uint32>(argTypes.size());
+	appendClientDigestValue(digest, argCount);
+	for (std::vector<DataType*>::const_iterator iter = argTypes.begin(); iter != argTypes.end(); ++iter)
+		appendClientDigestDataTypeRef(digest, *iter);
+}
+
+void EntityDef::buildClientDigest()
+{
+	__clientMd5.clear();
+	static const uint32 digestFormatVersion = 2;
+	appendClientDigestValue(__clientMd5, digestFormatVersion);
+	// Alias switches change the on-wire width of entity IDs, property IDs, method IDs,
+	// and module IDs. Include them before schema data so configuration drift is rejected
+	// during login instead of corrupting later packet decoding.
+	// 别名开关会改变实体、属性、方法和模块 ID 的线协议宽度；在 schema 前纳入摘要，
+	// 让配置漂移在登录阶段被拒绝，避免进入业务阶段后才发生数据包错位解析。
+	const uint8 entityAliasEnabled = entityAliasID() ? 1 : 0;
+	const uint8 entityDefAliasEnabled = entitydefAliasID() ? 1 : 0;
+	appendClientDigestValue(__clientMd5, entityAliasEnabled);
+	appendClientDigestValue(__clientMd5, entityDefAliasEnabled);
+
+	// SDK 会导出所有非内部类型，因此类型表也是客户端协议的一部分。
+	// SDKs export every non-internal type, so the exported type table is part of the client protocol.
+	const DataTypes::UID_DATATYPE_MAP& dataTypes = DataTypes::uid_dataTypes();
+	for (DataTypes::UID_DATATYPE_MAP::const_iterator iter = dataTypes.begin();
+		iter != dataTypes.end(); ++iter)
+	{
+		DataType* pDataType = iter->second;
+		if (pDataType->aliasName()[0] == '_')
+			continue;
+
+		appendClientDigestDataType(__clientMd5, pDataType);
+	}
+
+	for (SCRIPT_MODULES::const_iterator moduleIter = __scriptModules.begin();
+		moduleIter != __scriptModules.end(); ++moduleIter)
+	{
+		ScriptDefModule* pModule = moduleIter->get();
+		if (!pModule->hasClient())
+			continue;
+
+		appendClientDigestString(__clientMd5, pModule->getName());
+		const ENTITY_SCRIPT_UID moduleUType = pModule->getUType();
+		appendClientDigestValue(__clientMd5, moduleUType);
+		const uint8 componentModule = pModule->isComponentModule() ? 1 : 0;
+		appendClientDigestValue(__clientMd5, componentModule);
+
+		ScriptDefModule::PROPERTYDESCRIPTION_MAP& properties = pModule->getClientPropertyDescriptions();
+		const uint32 propertyCount = static_cast<uint32>(properties.size());
+		appendClientDigestValue(__clientMd5, propertyCount);
+		for (ScriptDefModule::PROPERTYDESCRIPTION_MAP::const_iterator iter = properties.begin();
+			iter != properties.end(); ++iter)
+		{
+			appendClientDigestProperty(__clientMd5, iter->second);
+		}
+
+		const COMPONENT_TYPE domains[] = { CLIENT_TYPE, BASEAPP_TYPE, CELLAPP_TYPE };
+		ScriptDefModule::METHODDESCRIPTION_MAP* methodMaps[] = {
+			&pModule->getClientMethodDescriptions(),
+			&pModule->getBaseExposedMethodDescriptions(),
+			&pModule->getCellExposedMethodDescriptions()
+		};
+		for (size_t domainIndex = 0; domainIndex < 3; ++domainIndex)
+		{
+			const uint32 methodCount = static_cast<uint32>(methodMaps[domainIndex]->size());
+			appendClientDigestValue(__clientMd5, methodCount);
+			for (ScriptDefModule::METHODDESCRIPTION_MAP::const_iterator iter = methodMaps[domainIndex]->begin();
+				iter != methodMaps[domainIndex]->end(); ++iter)
+			{
+				appendClientDigestMethod(__clientMd5, domains[domainIndex], iter->second);
+			}
+		}
+	}
+
+	__clientMd5.final();
+}
+
+// Property UIDs are allocated through one path so component fields and ordinary fields share the same collision rules.
+// 属性 UID 通过同一路径分配，使组件字段与普通字段遵守相同的冲突规则。
+static bool reservePropertyUType(const std::string& moduleName,
+	const std::string& propertyName,
+	int requestedUType,
+	ScriptDefModule* pScriptModule,
+	ENTITY_PROPERTY_UID& outUType)
+{
+	if (requestedUType > 0)
+	{
+		ENTITY_PROPERTY_UID utype = static_cast<ENTITY_PROPERTY_UID>(requestedUType);
+		if (requestedUType != static_cast<int>(utype))
+		{
+			ERROR_MSG(fmt::format("EntityDef::reservePropertyUType: Utype {} overflow in {}.{}.\n",
+				requestedUType, moduleName, propertyName));
+			return false;
+		}
+
+		if (pScriptModule->findPropertyDescription(utype, BASEAPP_TYPE) != NULL ||
+			pScriptModule->findPropertyDescription(utype, CELLAPP_TYPE) != NULL ||
+			pScriptModule->findPropertyDescription(utype, CLIENT_TYPE) != NULL)
+		{
+			ERROR_MSG(fmt::format("EntityDef::reservePropertyUType: Utype {} conflicts in {}.{}.\n",
+				requestedUType, moduleName, propertyName));
+			return false;
+		}
+
+		g_propertyUtypes.push_back(utype);
+		outUType = utype;
+		return true;
+	}
+
+	while (true)
+	{
+		ENTITY_PROPERTY_UID utype = g_propertyUtypeAuto++;
+		if (std::find(g_propertyUtypes.begin(), g_propertyUtypes.end(), utype) == g_propertyUtypes.end())
+		{
+			g_propertyUtypes.push_back(utype);
+			outUType = utype;
+			return true;
+		}
 	}
 }
 
@@ -560,6 +662,13 @@ EntityDef::~EntityDef()
 	EntityDef::finalise();
 }
 
+// Entity lookup is centralized in EntityCall so component ownership follows the existing 1.x hook.
+// 实体查找统一委托给 EntityCall，组件所有权因此复用现有 1.x 钩子。
+PyObject* EntityDef::tryGetEntity(COMPONENT_ID componentID, ENTITY_ID entityID)
+{
+	return EntityCall::tryGetEntity(componentID, entityID);
+}
+
 //-------------------------------------------------------------------------------------
 bool EntityDef::finalise(bool isReload)
 {
@@ -567,7 +676,8 @@ bool EntityDef::finalise(bool isReload)
 	MethodDescription::resetDescriptionCount();
 
 	EntityDef::__md5.clear();
-	g_methodUtypeAuto = 1;
+	EntityDef::__clientMd5.clear();
+	g_methodUTypeAllocators.clear();
 	EntityDef::_isInit = false;
 
 	g_propertyUtypeAuto = 1;
@@ -591,19 +701,14 @@ bool EntityDef::finalise(bool isReload)
 		EntityDef::__oldScriptTypeMappingUType.clear();
 	}
 
-	g_scriptUtype = 1;
 	EntityDef::__scriptModules.clear();
 	EntityDef::__scriptTypeMappingUType.clear();
-	g_methodCusUtypes.clear();
+	// EntityDef 重建协议表时同步清空插件发现缓存，热重载才能重新读取 plugins.xml 和 manifest。
+	// Clear plugin discovery state together with the EntityDef protocol table so reloads reread plugins.xml and manifests.
+	PluginManager::instance().finalise();
 	DataType::finalise();
 	DataTypes::finalise();
 	return true;
-}
-
-//-------------------------------------------------------------------------------------
-PyObject* EntityDef::tryGetEntity(COMPONENT_ID componentID, ENTITY_ID entityID)
-{
-	return __getEntityFunc(componentID, entityID);
 }
 
 //-------------------------------------------------------------------------------------
@@ -613,322 +718,14 @@ bool EntityDef::isReload()
 }
 
 //-------------------------------------------------------------------------------------
-bool EntityDef::reloadDependencyScriptModules(std::string entitiesPath)
-{
-	// __entitiesPath 指向用户 scripts 根目录。依赖热更必须收敛到当前进程所属目录：
-	// cellapp 只处理 scripts/cell，baseapp 只处理 scripts/base。
-	// 如果扫描整个 scripts，会在 cell 进程误 import base.Account，导致 KBEngine.Proxy 不存在。
-	std::string dependencyPath = getCurrentComponentScriptPath(entitiesPath);
-	if (dependencyPath.empty())
-	{
-		INFO_MSG(fmt::format("EntityDef::reloadDependencyScriptModules: skip componentType={}.\n",
-			COMPONENT_NAME_EX(g_componentType)));
-		return true;
-	}
-
-	if (access(dependencyPath.c_str(), 0) != 0)
-	{
-		// 某些组件或工具进程可能没有对应脚本目录，这不应阻断 reload。
-		WARNING_MSG(fmt::format("EntityDef::reloadDependencyScriptModules: dependency path({}) not found.\n",
-			dependencyPath));
-		return true;
-	}
-
-	// Entity/Component 主模块由 loadAllEntityScriptModules/loadAllComponentScriptModules 负责。
-	// 这里记录它们的名字，后续扫描到同名根目录脚本时跳过，避免重复 reload 破坏原有检查流程。
-	std::set<std::string> ownedScriptModules;
-	std::vector<ScriptDefModulePtr>::iterator iter = EntityDef::__scriptModules.begin();
-	for (; iter != EntityDef::__scriptModules.end(); ++iter)
-	{
-		ownedScriptModules.insert((*iter)->getName());
-
-		const ScriptDefModule::COMPONENTDESCRIPTION_MAP& componentDescrs = (*iter)->getComponentDescrs();
-		ScriptDefModule::COMPONENTDESCRIPTION_MAP::const_iterator compIter = componentDescrs.begin();
-		for (; compIter != componentDescrs.end(); ++compIter)
-		{
-			ownedScriptModules.insert(compIter->second->getName());
-		}
-	}
-
-	wchar_t* wentitiesPath = strutil::char2wchar(dependencyPath.c_str());
-	if (!wentitiesPath)
-	{
-		ERROR_MSG("EntityDef::reloadDependencyScriptModules: char2wchar entitiesPath failed.\n");
-		return false;
-	}
-
-	std::vector<std::wstring> results;
-	Resmgr::getSingleton().listPathRes(wentitiesPath, L"py", results);
-	free(wentitiesPath);
-
-	// rootPath 用来把绝对路径裁剪为相对模块路径，例如：
-	// D:/.../scripts/cell/interfaces/Teleport.py -> interfaces.Teleport。
-	std::string rootPath = dependencyPath;
-	while (rootPath.size() > 0 && (rootPath[rootPath.size() - 1] == '/' || rootPath[rootPath.size() - 1] == '\\'))
-		rootPath.erase(rootPath.size() - 1, 1);
-
-	// rootModules：cell/SpaceContext.py 这类当前组件根目录 helper。
-	// interfaceModules：cell/interfaces/Teleport.py 这类 mixin/interface，必须在 Entity 主脚本前 reload。
-	// otherModules：当前组件目录下其他子包，放在最后处理。
-	std::vector<std::string> rootModules;
-	std::vector<std::string> interfaceModules;
-	std::vector<std::string> otherModules;
-	// 兼容历史脚本曾经通过 import Teleport 直接导入 interface 文件的情况。
-	// 正常路径是 interfaces.Teleport，但 sys.modules 里可能还留有裸模块 Teleport。
-	std::vector<std::string> aliasModules;
-	std::vector<std::wstring>::iterator resultIter = results.begin();
-	for (; resultIter != results.end(); ++resultIter)
-	{
-		std::wstring wstrpath = (*resultIter);
-
-		if (wstrpath.find(L"__pycache__") != std::wstring::npos)
-			continue;
-
-		if (wstrpath.find(L"__init__.") != std::wstring::npos)
-			continue;
-
-		std::pair<std::wstring, std::wstring> pathPair = script::PyPlatform::splitPath(wstrpath);
-		std::pair<std::wstring, std::wstring> filePair = script::PyPlatform::splitText(pathPair.second);
-
-		if (filePair.first.size() == 0)
-			continue;
-
-		char* cpacketPath = strutil::wchar2char(pathPair.first.c_str());
-		char* cmoduleName = strutil::wchar2char(filePair.first.c_str());
-
-		if (!cpacketPath || !cmoduleName)
-		{
-			free(cpacketPath);
-			free(cmoduleName);
-			continue;
-		}
-
-		std::string packetPath = normalizePluginPath(cpacketPath);
-		std::string moduleName = cmoduleName;
-		free(cpacketPath);
-		free(cmoduleName);
-
-		if (packetPath.find(rootPath) == 0)
-			packetPath.erase(0, rootPath.size());
-
-		while (packetPath.size() > 0 && (packetPath[0] == '/' || packetPath[0] == '\\'))
-			packetPath.erase(0, 1);
-
-		strutil::kbe_replace(packetPath, "/", ".");
-		strutil::kbe_replace(packetPath, "\\", ".");
-
-		if (packetPath == "components")
-			continue;
-
-		// 根目录下的 Entity 主模块要交给原始 EntityDef 加载流程。
-		// 非 fullReload 时主模块会被 loadScriptModule 重新 import/reload 并做 def 校验。
-		if (packetPath.size() == 0 && ownedScriptModules.find(moduleName) != ownedScriptModules.end())
-			continue;
-
-		std::string fullModuleName = packetPath.size() == 0 ? moduleName : packetPath + "." + moduleName;
-
-		if (packetPath == "interfaces" || packetPath.find("interfaces.") == 0)
-			interfaceModules.push_back(fullModuleName);
-		else if (packetPath.size() == 0)
-			rootModules.push_back(fullModuleName);
-		else
-			otherModules.push_back(fullModuleName);
-
-		if (packetPath == "interfaces")
-			aliasModules.push_back(moduleName);
-	}
-
-	std::vector<std::string> modules;
-	// reload 顺序很重要：helper -> interfaces -> other -> Entity/Component 主脚本。
-	// 例如 Teleport.py import SpaceContext，则 SpaceContext 必须先刷新。
-	modules.insert(modules.end(), rootModules.begin(), rootModules.end());
-	modules.insert(modules.end(), interfaceModules.begin(), interfaceModules.end());
-	modules.insert(modules.end(), otherModules.begin(), otherModules.end());
-
-	PyObject* sysModules = PyImport_GetModuleDict();
-	uint32 reloaded = 0;
-	uint32 unchanged = 0;
-	uint32 skippedNotLoaded = 0;
-	uint32 aliasReloaded = 0;
-	uint32 aliasUnchanged = 0;
-	bool ok = true;
-	std::map<std::string, PyObject*> reloadedModulesByFile;
-
-	std::vector<std::string>::iterator moduleIter = modules.begin();
-	for (; moduleIter != modules.end(); ++moduleIter)
-	{
-		PyObject* pyModule = PyDict_GetItemString(sysModules, moduleIter->c_str());
-		if (pyModule)
-		{
-			// 只 reload 已经加载过的模块。热更不主动 import 新模块，避免执行未参与当前进程的脚本顶层代码。
-			std::string filePath = getPyModuleFilePath(pyModule);
-			uint64 currStamp = 0;
-			bool firstTrack = false;
-			bool changed = filePath.empty() || isTrackedScriptFileChanged(*moduleIter, filePath, currStamp, firstTrack);
-			rememberReloadFile(changed, *moduleIter, filePath);
-
-			if (!changed)
-			{
-				++unchanged;
-				continue;
-			}
-
-			std::map<std::string, PyObject*> oldTypes;
-			collectModuleTypes(pyModule, *moduleIter, oldTypes);
-
-			std::map<std::string, PyObject*>::iterator reloadedIter = reloadedModulesByFile.find(filePath);
-			if (!filePath.empty() && reloadedIter != reloadedModulesByFile.end())
-			{
-				// 同一个物理文件可能被 Python 以多个模块名加载。文件已经 reload 过时，
-				// 不再重复执行顶层代码，只用已 reload 模块的新类去 patch 当前模块名下的旧类对象。
-				patchReloadedModuleTypes(reloadedIter->second, oldTypes);
-				releaseCollectedTypes(oldTypes);
-				++g_reloadStats.duplicateModulePatches;
-				INFO_MSG(fmt::format("EntityDef::reloadDependencyScriptModules: patch duplicate module={}, file={} without second reload.\n",
-					(*moduleIter), filePath));
-				continue;
-			}
-
-			PyObject* pyReloadedModule = PyImport_ReloadModule(pyModule);
-			if (!pyReloadedModule)
-			{
-				ERROR_MSG(fmt::format("EntityDef::reloadDependencyScriptModules: reload module({}) failed.\n",
-					(*moduleIter)));
-				PyErr_Print();
-				releaseCollectedTypes(oldTypes);
-				ok = false;
-				continue;
-			}
-
-			patchReloadedModuleTypes(pyReloadedModule, oldTypes);
-
-			// 关键修复：patch 完后必须把模块里的属性指回被 patch 的旧类对象。
-			// 否则下次 reload 时 collectModuleTypes 会从模块里拿到第一次 reload 创建的新类对象，
-			// 而不是 Entity 实际继承的原始类。连续两次 reload 只有第一次能生效。
-			// 注意：只在这里（主模块路径）执行，alias duplicate 路径不执行，避免覆盖。
-			for (std::map<std::string, PyObject*>::const_iterator ot = oldTypes.begin(); ot != oldTypes.end(); ++ot)
-			{
-				if (PyObject_SetAttrString(pyReloadedModule, ot->first.c_str(), ot->second) == -1)
-				{
-					WARNING_MSG(fmt::format("EntityDef::reloadDependencyScriptModules: "
-						"reset module attr '{}' to old type failed.\n", ot->first));
-					PyErr_Clear();
-				}
-			}
-
-			releaseCollectedTypes(oldTypes);
-			if (!filePath.empty())
-			{
-				Py_INCREF(pyReloadedModule);
-				reloadedModulesByFile[filePath] = pyReloadedModule;
-			}
-			Py_DECREF(pyReloadedModule);
-			++reloaded;
-			++g_reloadStats.reloadedModules;
-
-			INFO_MSG(fmt::format("EntityDef::reloadDependencyScriptModules: reload changed module={}, file={}, firstTrack={}, stamp={}.\n",
-				(*moduleIter), filePath, firstTrack, currStamp));
-		}
-		else
-		{
-			// 未加载模块说明当前进程尚未用到它，跳过即可。
-			// 后续如果 Entity 主脚本 import 它，会由 Python 正常 import 到最新文件。
-			++skippedNotLoaded;
-		}
-	}
-
-	// 兼容 sys.path 中 interfaces 目录直接可见时产生的裸模块名。
-	// 如果不存在裸模块，说明脚本一直使用 interfaces.X 路径，直接跳过。
-	std::vector<std::string>::iterator aliasIter = aliasModules.begin();
-	for (; aliasIter != aliasModules.end(); ++aliasIter)
-	{
-		PyObject* pyModule = PyDict_GetItemString(sysModules, aliasIter->c_str());
-		if (!pyModule)
-			continue;
-
-		std::string filePath = getPyModuleFilePath(pyModule);
-		uint64 currStamp = 0;
-		bool firstTrack = false;
-		bool changed = filePath.empty() || isTrackedScriptFileChanged(*aliasIter, filePath, currStamp, firstTrack);
-		rememberReloadFile(changed, *aliasIter, filePath);
-
-		if (!changed)
-		{
-			++aliasUnchanged;
-			continue;
-		}
-
-		std::map<std::string, PyObject*> oldTypes;
-		collectModuleTypes(pyModule, *aliasIter, oldTypes);
-
-		std::map<std::string, PyObject*>::iterator reloadedIter = reloadedModulesByFile.find(filePath);
-		if (!filePath.empty() && reloadedIter != reloadedModulesByFile.end())
-		{
-			// 裸模块别名指向已 reload 的同一个文件时，只 patch 旧类，不重复执行模块顶层代码。
-			patchReloadedModuleTypes(reloadedIter->second, oldTypes);
-			releaseCollectedTypes(oldTypes);
-			++aliasReloaded;
-			++g_reloadStats.duplicateModulePatches;
-			INFO_MSG(fmt::format("EntityDef::reloadDependencyScriptModules: patch duplicate alias module={}, file={} without second reload.\n",
-				(*aliasIter), filePath));
-			continue;
-		}
-
-		PyObject* pyReloadedModule = PyImport_ReloadModule(pyModule);
-		if (!pyReloadedModule)
-		{
-			ERROR_MSG(fmt::format("EntityDef::reloadDependencyScriptModules: reload alias module({}) failed.\n",
-				(*aliasIter)));
-			PyErr_Print();
-			releaseCollectedTypes(oldTypes);
-			ok = false;
-			continue;
-		}
-
-		patchReloadedModuleTypes(pyReloadedModule, oldTypes);
-		releaseCollectedTypes(oldTypes);
-		if (!filePath.empty())
-		{
-			Py_INCREF(pyReloadedModule);
-			reloadedModulesByFile[filePath] = pyReloadedModule;
-		}
-		Py_DECREF(pyReloadedModule);
-		++aliasReloaded;
-		++g_reloadStats.reloadedModules;
-
-		INFO_MSG(fmt::format("EntityDef::reloadDependencyScriptModules: reload changed alias module={}, file={}, firstTrack={}, stamp={}.\n",
-			(*aliasIter), filePath, firstTrack, currStamp));
-	}
-
-	INFO_MSG(fmt::format("EntityDef::reloadDependencyScriptModules: path={}, modules={}, reloaded={}, unchanged={}, skippedNotLoaded={}, aliasReloaded={}, aliasUnchanged={}, ok={}.\n",
-		dependencyPath, modules.size(), reloaded, unchanged, skippedNotLoaded, aliasReloaded, aliasUnchanged, ok));
-
-	std::map<std::string, PyObject*>::iterator reloadedIter = reloadedModulesByFile.begin();
-	for (; reloadedIter != reloadedModulesByFile.end(); ++reloadedIter)
-		Py_DECREF(reloadedIter->second);
-
-	return ok;
-}
-
-//-------------------------------------------------------------------------------------
 ReloadScriptDefStats EntityDef::reload(bool fullReload)
 {
 	g_isReload = true;
 	g_reloadStats = ReloadScriptDefStats();
-	g_reloadChangedFiles.clear();
-	g_reloadSkippedFiles.clear();
-	g_reloadChangedFileKeys.clear();
-	g_reloadSkippedFileKeys.clear();
+	reloadChangedScriptModules();
 
-	script::entitydef::reload(fullReload);
-
-	// 先刷新当前组件目录下的 helper/interface 依赖模块，再刷新 Entity/Component 主模块。
-	// 这样 Avatar.py 重新定义 class 时继承到的是新的 interfaces.Teleport.Teleport。
-	if (!reloadDependencyScriptModules(EntityDef::__entitiesPath))
+	if (!g_reloadStats.ok)
 	{
-		g_reloadStats.ok = false;
-		WARNING_MSG("EntityDef::reload: dependency script reload has errors, abort current reload before entity refresh.\n");
-		logReloadChangedFiles();
 		g_isReload = false;
 		return g_reloadStats;
 	}
@@ -946,25 +743,41 @@ ReloadScriptDefStats EntityDef::reload(bool fullReload)
 		}
 
 		bool ret = finalise(true);
-		KBE_ASSERT(ret && "EntityDef::reload: finalise error!");
+		if (!ret)
+		{
+			ERROR_MSG("EntityDef::reload: finalise failed.\n");
+			g_reloadStats.ok = false;
+			g_isReload = false;
+			return g_reloadStats;
+		}
 
+		// 变更模块已在上面完成 reload；定义重建阶段只重新绑定类型，避免模块顶层代码执行两次。
+		// Changed modules were already reloaded above; definition rebuilding only rebinds types to avoid running module code twice.
+		g_isReload = false;
 		ret = initialize(EntityDef::__scriptBaseTypes, EntityDef::__loadComponentType);
-		KBE_ASSERT(ret && "EntityDef::reload: initialize error!");
+		if (!ret)
+		{
+			ERROR_MSG("EntityDef::reload: initialize failed.\n");
+			g_reloadStats.ok = false;
+			return g_reloadStats;
+		}
 	}
-	else
+	else if (g_reloadStats.changedFiles > 0)
 	{
-		if (!loadAllEntityScriptModules(EntityDef::__entitiesPath, EntityDef::__scriptBaseTypes))
+		// 增量路径只重新绑定已成功 reload 的类；协议描述与在线数据均保持不变。
+		// The incremental path only rebinds successfully reloaded classes; protocol descriptions and live data remain intact.
+		g_isReload = false;
+		if (!loadAllScriptModules(EntityDef::__entitiesPath, EntityDef::__scriptBaseTypes))
 			g_reloadStats.ok = false;
 	}
 
 	EntityDef::_isInit = true;
-	logReloadChangedFiles();
 	g_isReload = false;
 	return g_reloadStats;
 }
 
 //-------------------------------------------------------------------------------------
-bool EntityDef::initialize(std::vector<PyTypeObject*>& scriptBaseTypes,
+bool EntityDef::initialize(std::vector<PyTypeObject*>& scriptBaseTypes, 
 						   COMPONENT_TYPE loadComponentType)
 {
 	__loadComponentType = loadComponentType;
@@ -972,334 +785,227 @@ bool EntityDef::initialize(std::vector<PyTypeObject*>& scriptBaseTypes,
 
 	__entitiesPath = Resmgr::getSingleton().getPyUserScriptsPath();
 
-	g_entityFlagMapping["CELL"]									= ED_FLAG_CELL_PUBLIC;
-	g_entityFlagMapping["CELL_AND_CLIENT"]						= ED_FLAG_CELL_PUBLIC_AND_OWN;
-	g_entityFlagMapping["CELL_AND_CLIENTS"]						= ED_FLAG_ALL_CLIENTS;
-	g_entityFlagMapping["CELL_AND_OTHER_CLIENTS"]				= ED_FLAG_OTHER_CLIENTS;
-	g_entityFlagMapping["BASE_AND_CLIENT"]						= ED_FLAG_BASE_AND_CLIENT;
-	g_entityFlagMapping["BASE"]									= ED_FLAG_BASE;
-
 	g_entityFlagMapping["CELL_PUBLIC"]							= ED_FLAG_CELL_PUBLIC;
 	g_entityFlagMapping["CELL_PRIVATE"]							= ED_FLAG_CELL_PRIVATE;
 	g_entityFlagMapping["ALL_CLIENTS"]							= ED_FLAG_ALL_CLIENTS;
 	g_entityFlagMapping["CELL_PUBLIC_AND_OWN"]					= ED_FLAG_CELL_PUBLIC_AND_OWN;
-
+	g_entityFlagMapping["BASE_AND_CLIENT"]						= ED_FLAG_BASE_AND_CLIENT;
+	g_entityFlagMapping["BASE"]									= ED_FLAG_BASE;
 	g_entityFlagMapping["OTHER_CLIENTS"]						= ED_FLAG_OTHER_CLIENTS;
 	g_entityFlagMapping["OWN_CLIENT"]							= ED_FLAG_OWN_CLIENT;
 
 	std::string entitiesFile = __entitiesPath + "entities.xml";
 	std::string defFilePath = __entitiesPath + "entity_defs/";
-	std::string assetsTypesFile = defFilePath + "types.xml";
-
+	
+	// 插件类型按 plugins.xml 顺序先于宿主 assets 类型加载，确保宿主 .def 可以引用插件别名。
+	// Plugin types load in plugins.xml order before host asset types so host .def files can reference plugin aliases.
+	std::vector<PluginTypeFileDescriptor> pluginTypeFiles;
 	if (!PluginManager::instance().initialize())
 		return false;
 
-	// 插件 schema 前置：插件 types.xml 先于 assets/entity_defs/types.xml 加载。
-	// 这样 assets 的 .def 和 types.xml 可以直接引用启用插件提供的类型；启用插件即表示修改当前 assets schema。
-	const std::vector<PluginDescriptor>& plugins = PluginManager::instance().plugins();
-	if (!plugins.empty())
+	pluginTypeFiles = PluginManager::instance().getTypeFileDescriptors();
+	bool dataTypesInitialized = false;
+	for (std::vector<PluginTypeFileDescriptor>::const_iterator iter = pluginTypeFiles.begin();
+		iter != pluginTypeFiles.end(); ++iter)
 	{
-		INFO_MSG(fmt::format("EntityDef::initialize: loading plugin type files before assets types, plugins={}.\n",
-			plugins.size()));
-
-		bool dataTypesInitialized = false;
-
-		std::vector<PluginTypeFileDescriptor> pluginTypeFiles = PluginManager::instance().getTypeFileDescriptors();
-		for (std::vector<PluginTypeFileDescriptor>::const_iterator iter = pluginTypeFiles.begin(); iter != pluginTypeFiles.end(); ++iter)
-		{
-			INFO_MSG(fmt::format("EntityDef::initialize: loading plugin [{}] types [{}] with prefix [{}].\n",
-				iter->pluginName, iter->file, iter->pluginPrefix));
-
-			if (!dataTypesInitialized)
-			{
-				if (!DataTypes::initialize(iter->file, iter->pluginPrefix, iter->file))
-					return false;
-
-				dataTypesInitialized = true;
-			}
-			else
-			{
-				if (!DataTypes::loadTypes(iter->file, iter->pluginPrefix, iter->file))
-					return false;
-			}
-		}
-
 		if (!dataTypesInitialized)
 		{
-			if (!DataTypes::initialize(assetsTypesFile))
+			if (!DataTypes::initialize(iter->file, iter->pluginPrefix, iter->manifestFile))
 				return false;
+			dataTypesInitialized = true;
 		}
-		else
+		else if (!DataTypes::loadTypes(iter->file, iter->pluginPrefix, iter->manifestFile))
 		{
-			if (!DataTypes::loadTypes(assetsTypesFile))
-				return false;
-		}
-	}
-	else
-	{
-		// 没有启用插件类型时保持原 KBE 路径：初始化基础类型，然后读取 assets/entity_defs/types.xml。
-		if(!DataTypes::initialize(assetsTypesFile))
-			return false;
-	}
-
-	// 插件实体同样前置注册。plugins.xml 的顺序就是插件实体的 utype/MD5 顺序；
-	// assets/entities.xml 随后加载，若出现同名实体会启动失败，避免静默覆盖插件 schema。
-	const std::vector<PluginEntityDescriptor>& pluginEntities = PluginManager::instance().entities();
-	if (!pluginEntities.empty())
-	{
-		INFO_MSG(fmt::format("EntityDef::initialize: loading {} plugin entity definition(s) before assets entities.\n",
-			pluginEntities.size()));
-	}
-
-	for (std::vector<PluginEntityDescriptor>::const_iterator iter = pluginEntities.begin(); iter != pluginEntities.end(); ++iter)
-	{
-		if (findScriptModule(iter->name.c_str(), false))
-		{
-			ERROR_MSG(fmt::format("EntityDef::initialize: plugin entity [{}] conflicts with an existing entity.\n",
-				iter->name));
 			return false;
 		}
+	}
 
-		ScriptDefModule* pScriptModule = registerNewScriptDefModule(iter->name);
-		pScriptModule->setDefSourceFile(iter->defFullPath);
+	// 初始化宿主 assets 类型；没有插件类型时保持原有 1.x 初始化路径。
+	// Initialize host asset types; when no plugin types exist this preserves the original 1.x path.
+	if (!dataTypesInitialized && !DataTypes::initialize(defFilePath + "types.xml"))
+		return false;
+	if (dataTypesInitialized && !DataTypes::loadTypes(defFilePath + "types.xml", "", defFilePath + "types.xml"))
+		return false;
+
+	// 打开这个entities.xml文件
+	SmartPointer<XML> xml(new XML());
+	if(!xml->openSection(entitiesFile.c_str()))
+		return false;
+
+	// 插件和宿主实体共用同一套 utype、定义解析和 MD5 累积流程；插件先加载以固定协议顺序。
+	// Plugins and host entities share one utype, definition parser, and MD5 accumulation flow; plugins load first for a stable protocol order.
+	std::map<ScriptDefModule*, std::vector<std::string>> pendingAOIFilters;
+	auto loadEntityDefinition = [&](const std::string& moduleName, const std::string& entityDefPath,
+		const std::string& entityDefDirectory) -> bool
+	{
+		if (__scriptTypeMappingUType.find(moduleName) != __scriptTypeMappingUType.end())
+		{
+			ERROR_MSG(fmt::format("EntityDef::initialize: duplicate entity module [{}], definition [{}].\n",
+				moduleName, entityDefPath));
+			return false;
+		}
+
+		// 实体和解析期间插入的组件共享模块表，因此编号必须从模块表当前位置分配；独立计数器会在组件插入后复用编号。
+		// Entities and components inserted during parsing share one module table, so IDs must follow its current size; a separate counter reuses IDs after component insertion.
+		ENTITY_SCRIPT_UID moduleUType = static_cast<ENTITY_SCRIPT_UID>(__scriptModules.size() + 1);
+		__scriptTypeMappingUType[moduleName] = moduleUType;
+		ScriptDefModule* pScriptModule = new ScriptDefModule(moduleName, moduleUType);
+		EntityDef::__scriptModules.push_back(pScriptModule);
+		pScriptModule->setDefSourceFile(entityDefPath);
+
 		SmartPointer<XML> defxml(new XML());
-
-		if (!pluginFileExists(iter->defFullPath))
-		{
-			ERROR_MSG(fmt::format("EntityDef::initialize: plugin entity [{}] def not found [{}]\n",
-				iter->name, iter->defFullPath));
-			return false;
-		}
-
-		if (iter->hasBase && !pluginEntityScriptExists(*iter, "base"))
-		{
-			ERROR_MSG(fmt::format("EntityDef::initialize: plugin [{}] entity [{}] declared base but script not found, manifest [{}].\n",
-				iter->pluginName, iter->name, iter->manifestFile));
-			return false;
-		}
-
-		if (iter->hasCell && !pluginEntityScriptExists(*iter, "cell"))
-		{
-			ERROR_MSG(fmt::format("EntityDef::initialize: plugin [{}] entity [{}] declared cell but script not found, manifest [{}].\n",
-				iter->pluginName, iter->name, iter->manifestFile));
-			return false;
-		}
-
-		if (iter->hasClient && !pluginEntityScriptExists(*iter, "client"))
-		{
-			ERROR_MSG(fmt::format("EntityDef::initialize: plugin [{}] entity [{}] declared client but script not found, manifest [{}].\n",
-				iter->pluginName, iter->name, iter->manifestFile));
-			return false;
-		}
-
-		if (!defxml->openSection(iter->defFullPath.c_str()))
+		if(!defxml->openSection(entityDefPath.c_str()))
 			return false;
 
 		TiXmlNode* defNode = defxml->getRootNode();
-		if (defNode != NULL)
-		{
-			std::string pluginDefPath = iter->defFullPath;
-			std::string::size_type pos = pluginDefPath.find_last_of("/\\");
-			pluginDefPath = (pos == std::string::npos) ? "" : pluginDefPath.substr(0, pos + 1);
+		if(defNode == NULL)
+			return true;
 
-			if (!loadDefInfo(pluginDefPath, iter->name, defxml.get(), defNode, pScriptModule))
+		const auto* aoi = defxml->getRootElement()->FirstChildElement("AOI");
+		if (aoi)
+		{
+			const auto invalid = [&]()
 			{
-				ERROR_MSG(fmt::format("EntityDef::initialize: failed to load plugin entity({}) module!\n",
-					iter->name));
+				ERROR_MSG(fmt::format("EntityDef::initialize: invalid AOI policy in [{}].\n", entityDefPath));
 				return false;
+			};
+			if (aoi->NextSiblingElement("AOI"))
+				return invalid();
+			const char* mode = aoi->Attribute("mode");
+			for (const auto* attribute = aoi->FirstAttribute(); attribute; attribute = attribute->Next())
+				if (std::string_view(attribute->Name()) != "mode")
+					return invalid();
+
+			std::vector<std::string> names;
+			for (const auto* child = aoi->FirstChild(); child; child = child->NextSibling())
+			{
+				if (child->ToComment())
+					continue;
+				const auto* item = child->ToElement();
+				if (mode || !item || std::string_view(item->Value()) != "Item" || item->FirstAttribute())
+					return invalid();
+				const auto* text = item->FirstChild();
+				if (!text || !text->ToText() || text->NextSibling() || !*text->Value())
+					return invalid();
+				names.emplace_back(text->Value());
+			}
+			if (mode && std::string_view(mode) == "none")
+				pScriptModule->aoiFilter(AOIFilter(AOIFilter::Types{}));
+			else if (!mode && !names.empty())
+				pendingAOIFilters.emplace(pScriptModule, std::move(names));
+			else if (!mode || std::string_view(mode) != "all")
+				return invalid();
+		}
+
+		if(!loadDefInfo(entityDefDirectory, moduleName, defxml.get(), defNode, pScriptModule))
+		{
+			ERROR_MSG(fmt::format("EntityDef::initialize: failed to load entity({}) module from [{}].\n",
+				moduleName, entityDefPath));
+			return false;
+		}
+
+		if(!loadDetailLevelInfo(entityDefDirectory, moduleName, defxml.get(), defNode, pScriptModule))
+		{
+			ERROR_MSG(fmt::format("EntityDef::initialize: failed to load entity({}) DetailLevelInfo from [{}].\n",
+				moduleName, entityDefPath));
+			return false;
+		}
+
+		if(!pScriptModule->getDetailLevel().configured())
+		{
+			const PropertyDescription* pRestrictedProperty = NULL;
+			for(DETAIL_TYPE detailLevel = DETAIL_LEVEL_NEAR;
+				detailLevel < DETAIL_LEVEL_FAR && pRestrictedProperty == NULL; ++detailLevel)
+			{
+				ScriptDefModule::PROPERTYDESCRIPTION_MAP& detailProperties =
+					pScriptModule->getCellPropertyDescriptionsByDetailLevel(detailLevel);
+				for(ScriptDefModule::PROPERTYDESCRIPTION_MAP::const_iterator propertyIter = detailProperties.begin();
+					propertyIter != detailProperties.end(); ++propertyIter)
+				{
+					if((propertyIter->second->getFlags() & ENTITY_BROADCAST_OTHER_CLIENT_FLAGS) > 0)
+					{
+						pRestrictedProperty = propertyIter->second;
+						break;
+					}
+				}
 			}
 
-			if (!loadDetailLevelInfo(pluginDefPath, iter->name, defxml.get(), defNode, pScriptModule))
+			if(pRestrictedProperty != NULL)
 			{
-				ERROR_MSG(fmt::format("EntityDef::initialize: failed to load plugin entity({}) DetailLevelInfo!\n",
-					iter->name));
-				return false;
+				WARNING_MSG(fmt::format("EntityDef::initialize: entity({}) property({}) uses DetailLevel but has no DetailLevels; all ranges remain unlimited.\n",
+					moduleName, pRestrictedProperty->getName()));
 			}
 		}
 
 		pScriptModule->onLoaded();
+		return true;
+	};
+
+	// 插件实体定义使用插件自己的 entity_defs 目录解析 interfaces/components 相对路径。
+	// Plugin entity definitions resolve interfaces/components relative to the plugin's own entity_defs directory.
+	const std::vector<PluginEntityDescriptor>& pluginEntities = PluginManager::instance().entities();
+	for (std::vector<PluginEntityDescriptor>::const_iterator pluginIter = pluginEntities.begin();
+		pluginIter != pluginEntities.end(); ++pluginIter)
+	{
+		std::string pluginEntityDirectory = pluginIter->pluginRootPath + "/entity_defs/";
+		if (!loadEntityDefinition(pluginIter->name, pluginIter->defFullPath, pluginEntityDirectory))
+			return false;
 	}
 
-	// 打开这个entities.xml文件
-	// 允许纯脚本定义，则可能没有这个文件
-	if (access(entitiesFile.c_str(), 0) == 0)
+	// 获得entities.xml根节点, 如果没有定义一个entity那么直接返回true
+	TiXmlNode* node = xml->getRootNode();
+	const bool hasHostEntities = node != nullptr;
+	// 开始遍历所有的entity节点
+	if (node)
 	{
-		SmartPointer<XML> xml(new XML());
-		if (!xml->openSection(entitiesFile.c_str()))
-			return false;
-
-		// 获得entities.xml根节点, 如果没有定义一个entity那么直接返回true
-		TiXmlNode* node = xml->getRootNode();
-		if (node == NULL)
-			return true;
-
-		// 开始遍历所有的entity节点。插件实体已经前置注册，因此这里必须显式检查重名。
 		XML_FOR_BEGIN(node)
 		{
 			std::string moduleName = xml.get()->getKey(node);
-
-			if (findScriptModule(moduleName.c_str(), false))
-			{
-				const PluginEntityDescriptor* pluginEntity = PluginManager::instance().findEntity(moduleName);
-				if (pluginEntity)
-				{
-					ERROR_MSG(fmt::format("EntityDef::initialize: assets entity [{}] conflicts with plugin [{}] entity [{}], pluginManifest=[{}], assetsFile=[{}].\n",
-						moduleName, pluginEntity->pluginName, pluginEntity->name, pluginEntity->manifestFile, entitiesFile));
-				}
-				else
-				{
-					ERROR_MSG(fmt::format("EntityDef::initialize: assets entity [{}] is duplicated in assetsFile=[{}].\n",
-						moduleName, entitiesFile));
-				}
-				return false;
-			}
-
-			ScriptDefModule* pScriptModule = registerNewScriptDefModule(moduleName);
-
 			std::string deffile = defFilePath + moduleName + ".def";
-			pScriptModule->setDefSourceFile(deffile);
-			SmartPointer<XML> defxml(new XML());
-
-			if (!defxml->openSection(deffile.c_str()))
+			if (!loadEntityDefinition(moduleName, deffile, defFilePath))
 				return false;
-
-			TiXmlNode* defNode = defxml->getRootNode();
-			if (defNode == NULL)
-			{
-				// root节点下没有子节点了
-				continue;
-			}
-
-			// 加载def文件中的定义
-			if (!loadDefInfo(defFilePath, moduleName, defxml.get(), defNode, pScriptModule))
-			{
-				ERROR_MSG(fmt::format("EntityDef::initialize: failed to load entity({}) module!\n",
-					moduleName.c_str()));
-
-				return false;
-			}
-
-			// 尝试在主entity文件中加载detailLevel数据
-			if (!loadDetailLevelInfo(defFilePath, moduleName, defxml.get(), defNode, pScriptModule))
-			{
-				ERROR_MSG(fmt::format("EntityDef::initialize: failed to load entity({}) DetailLevelInfo!\n",
-					moduleName.c_str()));
-
-				return false;
-			}
-
-			pScriptModule->onLoaded();
 		}
 		XML_FOR_END(node);
 	}
 
-	if (!script::entitydef::initialize())
-		return false;
+	// 目标实体可能在观察者之后注册，等插件和宿主实体全部加载后再解析类型 ID。
+	for (const auto& entry : pendingAOIFilters)
+	{
+		AOIFilter::Types types;
+		for (const auto& name : entry.second)
+		{
+			auto* target = findScriptModule(name.c_str());
+			if (!target || target->isComponentModule())
+			{
+				ERROR_MSG(fmt::format("EntityDef::initialize: invalid AOI target [{}] for [{}].\n",
+					name, entry.first->getName()));
+				return false;
+			}
+			types.push_back(target->getUType());
+		}
+		entry.first->aoiFilter(AOIFilter(std::move(types)));
+	}
 
+	if (!hasHostEntities)
+		return true;
+
+	EntityDef::buildClientDigest();
 	EntityDef::md5().final();
 
 	if(loadComponentType == DBMGR_TYPE)
 		return true;
 
-	if (!loadAllEntityScriptModules(__entitiesPath, scriptBaseTypes))
-		return false;
-
-	rememberLoadedDependencyScriptFileStamps(__entitiesPath);
-
-	return initializeWatcher();
+	bool initialized = loadAllScriptModules(__entitiesPath, scriptBaseTypes) && initializeWatcher();
+	if (initialized)
+		rememberLoadedScriptStamps();
+	return initialized;
 }
 
 //-------------------------------------------------------------------------------------
-ScriptDefModule* EntityDef::registerNewScriptDefModule(const std::string& moduleName)
-{
-	ScriptDefModule* pScriptModule = findScriptModule(moduleName.c_str(), false);
-
-	if (!pScriptModule)
-	{
-		__scriptTypeMappingUType[moduleName] = g_scriptUtype;
-		pScriptModule = new ScriptDefModule(moduleName, g_scriptUtype++);
-		EntityDef::__scriptModules.push_back(pScriptModule);
-	}
-
-	return pScriptModule;
-}
-
-//-------------------------------------------------------------------------------------
-MethodDescription* EntityDef::createMethodDescription(ScriptDefModule* pScriptModule, ENTITY_METHOD_UID utype, COMPONENT_ID domain, const std::string& name, MethodDescription::EXPOSED_TYPE exposedType)
-{
-	if(utype > 0)
-		g_methodCusUtypes.push_back(utype);
-
-	// 如果配置中没有设置过utype, 则产生
-	if (utype == 0)
-	{
-		ENTITY_METHOD_UID muid = 0;
-		while (true)
-		{
-			muid = g_methodUtypeAuto++;
-			std::vector<ENTITY_METHOD_UID>::iterator iterutype =
-				std::find(g_methodCusUtypes.begin(), g_methodCusUtypes.end(), muid);
-
-			if (iterutype == g_methodCusUtypes.end())
-			{
-				break;
-			}
-		}
-
-		utype = muid;
-		g_methodCusUtypes.push_back(muid);
-	}
-	else
-	{
-		// 检查是否有重复的Utype
-		ENTITY_METHOD_UID muid = utype;
-		std::vector<ENTITY_METHOD_UID>::iterator iter =
-			std::find(g_methodCusUtypes.begin(), g_methodCusUtypes.end(), muid);
-
-		if (iter != g_methodCusUtypes.end())
-		{
-			bool foundConflict = false;
-
-			MethodDescription* pConflictMethodDescription = pScriptModule->findBaseMethodDescription(muid);
-			if (pConflictMethodDescription)
-			{
-				ERROR_MSG(fmt::format("EntityDef::loadDefMethods: {}.{}, 'Utype' {} Conflict({}.{} 'Utype' {})! componentType={}\n",
-					pScriptModule->getName(), name.c_str(), muid, pScriptModule->getName(), pConflictMethodDescription->getName(), muid, COMPONENT_NAME_EX((COMPONENT_TYPE)domain)));
-
-				foundConflict = true;
-			}
-
-			pConflictMethodDescription = pScriptModule->findCellMethodDescription(muid);
-			if (pConflictMethodDescription)
-			{
-				ERROR_MSG(fmt::format("EntityDef::loadDefMethods: {}.{}, 'Utype' {} Conflict({}.{} 'Utype' {})! componentType={}\n",
-					pScriptModule->getName(), name.c_str(), muid, pScriptModule->getName(), pConflictMethodDescription->getName(), muid, COMPONENT_NAME_EX((COMPONENT_TYPE)domain)));
-
-				foundConflict = true;
-			}
-
-			pConflictMethodDescription = pScriptModule->findClientMethodDescription(muid);
-			if (pConflictMethodDescription)
-			{
-				ERROR_MSG(fmt::format("EntityDef::loadDefMethods: {}.{}, 'Utype' {} Conflict({}.{} 'Utype' {})! componentType={}\n",
-					pScriptModule->getName(), name.c_str(), muid, pScriptModule->getName(), pConflictMethodDescription->getName(), muid, COMPONENT_NAME_EX((COMPONENT_TYPE)domain)));
-
-				foundConflict = true;
-			}
-
-			if (foundConflict)
-				return NULL;
-		}
-	}
-
-	return new MethodDescription(utype, domain, name, exposedType);
-}
-
-//-------------------------------------------------------------------------------------
-bool EntityDef::loadDefInfo(const std::string& defFilePath,
-							const std::string& moduleName,
-							XML* defxml,
-							TiXmlNode* defNode,
+bool EntityDef::loadDefInfo(const std::string& defFilePath, 
+							const std::string& moduleName, 
+							XML* defxml, 
+							TiXmlNode* defNode, 
 							ScriptDefModule* pScriptModule)
 {
 	if(!loadAllDefDescriptions(moduleName, defxml, defNode, pScriptModule))
@@ -1309,7 +1015,7 @@ bool EntityDef::loadDefInfo(const std::string& defFilePath,
 
 		return false;
 	}
-
+	
 	// 遍历所有的interface， 并将他们的方法和属性加入到模块中
 	if(!loadInterfaces(defFilePath, moduleName, defxml, defNode, pScriptModule))
 	{
@@ -1319,8 +1025,7 @@ bool EntityDef::loadDefInfo(const std::string& defFilePath,
 		return false;
 	}
 
-	// 遍历所有的component， 并将组件属性加入到模块中
-	if (!loadComponents(defFilePath, moduleName, defxml, defNode, pScriptModule))
+	if(!loadComponents(defFilePath, moduleName, defxml, defNode, pScriptModule))
 	{
 		ERROR_MSG(fmt::format("EntityDef::loadDefInfo: failed to load entity:{} component.\n",
 			moduleName.c_str()));
@@ -1354,7 +1059,7 @@ bool EntityDef::loadDefInfo(const std::string& defFilePath,
 
 		return false;
 	}
-
+	
 	pScriptModule->autoMatchCompOwn();
 	return true;
 }
@@ -1366,71 +1071,68 @@ bool EntityDef::loadDetailLevelInfo(const std::string& defFilePath,
 									TiXmlNode* defNode,
 									ScriptDefModule* pScriptModule)
 {
+	(void)defFilePath;
 	TiXmlNode* detailLevelNode = defxml->enterNode(defNode, "DetailLevels");
 	if(detailLevelNode == NULL)
 		return true;
 
+	DetailLevel::Level configuredLevels[DETAIL_LEVEL_COUNT];
+	const char* levelNames[DETAIL_LEVEL_COUNT] = { "NEAR", "MEDIUM", "FAR" };
+	for(DETAIL_TYPE detailLevel = DETAIL_LEVEL_NEAR; detailLevel < DETAIL_LEVEL_COUNT; ++detailLevel)
+	{
+		TiXmlNode* node = defxml->enterNode(detailLevelNode, levelNames[detailLevel]);
+		if(node == NULL)
+		{
+			ERROR_MSG(fmt::format("EntityDef::loadDetailLevelInfo: entity:{} is missing {} in DetailLevels.\n",
+				moduleName, levelNames[detailLevel]));
+			return false;
+		}
+
+		TiXmlNode* radiusNode = defxml->enterNode(node, "radius");
+		TiXmlNode* hystNode = defxml->enterNode(node, "hyst");
+		if(radiusNode == NULL || hystNode == NULL)
+		{
+			ERROR_MSG(fmt::format("EntityDef::loadDetailLevelInfo: entity:{} {} requires radius and hyst.\n",
+				moduleName, levelNames[detailLevel]));
+			return false;
+		}
+
+		configuredLevels[detailLevel].radius = static_cast<float>(defxml->getValFloat(radiusNode));
+		configuredLevels[detailLevel].hyst = static_cast<float>(defxml->getValFloat(hystNode));
+		if(!std::isfinite(configuredLevels[detailLevel].radius) ||
+			!std::isfinite(configuredLevels[detailLevel].hyst) ||
+			configuredLevels[detailLevel].radius < 0.f || configuredLevels[detailLevel].hyst < 0.f)
+		{
+			ERROR_MSG(fmt::format("EntityDef::loadDetailLevelInfo: entity:{} {} radius and hyst must be finite non-negative values.\n",
+				moduleName, levelNames[detailLevel]));
+			return false;
+		}
+	}
+
+	// radius 使用绝对距离，hyst 只负责向外离开当前等级的滞回。
+	// Radius values are absolute distances; hyst is used only when leaving the current level.
+	if(configuredLevels[DETAIL_LEVEL_NEAR].radius > configuredLevels[DETAIL_LEVEL_MEDIUM].radius ||
+		configuredLevels[DETAIL_LEVEL_MEDIUM].radius > configuredLevels[DETAIL_LEVEL_FAR].radius)
+	{
+		ERROR_MSG(fmt::format("EntityDef::loadDetailLevelInfo: entity:{} DetailLevels radius must satisfy NEAR <= MEDIUM <= FAR.\n",
+			moduleName));
+		return false;
+	}
+
 	DetailLevel& dlInfo = pScriptModule->getDetailLevel();
-
-	TiXmlNode* node = defxml->enterNode(detailLevelNode, "NEAR");
-	TiXmlNode* radiusNode = defxml->enterNode(node, "radius");
-	TiXmlNode* hystNode = defxml->enterNode(node, "hyst");
-	if(node == NULL || radiusNode == NULL || hystNode == NULL)
-	{
-		ERROR_MSG(fmt::format("EntityDef::loadDetailLevelInfo: failed to load entity:{} NEAR-DetailLevelInfo.\n",
-			moduleName.c_str()));
-
-		return false;
-	}
-
-	dlInfo.level[DETAIL_LEVEL_NEAR].radius = (float)defxml->getValFloat(radiusNode);
-	dlInfo.level[DETAIL_LEVEL_NEAR].hyst = (float)defxml->getValFloat(hystNode);
-
-	node = defxml->enterNode(detailLevelNode, "MEDIUM");
-	radiusNode = defxml->enterNode(node, "radius");
-	hystNode = defxml->enterNode(node, "hyst");
-	if(node == NULL || radiusNode == NULL || hystNode == NULL)
-	{
-		ERROR_MSG(fmt::format("EntityDef::loadDetailLevelInfo: failed to load entity:{} MEDIUM-DetailLevelInfo.\n",
-			moduleName.c_str()));
-
-		return false;
-	}
-
-	dlInfo.level[DETAIL_LEVEL_MEDIUM].radius = (float)defxml->getValFloat(radiusNode);
-
-	dlInfo.level[DETAIL_LEVEL_MEDIUM].radius += dlInfo.level[DETAIL_LEVEL_NEAR].radius +
-												dlInfo.level[DETAIL_LEVEL_NEAR].hyst;
-
-	dlInfo.level[DETAIL_LEVEL_MEDIUM].hyst = (float)defxml->getValFloat(hystNode);
-
-	node = defxml->enterNode(detailLevelNode, "FAR");
-	radiusNode = defxml->enterNode(node, "radius");
-	hystNode = defxml->enterNode(node, "hyst");
-	if(node == NULL || radiusNode == NULL || hystNode == NULL)
-	{
-		ERROR_MSG(fmt::format("EntityDef::loadDetailLevelInfo: failed to load entity:{} FAR-DetailLevelInfo.\n",
-			moduleName.c_str()));
-
-		return false;
-	}
-
-	dlInfo.level[DETAIL_LEVEL_FAR].radius = (float)defxml->getValFloat(radiusNode);
-
-	dlInfo.level[DETAIL_LEVEL_FAR].radius += dlInfo.level[DETAIL_LEVEL_MEDIUM].radius +
-													dlInfo.level[DETAIL_LEVEL_MEDIUM].hyst;
-
-	dlInfo.level[DETAIL_LEVEL_FAR].hyst = (float)defxml->getValFloat(hystNode);
+	for(DETAIL_TYPE detailLevel = DETAIL_LEVEL_NEAR; detailLevel < DETAIL_LEVEL_COUNT; ++detailLevel)
+		dlInfo.level[detailLevel] = configuredLevels[detailLevel];
+	dlInfo.configured(true);
 
 	return true;
 
 }
 
 //-------------------------------------------------------------------------------------
-bool EntityDef::loadVolatileInfo(const std::string& defFilePath,
-									const std::string& moduleName,
-									XML* defxml,
-									TiXmlNode* defNode,
+bool EntityDef::loadVolatileInfo(const std::string& defFilePath, 
+									const std::string& moduleName, 
+									XML* defxml, 
+									TiXmlNode* defNode, 
 									ScriptDefModule* pScriptModule)
 {
 	TiXmlNode* pNode = defxml->enterNode(defNode, "Volatile");
@@ -1438,9 +1140,9 @@ bool EntityDef::loadVolatileInfo(const std::string& defFilePath,
 		return true;
 
 	VolatileInfo* pVolatileInfo = pScriptModule->getPVolatileInfo();
-
+	
 	TiXmlNode* node = defxml->enterNode(pNode, "position");
-	if(node)
+	if(node) 
 	{
 		pVolatileInfo->position((float)defxml->getValFloat(node));
 	}
@@ -1453,7 +1155,7 @@ bool EntityDef::loadVolatileInfo(const std::string& defFilePath,
 	}
 
 	node = defxml->enterNode(pNode, "yaw");
-	if(node)
+	if(node) 
 	{
 		pVolatileInfo->yaw((float)defxml->getValFloat(node));
 	}
@@ -1466,7 +1168,7 @@ bool EntityDef::loadVolatileInfo(const std::string& defFilePath,
 	}
 
 	node = defxml->enterNode(pNode, "pitch");
-	if(node)
+	if(node) 
 	{
 		pVolatileInfo->pitch((float)defxml->getValFloat(node));
 	}
@@ -1479,7 +1181,7 @@ bool EntityDef::loadVolatileInfo(const std::string& defFilePath,
 	}
 
 	node = defxml->enterNode(pNode, "roll");
-	if(node)
+	if(node) 
 	{
 		pVolatileInfo->roll((float)defxml->getValFloat(node));
 	}
@@ -1509,10 +1211,10 @@ bool EntityDef::loadVolatileInfo(const std::string& defFilePath,
 
 //-------------------------------------------------------------------------------------
 bool EntityDef::loadInterfaces(const std::string& defFilePath,
-							   const std::string& moduleName,
-							   XML* defxml,
-							   TiXmlNode* defNode,
-							   ScriptDefModule* pScriptModule, bool ignoreComponents)
+							   const std::string& moduleName, 
+							   XML* defxml, 
+							   TiXmlNode* defNode, 
+							   ScriptDefModule* pScriptModule)
 {
 	TiXmlNode* implementsNode = defxml->enterNode(defNode, "Interfaces");
 	if(implementsNode == NULL)
@@ -1557,7 +1259,7 @@ bool EntityDef::loadInterfaces(const std::string& defFilePath,
 
 		if(!loadAllDefDescriptions(moduleName, interfaceXml.get(), interfaceRootNode, pScriptModule))
 		{
-			ERROR_MSG(fmt::format("EntityDef::initialize: interface[{}] error!\n",
+			ERROR_MSG(fmt::format("EntityDef::initialize: interface[{}] error!\n", 
 				interfaceName.c_str()));
 
 			return false;
@@ -1573,18 +1275,6 @@ bool EntityDef::loadInterfaces(const std::string& defFilePath,
 		}
 
 		// 遍历所有的interface， 并将他们的方法和属性加入到模块中
-		if (!ignoreComponents)
-		{
-			if (!loadComponents(defFilePath, moduleName, interfaceXml.get(), interfaceRootNode, pScriptModule))
-			{
-				ERROR_MSG(fmt::format("EntityDef::loadInterfaces: failed to load entity:{} component.\n",
-					moduleName.c_str()));
-
-				return false;
-			}
-		}
-
-		// 遍历所有的interface， 并将他们的方法和属性加入到模块中
 		if(!loadInterfaces(defFilePath, moduleName, interfaceXml.get(), interfaceRootNode, pScriptModule))
 		{
 			ERROR_MSG(fmt::format("EntityDef::loadInterfaces: failed to load entity:{} interface.\n",
@@ -1592,281 +1282,182 @@ bool EntityDef::loadInterfaces(const std::string& defFilePath,
 
 			return false;
 		}
+
 	}
 	XML_FOR_END(implementsNode);
 
 	return true;
 }
 
-//-------------------------------------------------------------------------------------
+// 读取实体定义中的组件声明，并把组件定义展开为宿主实体的组件描述索引。
+// Load component declarations and index each component definition on its host entity.
 bool EntityDef::loadComponents(const std::string& defFilePath,
 	const std::string& moduleName,
 	XML* defxml,
 	TiXmlNode* defNode,
 	ScriptDefModule* pScriptModule)
 {
-	TiXmlNode* implementsNode = defxml->enterNode(defNode, "Components");
-	if (implementsNode == NULL)
+	TiXmlNode* componentsNode = defxml->enterNode(defNode, "Components");
+	if (componentsNode == NULL)
 		return true;
 
-	XML_FOR_BEGIN(implementsNode)
+	XML_FOR_BEGIN(componentsNode)
 	{
-		std::string componentName = defxml->getKey(implementsNode);
-
-		TiXmlNode* componentNode = defxml->enterNode(implementsNode, componentName.c_str());
-		if (!componentNode)
-			continue;
-
-		if (!validDefPropertyName(componentName))
+		std::string componentName = defxml->getKey(componentsNode);
+		if (componentName.empty() || !validDefPropertyName(componentName))
 		{
-			ERROR_MSG(fmt::format("EntityDef::loadComponents: '{}' is limited, in module({})!\n",
+			ERROR_MSG(fmt::format("EntityDef::loadComponents: invalid component name '{}' in module {}.\n",
 				componentName, moduleName));
-
 			return false;
 		}
 
-		std::string componentTypeName = "";
-		TiXmlNode* componentTypeNameNode = defxml->enterNode(componentNode, "Type");
-		if (componentTypeNameNode)
-			componentTypeName = defxml->getKey(componentTypeNameNode);
-
-		if (componentTypeName == "")
-		{
-			ERROR_MSG(fmt::format("EntityDef::loadComponents: component name is NULL.\n",
-				componentName.c_str()));
-
-			return false;
-		}
-
-		// 组件默认仍按 KBE 原规则从宿主实体同级 entity_defs/components 读取。
-		// 如果根 assets 没有该组件定义，则允许启用插件提供自己的组件 def：
-		// plugins/<Plugin>/entity_defs/components/<Component>.def。
-		// 这样 Avatar.def 只需要声明 <Type>BagComponent</Type>，组件的结构仍由插件目录维护。
-		std::string componentDefFilePath = defFilePath;
-		std::string componentfile = defFilePath + "components/" + componentTypeName + ".def";
-		if (!pluginFileExists(componentfile))
-		{
-			std::string pluginDefFilePath;
-			std::string pluginComponentFile = findPluginComponentDefFile(componentTypeName, &pluginDefFilePath);
-			if (!pluginComponentFile.empty())
-			{
-				componentfile = pluginComponentFile;
-				componentDefFilePath = pluginDefFilePath;
-			}
-		}
-
-		SmartPointer<XML> componentXml(new XML());
-		if (!componentXml.get()->openSection(componentfile.c_str()))
-			return false;
-
-		// 产生一个属性描述实例
-		ENTITY_PROPERTY_UID			futype = 0;
-		uint32						flags = ED_FLAG_BASE | ED_FLAG_CELL_PUBLIC | ENTITY_CLIENT_DATA_FLAGS;
-		bool						isPersistent = true;
-		bool						isIdentifier = false;		// 是否是一个索引键
-		uint32						databaseLength = 0;			// 这个属性在数据库中的长度
-		std::string					indexType = "";
-		DETAIL_TYPE					detailLevel = DETAIL_LEVEL_FAR;
-		std::string					detailLevelStr = "";
-		std::string					strisPersistent;
-		std::string					defaultStr = "";
-
-		TiXmlNode* utypeValNode = defxml->enterNode(componentNode, "Utype");
-
-		if (!calcDefPropertyUType(moduleName, componentName, (utypeValNode ? defxml->getValInt(utypeValNode) : -1), pScriptModule, futype))
-			return false;
-
-		TiXmlNode* persistentNode = defxml->enterNode(componentNode, "Persistent");
-		if (persistentNode)
-		{
-			strisPersistent = defxml->getValStr(persistentNode);
-
-			std::transform(strisPersistent.begin(), strisPersistent.end(),
-				strisPersistent.begin(), tolower);
-
-			if (strisPersistent == "false")
-				isPersistent = false;
-		}
-
-		// 查找是否有这个模块，如果有说明已经加载过相关描述，这里无需再次加载
-		ScriptDefModule* pCompScriptDefModule = findScriptModule(componentTypeName.c_str(), false);
-
-		if (!pCompScriptDefModule)
-		{
-			pCompScriptDefModule = registerNewScriptDefModule(componentTypeName);
-			pCompScriptDefModule->isPersistent(false);
-			pCompScriptDefModule->isComponentModule(true);
-		}
-		else
-		{
-			flags = ED_FLAG_UNKOWN;
-
-			if (pCompScriptDefModule->hasBase())
-				flags |= ED_FLAG_BASE;
-
-			if (pCompScriptDefModule->hasCell())
-				flags |= ED_FLAG_CELL_PUBLIC;
-
-			if (pCompScriptDefModule->hasClient())
-			{
-				if (pCompScriptDefModule->hasBase())
-					flags |= ED_FLAG_BASE_AND_CLIENT;
-				else
-					flags |= (ED_FLAG_ALL_CLIENTS | ED_FLAG_CELL_PUBLIC_AND_OWN | ED_FLAG_OTHER_CLIENTS | ED_FLAG_OWN_CLIENT);
-			}
-
-			addComponentProperty(futype, componentTypeName, componentName, flags, isPersistent, isIdentifier,
-				indexType, databaseLength, defaultStr, detailLevel, pScriptModule, pCompScriptDefModule);
-
-			pScriptModule->addComponentDescription(componentName.c_str(), pCompScriptDefModule);
+		TiXmlNode* componentNode = defxml->enterNode(componentsNode, componentName.c_str());
+		if (componentNode == NULL)
 			continue;
-		}
 
-		TiXmlNode* componentRootNode = componentXml->getRootNode();
-		if (componentRootNode == NULL)
+		TiXmlNode* typeNode = defxml->enterNode(componentNode, "Type");
+		if (typeNode == NULL)
+			typeNode = defxml->enterNode(componentNode, "type");
+
+		std::string componentTypeName = typeNode ? defxml->getKey(typeNode) : std::string();
+		if (componentTypeName.empty())
 		{
-			// root节点下没有子节点了
-			return true;
-		}
-
-		if (!loadAllDefDescriptions(componentTypeName, componentXml.get(), componentRootNode, pCompScriptDefModule))
-		{
-			ERROR_MSG(fmt::format("EntityDef::initialize: component[{}] error!\n",
-				componentTypeName.c_str()));
-
+			ERROR_MSG(fmt::format("EntityDef::loadComponents: component '{}' has no Type in module {}.\n",
+				componentName, moduleName));
 			return false;
 		}
 
-		// 遍历所有的interface， 并将他们的方法和属性加入到模块中
-		if (!loadInterfaces(componentDefFilePath, componentTypeName, componentXml.get(), componentRootNode, pCompScriptDefModule, true))
+		ENTITY_PROPERTY_UID componentPropertyUType = 0;
+		TiXmlNode* utypeNode = defxml->enterNode(componentNode, "Utype");
+		int requestedUType = utypeNode ? defxml->getValInt(utypeNode) : -1;
+		if (!reservePropertyUType(moduleName, componentName, requestedUType,
+			pScriptModule, componentPropertyUType))
 		{
-			ERROR_MSG(fmt::format("EntityDef::loadComponents: failed to load component:{} interface.\n",
-				componentTypeName.c_str()));
-
 			return false;
 		}
 
-		// 加载父类所有的内容
-		if (!loadParentClass(componentDefFilePath + "components/", componentTypeName, componentXml.get(), componentRootNode, pCompScriptDefModule))
+		bool isPersistent = true;
+		TiXmlNode* persistentNode = defxml->enterNode(componentNode, "Persistent");
+		if (persistentNode != NULL)
 		{
-			ERROR_MSG(fmt::format("EntityDef::loadComponents: failed to load component:{} parentClass.\n",
-				componentTypeName.c_str()));
-
-			return false;
+			std::string persistentValue = defxml->getValStr(persistentNode);
+			std::transform(persistentValue.begin(), persistentValue.end(),
+				persistentValue.begin(), tolower);
+			isPersistent = persistentValue != "false";
 		}
 
-		// 尝试加载detailLevel数据
-		if (!loadDetailLevelInfo(componentDefFilePath, componentTypeName, componentXml.get(), componentRootNode, pCompScriptDefModule))
-		{
-			ERROR_MSG(fmt::format("EntityDef::loadComponents: failed to load component:{} DetailLevelInfo.\n",
-				componentTypeName.c_str()));
+		ScriptDefModule* componentModule = NULL;
+		SCRIPT_MODULE_UID_MAP::iterator moduleIter = __scriptTypeMappingUType.find(componentTypeName);
+		if (moduleIter != __scriptTypeMappingUType.end())
+			componentModule = findScriptModule(moduleIter->second);
 
-			return false;
+		if (componentModule == NULL)
+		{
+			ENTITY_SCRIPT_UID componentUType = static_cast<ENTITY_SCRIPT_UID>(__scriptModules.size() + 1);
+			componentModule = new ScriptDefModule(componentTypeName, componentUType);
+			componentModule->isComponentModule(true);
+			__scriptTypeMappingUType[componentTypeName] = componentUType;
+			__scriptModules.push_back(componentModule);
+
+			std::string componentFile = defFilePath + "components/" + componentTypeName + ".def";
+			componentModule->setDefSourceFile(componentFile);
+			SmartPointer<XML> componentXml(new XML());
+			if (!componentXml->openSection(componentFile.c_str()))
+			{
+				ERROR_MSG(fmt::format("EntityDef::loadComponents: cannot open component definition {}.\n",
+					componentFile));
+				return false;
+			}
+
+			TiXmlNode* componentRootNode = componentXml->getRootNode();
+			if (componentRootNode != NULL &&
+				(!loadAllDefDescriptions(componentTypeName, componentXml.get(), componentRootNode, componentModule) ||
+				 !loadInterfaces(defFilePath + "components/", componentTypeName, componentXml.get(), componentRootNode, componentModule) ||
+				 !loadParentClass(defFilePath + "components/", componentTypeName, componentXml.get(), componentRootNode, componentModule) ||
+				 !loadDetailLevelInfo(defFilePath + "components/", componentTypeName, componentXml.get(), componentRootNode, componentModule)))
+			{
+				ERROR_MSG(fmt::format("EntityDef::loadComponents: failed to load component definition {}.\n",
+					componentTypeName));
+				return false;
+			}
+
+			componentModule->autoMatchCompOwn();
+			componentModule->onLoaded();
 		}
 
-		pCompScriptDefModule->autoMatchCompOwn();
-
-		flags = ED_FLAG_UNKOWN;
-
-		if (pCompScriptDefModule->hasBase())
+		// Component flags are derived from the loaded component domains, matching the 2.8 wire visibility rules.
+		// 组件标志从已加载的组件域推导，与 2.8 线协议的可见性规则保持一致。
+		uint32 flags = ED_FLAG_UNKOWN;
+		if (componentModule->hasBase())
 			flags |= ED_FLAG_BASE;
-
-		if (pCompScriptDefModule->hasCell())
+		if (componentModule->hasCell())
 			flags |= ED_FLAG_CELL_PUBLIC;
-
-		if (pCompScriptDefModule->hasClient())
+		if (componentModule->hasClient())
 		{
-			if (pCompScriptDefModule->hasBase())
+			if (componentModule->hasBase())
 				flags |= ED_FLAG_BASE_AND_CLIENT;
-
-			if (pCompScriptDefModule->hasCell())
-				flags |= (ED_FLAG_ALL_CLIENTS | ED_FLAG_CELL_PUBLIC_AND_OWN | ED_FLAG_OTHER_CLIENTS | ED_FLAG_OWN_CLIENT);
+			if (componentModule->hasCell())
+				flags |= ED_FLAG_ALL_CLIENTS | ED_FLAG_CELL_PUBLIC_AND_OWN |
+					ED_FLAG_OTHER_CLIENTS | ED_FLAG_OWN_CLIENT;
 		}
 
-		addComponentProperty(futype, componentTypeName, componentName, flags, isPersistent, isIdentifier,
-			indexType, databaseLength, defaultStr, detailLevel, pScriptModule, pCompScriptDefModule);
+		if (flags == ED_FLAG_UNKOWN)
+		{
+			ERROR_MSG(fmt::format("EntityDef::loadComponents: component {} has no runtime domain.\n",
+				componentTypeName));
+			return false;
+		}
 
-		pScriptModule->addComponentDescription(componentName.c_str(), pCompScriptDefModule);
+		if (pScriptModule->hasName(componentName))
+		{
+			ERROR_MSG(fmt::format("EntityDef::loadComponents: component name {} conflicts in module {}.\n",
+				componentName, moduleName));
+			return false;
+		}
+
+		DataType* componentDataType = new EntityComponentType(componentModule);
+		std::string componentDataTypeName = "EntityComponent";
+		std::string defaultValue;
+		PropertyDescription* componentProperty = PropertyDescription::createDescription(
+			componentPropertyUType, componentDataTypeName, componentName, flags,
+			isPersistent, componentDataType, false, std::string(), 0,
+			defaultValue, DETAIL_LEVEL_FAR);
+
+		bool propertyRegistered = true;
+		if ((flags & ENTITY_CELL_DATA_FLAGS) > 0)
+			propertyRegistered = pScriptModule->addPropertyDescription(
+				componentName.c_str(), componentProperty, CELLAPP_TYPE) && propertyRegistered;
+		if ((flags & ENTITY_BASE_DATA_FLAGS) > 0)
+			propertyRegistered = pScriptModule->addPropertyDescription(
+				componentName.c_str(), componentProperty, BASEAPP_TYPE) && propertyRegistered;
+		if ((flags & ENTITY_CLIENT_DATA_FLAGS) > 0)
+			propertyRegistered = pScriptModule->addPropertyDescription(
+				componentName.c_str(), componentProperty, CLIENT_TYPE) && propertyRegistered;
+
+		if (!propertyRegistered)
+		{
+			ERROR_MSG(fmt::format("EntityDef::loadComponents: failed to register component property {}.{}.\n",
+				moduleName, componentName));
+			return false;
+		}
+
+		if (!pScriptModule->addComponentDescription(componentName.c_str(), componentModule))
+		{
+			ERROR_MSG(fmt::format("EntityDef::loadComponents: failed to register {}.{} component.\n",
+				moduleName, componentName));
+			return false;
+		}
 	}
-	XML_FOR_END(implementsNode);
+	XML_FOR_END(componentsNode);
 
 	return true;
 }
 
 //-------------------------------------------------------------------------------------
-PropertyDescription* EntityDef::addComponentProperty(ENTITY_PROPERTY_UID utype,
-	const std::string& componentTypeName,
-	const std::string& componentName,
-	uint32 flags,
-	bool isPersistent,
-	bool isIdentifier,
-	std::string indexType,
-	uint32 databaseLength,
-	const std::string& defaultStr,
-	DETAIL_TYPE detailLevel,
-	ScriptDefModule* pScriptModule,
-	ScriptDefModule* pCompScriptDefModule)
-{
-	DataType* pEntityComponentType = DataTypes::getDataType(componentTypeName, false);
-
-	if (!pEntityComponentType)
-		pEntityComponentType = new EntityComponentType(pCompScriptDefModule);
-
-	PropertyDescription* propertyDescription = PropertyDescription::createDescription(utype, "EntityComponent",
-		componentName, flags, isPersistent,
-		pEntityComponentType, isIdentifier, indexType,
-		databaseLength, defaultStr,
-		detailLevel,"");
-
-	bool ret = true;
-
-	int32 hasBaseFlags = 0;
-	int32 hasCellFlags = 0;
-	int32 hasClientFlags = 0;
-
-	hasBaseFlags = flags & ENTITY_BASE_DATA_FLAGS;
-	if (hasBaseFlags > 0)
-		pScriptModule->setBase(true);
-
-	hasCellFlags = flags & ENTITY_CELL_DATA_FLAGS;
-	if (hasCellFlags > 0)
-		pScriptModule->setCell(true);
-
-	hasClientFlags = flags & ENTITY_CLIENT_DATA_FLAGS;
-	if (hasClientFlags > 0)
-		pScriptModule->setClient(true);
-
-	// 添加到模块中
-	if (hasCellFlags > 0)
-		ret = pScriptModule->addPropertyDescription(componentName.c_str(),
-			propertyDescription, CELLAPP_TYPE);
-
-	if (hasBaseFlags > 0)
-		ret = pScriptModule->addPropertyDescription(componentName.c_str(),
-			propertyDescription, BASEAPP_TYPE);
-
-	if (hasClientFlags > 0)
-		ret = pScriptModule->addPropertyDescription(componentName.c_str(),
-			propertyDescription, CLIENT_TYPE);
-
-	if (!ret)
-	{
-		ERROR_MSG(fmt::format("EntityDef::addComponentProperty({}): {}.\n",
-			pScriptModule->getName(), componentName));
-
-		SAFE_RELEASE(propertyDescription);
-		return NULL;
-	}
-
-	g_logComponentPropertys[pScriptModule->getName()].push_back(propertyDescription);
-	return propertyDescription;
-}
-
-//-------------------------------------------------------------------------------------
 bool EntityDef::loadParentClass(const std::string& defFilePath,
-								const std::string& moduleName,
-								XML* defxml,
-								TiXmlNode* defNode,
+								const std::string& moduleName, 
+								XML* defxml, 
+								TiXmlNode* defNode, 
 								ScriptDefModule* pScriptModule)
 {
 	TiXmlNode* parentClassNode = defxml->enterNode(defNode, "Parent");
@@ -1875,11 +1466,11 @@ bool EntityDef::loadParentClass(const std::string& defFilePath,
 
 	std::string parentClassName = defxml->getKey(parentClassNode);
 	std::string parentClassfile = defFilePath + parentClassName + ".def";
-
+	
 	SmartPointer<XML> parentClassXml(new XML());
 	if(!parentClassXml->openSection(parentClassfile.c_str()))
 		return false;
-
+	
 	TiXmlNode* parentClassdefNode = parentClassXml->getRootNode();
 	if(parentClassdefNode == NULL)
 	{
@@ -1900,15 +1491,22 @@ bool EntityDef::loadParentClass(const std::string& defFilePath,
 }
 
 //-------------------------------------------------------------------------------------
-bool EntityDef::loadAllDefDescriptions(const std::string& moduleName,
-									  XML* defxml,
-									  TiXmlNode* defNode,
+bool EntityDef::loadAllDefDescriptions(const std::string& moduleName, 
+									  XML* defxml, 
+									  TiXmlNode* defNode, 
 									  ScriptDefModule* pScriptModule)
 {
+	if (const TiXmlElement* tempProperties = defxml->getRootElement()->FirstChildElement("TempProperties"))
+	{
+		for (const TiXmlElement* property = tempProperties->FirstChildElement(); property;
+			property = property->NextSiblingElement())
+			pScriptModule->addTempProperty(property->Value());
+	}
+
 	// 加载属性描述
 	if(!loadDefPropertys(moduleName, defxml, defxml->enterNode(defNode, "Properties"), pScriptModule))
 		return false;
-
+	
 	// 加载cell方法描述
 	if(!loadDefCellMethods(moduleName, defxml, defxml->enterNode(defNode, "CellMethods"), pScriptModule))
 	{
@@ -1944,14 +1542,14 @@ bool EntityDef::validDefPropertyName(const std::string& name)
 {
 	int i = 0;
 
-	while(true)
+	while (true)
 	{
 		std::string limited = ENTITY_LIMITED_PROPERTYS[i];
 
-		if(limited == "")
+		if (limited == "")
 			break;
 
-		if(name == limited)
+		if (name == limited)
 			return false;
 
 		++i;
@@ -1991,88 +1589,9 @@ bool EntityDef::validDefPropertyName(const std::string& name)
 }
 
 //-------------------------------------------------------------------------------------
-bool EntityDef::calcDefPropertyUType(const std::string& moduleName,
-	const std::string& name, int iUtype, ScriptDefModule* pScriptModule, ENTITY_PROPERTY_UID& outUtype)
-{
-	ENTITY_PROPERTY_UID futype = 0;
-	outUtype = futype;
-
-	if (iUtype > 0)
-	{
-		futype = iUtype;
-
-		if (iUtype != int(futype))
-		{
-			ERROR_MSG(fmt::format("EntityDef::calcDefPropertyUType: 'Utype' has overflowed({} > 65535), is {}.{}!\n",
-				iUtype, moduleName, name.c_str()));
-
-			return false;
-		}
-
-		// 检查是否有重复的Utype
-		std::vector<ENTITY_PROPERTY_UID>::iterator iter =
-			std::find(g_propertyUtypes.begin(), g_propertyUtypes.end(), futype);
-
-		if (iter != g_propertyUtypes.end())
-		{
-			bool foundConflict = false;
-
-			PropertyDescription* pConflictPropertyDescription = pScriptModule->findPropertyDescription(futype, BASEAPP_TYPE);
-			if (pConflictPropertyDescription)
-			{
-				ERROR_MSG(fmt::format("EntityDef::calcDefPropertyUType: {}.{}, 'Utype' {} Conflict({}.{} 'Utype' {})!\n",
-					moduleName, name.c_str(), iUtype, moduleName, pConflictPropertyDescription->getName(), iUtype));
-
-				foundConflict = true;
-			}
-
-			pConflictPropertyDescription = pScriptModule->findPropertyDescription(futype, CELLAPP_TYPE);
-			if (pConflictPropertyDescription)
-			{
-				ERROR_MSG(fmt::format("EntityDef::calcDefPropertyUType: {}.{}, 'Utype' {} Conflict({}.{} 'Utype' {})!\n",
-					moduleName, name.c_str(), iUtype, moduleName, pConflictPropertyDescription->getName(), iUtype));
-
-				foundConflict = true;
-			}
-
-			pConflictPropertyDescription = pScriptModule->findPropertyDescription(futype, CLIENT_TYPE);
-			if (pConflictPropertyDescription)
-			{
-				ERROR_MSG(fmt::format("EntityDef::calcDefPropertyUType: {}.{}, 'Utype' {} Conflict({}.{} 'Utype' {})!\n",
-					moduleName, name.c_str(), iUtype, moduleName, pConflictPropertyDescription->getName(), iUtype));
-
-				foundConflict = true;
-			}
-
-			if (foundConflict)
-				return false;
-		}
-
-		g_propertyUtypes.push_back(futype);
-	}
-	else
-	{
-		while (true)
-		{
-			futype = g_propertyUtypeAuto++;
-			std::vector<ENTITY_PROPERTY_UID>::iterator iter =
-				std::find(g_propertyUtypes.begin(), g_propertyUtypes.end(), futype);
-
-			if (iter == g_propertyUtypes.end())
-				break;
-		}
-
-		g_propertyUtypes.push_back(futype);
-	}
-
-	outUtype = futype;
-	return true;
-}
-
-//-------------------------------------------------------------------------------------
-bool EntityDef::loadDefPropertys(const std::string& moduleName,
-								 XML* xml,
-								 TiXmlNode* defPropertyNode,
+bool EntityDef::loadDefPropertys(const std::string& moduleName, 
+								 XML* xml, 
+								 TiXmlNode* defPropertyNode, 
 								 ScriptDefModule* pScriptModule)
 {
 	if(defPropertyNode)
@@ -2096,13 +1615,13 @@ bool EntityDef::loadDefPropertys(const std::string& moduleName,
 			std::string					strFlags;
 			std::string					strIdentifierNode;
 			std::string					defaultStr;
+			std::string					descriptionStr;
 			std::string					name = "";
-			std::string					descriptionStr = "";
 
 			name = xml->getKey(defPropertyNode);
 			if(!validDefPropertyName(name))
 			{
-				ERROR_MSG(fmt::format("EntityDef::loadDefPropertys: '{}' is limited, in module({})!\n",
+				ERROR_MSG(fmt::format("EntityDef::loadDefPropertys: '{}' is limited, in module({})!\n", 
 					name, moduleName));
 
 				return false;
@@ -2117,7 +1636,7 @@ bool EntityDef::loadDefPropertys(const std::string& moduleName,
 				ENTITYFLAGMAP::iterator iter = g_entityFlagMapping.find(strFlags.c_str());
 				if(iter == g_entityFlagMapping.end())
 				{
-					ERROR_MSG(fmt::format("EntityDef::loadDefPropertys: not fount flags[{}], is {}.{}!\n",
+					ERROR_MSG(fmt::format("EntityDef::loadDefPropertys: not fount flags[{}], is {}.{}!\n", 
 						strFlags, moduleName, name));
 
 					return false;
@@ -2157,7 +1676,7 @@ bool EntityDef::loadDefPropertys(const std::string& moduleName,
 			{
 				strisPersistent = xml->getValStr(persistentNode);
 
-				std::transform(strisPersistent.begin(), strisPersistent.end(),
+				std::transform(strisPersistent.begin(), strisPersistent.end(), 
 					strisPersistent.begin(), tolower);
 
 				if(strisPersistent == "true")
@@ -2200,7 +1719,7 @@ bool EntityDef::loadDefPropertys(const std::string& moduleName,
 			{
 				indexType = xml->getValStr(indexTypeNode);
 
-				std::transform(indexType.begin(), indexType.end(),
+				std::transform(indexType.begin(), indexType.end(), 
 					indexType.begin(), toupper);
 			}
 
@@ -2208,7 +1727,7 @@ bool EntityDef::loadDefPropertys(const std::string& moduleName,
 			if(identifierNode)
 			{
 				strIdentifierNode = xml->getValStr(identifierNode);
-				std::transform(strIdentifierNode.begin(), strIdentifierNode.end(),
+				std::transform(strIdentifierNode.begin(), strIdentifierNode.end(), 
 					strIdentifierNode.begin(), tolower);
 
 				if(strIdentifierNode == "true")
@@ -2221,12 +1740,22 @@ bool EntityDef::loadDefPropertys(const std::string& moduleName,
 				databaseLength = xml->getValInt(databaseLengthNode);
 			}
 
-			TiXmlNode* defaultValNode =
+			TiXmlNode* defaultValNode = 
 				xml->enterNode(defPropertyNode->FirstChild(), "Default");
 
 			if(defaultValNode)
 			{
 				defaultStr = xml->getValStr(defaultValNode);
+			}
+
+			// Description只描述持久化字段，不改变属性类型、Utype或客户端协议摘要。
+			// Description documents the persistent field without changing its type, Utype, or client protocol digest.
+			TiXmlNode* descriptionNode =
+				xml->enterNode(defPropertyNode->FirstChild(), "Description");
+
+			if(descriptionNode)
+			{
+				descriptionStr = xml->getValStr(descriptionNode);
 			}
 
 			TiXmlNode* detailLevelNode =
@@ -2244,29 +1773,85 @@ bool EntityDef::loadDefPropertys(const std::string& moduleName,
 				else
 					detailLevel = DETAIL_LEVEL_FAR;
 			}
-
-
-
-			TiXmlNode* descriptionNode = xml->enterNode(defPropertyNode->FirstChild(), "Description");
-			if (descriptionNode) {
-				//descriptionStr = xml->getValStr(descriptionNode);
-				descriptionStr = strutil::kbe_unicodeTrim(descriptionNode->ToText()->Value());
-				//descriptionStr = descriptionNode->ToText()->Value();
-
-			}
-
-			TiXmlNode* utypeValNode =
+			
+			TiXmlNode* utypeValNode = 
 				xml->enterNode(defPropertyNode->FirstChild(), "Utype");
 
-			if (!calcDefPropertyUType(moduleName, name, (utypeValNode ? xml->getValInt(utypeValNode) : -1), pScriptModule, futype))
-				return false;
+			if(utypeValNode)
+			{
+				int iUtype = xml->getValInt(utypeValNode);
+				futype = iUtype;
+
+				if (iUtype != int(futype))
+				{
+					ERROR_MSG(fmt::format("EntityDef::loadDefPropertys: 'Utype' has overflowed({} > 65535), is {}.{}!\n",
+						iUtype, moduleName, name.c_str()));
+
+					return false;
+				}
+
+				// 检查是否有重复的Utype
+				std::vector<ENTITY_PROPERTY_UID>::iterator iter =
+					std::find(g_propertyUtypes.begin(), g_propertyUtypes.end(), futype);
+
+				if (iter != g_propertyUtypes.end())
+				{
+					bool foundConflict = false;
+
+					PropertyDescription* pConflictPropertyDescription = pScriptModule->findPropertyDescription(futype, BASEAPP_TYPE);
+					if (pConflictPropertyDescription)
+					{
+						ERROR_MSG(fmt::format("EntityDef::loadDefPropertys: {}.{}, 'Utype' {} Conflict({}.{} 'Utype' {})!\n",
+							moduleName, name.c_str(), iUtype, moduleName, pConflictPropertyDescription->getName(), iUtype));
+
+						foundConflict = true;
+					}
+
+					pConflictPropertyDescription = pScriptModule->findPropertyDescription(futype, CELLAPP_TYPE);
+					if (pConflictPropertyDescription)
+					{
+						ERROR_MSG(fmt::format("EntityDef::loadDefPropertys: {}.{}, 'Utype' {} Conflict({}.{} 'Utype' {})!\n",
+							moduleName, name.c_str(), iUtype, moduleName, pConflictPropertyDescription->getName(), iUtype));
+
+						foundConflict = true;
+					}
+
+					pConflictPropertyDescription = pScriptModule->findPropertyDescription(futype, CLIENT_TYPE);
+					if (pConflictPropertyDescription)
+					{
+						ERROR_MSG(fmt::format("EntityDef::loadDefPropertys: {}.{}, 'Utype' {} Conflict({}.{} 'Utype' {})!\n",
+							moduleName, name.c_str(), iUtype, moduleName, pConflictPropertyDescription->getName(), iUtype));
+
+						foundConflict = true;
+					}
+
+					if (foundConflict)
+						return false;
+				}
+
+				g_propertyUtypes.push_back(futype);
+			}
+			else
+			{
+				while(true)
+				{
+					futype = g_propertyUtypeAuto++;
+					std::vector<ENTITY_PROPERTY_UID>::iterator iter = 
+						std::find(g_propertyUtypes.begin(), g_propertyUtypes.end(), futype);
+
+					if (iter == g_propertyUtypes.end())
+						break;
+				}
+
+				g_propertyUtypes.push_back(futype);
+			}
 
 			// 产生一个属性描述实例
-			PropertyDescription* propertyDescription = PropertyDescription::createDescription(futype, strType,
-															name, flags, isPersistent,
-															dataType, isIdentifier, indexType,
-															databaseLength, defaultStr,
-															detailLevel, descriptionStr);
+			PropertyDescription* propertyDescription = PropertyDescription::createDescription(futype, strType, 
+															name, flags, isPersistent, 
+													dataType, isIdentifier, indexType,
+													databaseLength, defaultStr,
+													detailLevel, descriptionStr);
 
 			bool ret = true;
 
@@ -2285,9 +1870,9 @@ bool EntityDef::loadDefPropertys(const std::string& moduleName,
 
 			if(!ret)
 			{
-				ERROR_MSG(fmt::format("EntityDef::addPropertyDescription({}): {}.\n",
+				ERROR_MSG(fmt::format("EntityDef::addPropertyDescription({}): {}.\n", 
 					moduleName.c_str(), xml->getTxdoc()->Value()));
-
+				
 				return false;
 			}
 		}
@@ -2298,9 +1883,9 @@ bool EntityDef::loadDefPropertys(const std::string& moduleName,
 }
 
 //-------------------------------------------------------------------------------------
-bool EntityDef::loadDefCellMethods(const std::string& moduleName,
-								   XML* xml,
-								   TiXmlNode* defMethodNode,
+bool EntityDef::loadDefCellMethods(const std::string& moduleName, 
+								   XML* xml, 
+								   TiXmlNode* defMethodNode, 
 								   ScriptDefModule* pScriptModule)
 {
 	if(defMethodNode)
@@ -2310,7 +1895,7 @@ bool EntityDef::loadDefCellMethods(const std::string& moduleName,
 			std::string name = xml->getKey(defMethodNode);
 			MethodDescription* methodDescription = new MethodDescription(0, CELLAPP_TYPE, name);
 			TiXmlNode* argNode = defMethodNode->FirstChild();
-
+			
 			// 可能没有参数
 			if(argNode)
 			{
@@ -2341,7 +1926,7 @@ bool EntityDef::loadDefCellMethods(const std::string& moduleName,
 
 						if(dataType == NULL)
 						{
-							ERROR_MSG(fmt::format("EntityDef::loadDefCellMethods: dataType[{}] not found, in {}!\n",
+							ERROR_MSG(fmt::format("EntityDef::loadDefCellMethods: dataType[{}] not found, in {}!\n", 
 								strType.c_str(), name.c_str()));
 
 							return false;
@@ -2355,7 +1940,7 @@ bool EntityDef::loadDefCellMethods(const std::string& moduleName,
 
 						int iUtype = xml->getValInt(typeNode);
 						ENTITY_METHOD_UID muid = iUtype;
-
+						
 						if (iUtype != int(muid))
 						{
 							ERROR_MSG(fmt::format("EntityDef::loadDefCellMethods: 'Utype' has overflowed({} > 65535), is {}.{}!\n",
@@ -2365,73 +1950,13 @@ bool EntityDef::loadDefCellMethods(const std::string& moduleName,
 						}
 
 						methodDescription->setUType(muid);
-						g_methodCusUtypes.push_back(muid);
 					}
 				}
-				XML_FOR_END(argNode);
+				XML_FOR_END(argNode);		
 			}
 
-			// 如果配置中没有设置过utype, 则产生
-			if(methodDescription->getUType() <= 0)
-			{
-				ENTITY_METHOD_UID muid = 0;
-				while(true)
-				{
-					muid = g_methodUtypeAuto++;
-					std::vector<ENTITY_METHOD_UID>::iterator iterutype =
-						std::find(g_methodCusUtypes.begin(), g_methodCusUtypes.end(), muid);
-
-					if(iterutype == g_methodCusUtypes.end())
-					{
-						break;
-					}
-				}
-
-				methodDescription->setUType(muid);
-				g_methodCusUtypes.push_back(muid);
-			}
-			else
-			{
-				// 检查是否有重复的Utype
-				ENTITY_METHOD_UID muid = methodDescription->getUType();
-				std::vector<ENTITY_METHOD_UID>::iterator iter =
-					std::find(g_methodCusUtypes.begin(), g_methodCusUtypes.end(), muid);
-
-				if (iter != g_methodCusUtypes.end())
-				{
-					bool foundConflict = false;
-
-					MethodDescription* pConflictMethodDescription = pScriptModule->findBaseMethodDescription(muid);
-					if (pConflictMethodDescription)
-					{
-						ERROR_MSG(fmt::format("EntityDef::loadDefCellMethods: {}.{}, 'Utype' {} Conflict({}.{} 'Utype' {})!\n",
-							moduleName, name.c_str(), muid, moduleName, pConflictMethodDescription->getName(), muid));
-
-						foundConflict = true;
-					}
-
-					pConflictMethodDescription = pScriptModule->findCellMethodDescription(muid);
-					if (pConflictMethodDescription)
-					{
-						ERROR_MSG(fmt::format("EntityDef::loadDefCellMethods: {}.{}, 'Utype' {} Conflict({}.{} 'Utype' {})!\n",
-							moduleName, name.c_str(), muid, moduleName, pConflictMethodDescription->getName(), muid));
-
-						foundConflict = true;
-					}
-
-					pConflictMethodDescription = pScriptModule->findClientMethodDescription(muid);
-					if (pConflictMethodDescription)
-					{
-						ERROR_MSG(fmt::format("EntityDef::loadDefCellMethods: {}.{}, 'Utype' {} Conflict({}.{} 'Utype' {})!\n",
-							moduleName, name.c_str(), muid, moduleName, pConflictMethodDescription->getName(), muid));
-
-						foundConflict = true;
-					}
-
-					if (foundConflict)
-						return false;
-				}
-			}
+			if (!assignMethodUType(moduleName, methodDescription, pScriptModule))
+				return false;
 
 			if(!pScriptModule->addCellMethodDescription(name.c_str(), methodDescription))
 				return false;
@@ -2443,7 +1968,7 @@ bool EntityDef::loadDefCellMethods(const std::string& moduleName,
 }
 
 //-------------------------------------------------------------------------------------
-bool EntityDef::loadDefBaseMethods(const std::string& moduleName, XML* xml,
+bool EntityDef::loadDefBaseMethods(const std::string& moduleName, XML* xml, 
 								   TiXmlNode* defMethodNode, ScriptDefModule* pScriptModule)
 {
 	if(defMethodNode)
@@ -2508,73 +2033,13 @@ bool EntityDef::loadDefBaseMethods(const std::string& moduleName, XML* xml,
 						}
 
 						methodDescription->setUType(muid);
-						g_methodCusUtypes.push_back(muid);
 					}
 				}
-				XML_FOR_END(argNode);
+				XML_FOR_END(argNode);		
 			}
 
-			// 如果配置中没有设置过utype, 则产生
-			if(methodDescription->getUType() <= 0)
-			{
-				ENTITY_METHOD_UID muid = 0;
-				while(true)
-				{
-					muid = g_methodUtypeAuto++;
-					std::vector<ENTITY_METHOD_UID>::iterator iterutype =
-						std::find(g_methodCusUtypes.begin(), g_methodCusUtypes.end(), muid);
-
-					if(iterutype == g_methodCusUtypes.end())
-					{
-						break;
-					}
-				}
-
-				methodDescription->setUType(muid);
-				g_methodCusUtypes.push_back(muid);
-			}
-			else
-			{
-				// 检查是否有重复的Utype
-				ENTITY_METHOD_UID muid = methodDescription->getUType();
-				std::vector<ENTITY_METHOD_UID>::iterator iter =
-					std::find(g_methodCusUtypes.begin(), g_methodCusUtypes.end(), muid);
-
-				if (iter != g_methodCusUtypes.end())
-				{
-					bool foundConflict = false;
-
-					MethodDescription* pConflictMethodDescription = pScriptModule->findBaseMethodDescription(muid);
-					if (pConflictMethodDescription)
-					{
-						ERROR_MSG(fmt::format("EntityDef::loadDefBaseMethods: {}.{}, 'Utype' {} Conflict({}.{} 'Utype' {})!\n",
-							moduleName, name.c_str(), muid, moduleName, pConflictMethodDescription->getName(), muid));
-
-						foundConflict = true;
-					}
-
-					pConflictMethodDescription = pScriptModule->findCellMethodDescription(muid);
-					if (pConflictMethodDescription)
-					{
-						ERROR_MSG(fmt::format("EntityDef::loadDefBaseMethods: {}.{}, 'Utype' {} Conflict({}.{} 'Utype' {})!\n",
-							moduleName, name.c_str(), muid, moduleName, pConflictMethodDescription->getName(), muid));
-
-						foundConflict = true;
-					}
-
-					pConflictMethodDescription = pScriptModule->findClientMethodDescription(muid);
-					if (pConflictMethodDescription)
-					{
-						ERROR_MSG(fmt::format("EntityDef::loadDefBaseMethods: {}.{}, 'Utype' {} Conflict({}.{} 'Utype' {})!\n",
-							moduleName, name.c_str(), muid, moduleName, pConflictMethodDescription->getName(), muid));
-
-						foundConflict = true;
-					}
-
-					if (foundConflict)
-						return false;
-				}
-			}
+			if (!assignMethodUType(moduleName, methodDescription, pScriptModule))
+				return false;
 
 			if(!pScriptModule->addBaseMethodDescription(name.c_str(), methodDescription))
 				return false;
@@ -2586,7 +2051,7 @@ bool EntityDef::loadDefBaseMethods(const std::string& moduleName, XML* xml,
 }
 
 //-------------------------------------------------------------------------------------
-bool EntityDef::loadDefClientMethods(const std::string& moduleName, XML* xml,
+bool EntityDef::loadDefClientMethods(const std::string& moduleName, XML* xml, 
 									 TiXmlNode* defMethodNode, ScriptDefModule* pScriptModule)
 {
 	if(defMethodNode)
@@ -2647,73 +2112,13 @@ bool EntityDef::loadDefClientMethods(const std::string& moduleName, XML* xml,
 						}
 
 						methodDescription->setUType(muid);
-						g_methodCusUtypes.push_back(muid);
 					}
 				}
-				XML_FOR_END(argNode);
+				XML_FOR_END(argNode);		
 			}
 
-			// 如果配置中没有设置过utype, 则产生
-			if(methodDescription->getUType() <= 0)
-			{
-				ENTITY_METHOD_UID muid = 0;
-				while(true)
-				{
-					muid = g_methodUtypeAuto++;
-					std::vector<ENTITY_METHOD_UID>::iterator iterutype =
-						std::find(g_methodCusUtypes.begin(), g_methodCusUtypes.end(), muid);
-
-					if(iterutype == g_methodCusUtypes.end())
-					{
-						break;
-					}
-				}
-
-				methodDescription->setUType(muid);
-				g_methodCusUtypes.push_back(muid);
-			}
-			else
-			{
-				// 检查是否有重复的Utype
-				ENTITY_METHOD_UID muid = methodDescription->getUType();
-				std::vector<ENTITY_METHOD_UID>::iterator iter =
-					std::find(g_methodCusUtypes.begin(), g_methodCusUtypes.end(), muid);
-
-				if (iter != g_methodCusUtypes.end())
-				{
-					bool foundConflict = false;
-
-					MethodDescription* pConflictMethodDescription = pScriptModule->findBaseMethodDescription(muid);
-					if (pConflictMethodDescription)
-					{
-						ERROR_MSG(fmt::format("EntityDef::loadDefClientMethods: {}.{}, 'Utype' {} Conflict({}.{} 'Utype' {})!\n",
-							moduleName, name.c_str(), muid, moduleName, pConflictMethodDescription->getName(), muid));
-
-						foundConflict = true;
-					}
-
-					pConflictMethodDescription = pScriptModule->findCellMethodDescription(muid);
-					if (pConflictMethodDescription)
-					{
-						ERROR_MSG(fmt::format("EntityDef::loadDefClientMethods: {}.{}, 'Utype' {} Conflict({}.{} 'Utype' {})!\n",
-							moduleName, name.c_str(), muid, moduleName, pConflictMethodDescription->getName(), muid));
-
-						foundConflict = true;
-					}
-
-					pConflictMethodDescription = pScriptModule->findClientMethodDescription(muid);
-					if (pConflictMethodDescription)
-					{
-						ERROR_MSG(fmt::format("EntityDef::loadDefClientMethods: {}.{}, 'Utype' {} Conflict({}.{} 'Utype' {})!\n",
-							moduleName, name.c_str(), muid, moduleName, pConflictMethodDescription->getName(), muid));
-
-						foundConflict = true;
-					}
-
-					if (foundConflict)
-						return false;
-				}
-			}
+			if (!assignMethodUType(moduleName, methodDescription, pScriptModule))
+				return false;
 
 			if(!pScriptModule->addClientMethodDescription(name.c_str(), methodDescription))
 				return false;
@@ -2769,11 +2174,11 @@ bool EntityDef::isLoadScriptModule(ScriptDefModule* pScriptModule)
 }
 
 //-------------------------------------------------------------------------------------
-bool EntityDef::checkDefMethod(ScriptDefModule* pScriptModule,
+bool EntityDef::checkDefMethod(ScriptDefModule* pScriptModule, 
 							   PyObject* moduleObj, const std::string& moduleName)
 {
 	ScriptDefModule::METHODDESCRIPTION_MAP* methodDescrsPtr = NULL;
-
+	
 	PyObject* pyInspectModule =
 		PyImport_ImportModule(const_cast<char*>("inspect"));
 
@@ -2906,7 +2311,7 @@ bool EntityDef::checkDefMethod(ScriptDefModule* pScriptModule,
 }
 
 //-------------------------------------------------------------------------------------
-void EntityDef::setScriptModuleHasComponentEntity(ScriptDefModule* pScriptModule,
+void EntityDef::setScriptModuleHasComponentEntity(ScriptDefModule* pScriptModule, 
 												  bool has)
 {
 	switch(__loadComponentType)
@@ -2928,264 +2333,101 @@ void EntityDef::setScriptModuleHasComponentEntity(ScriptDefModule* pScriptModule
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* EntityDef::loadScriptModule(std::string moduleName)
-{
-	PyObject* pyModule =
-		PyImport_ImportModule(const_cast<char*>(moduleName.c_str()));
-
-	if (g_isReload && pyModule)
-	{
-		// Entity/Component 主模块也走文件版本戳过滤。
-		// 文件未变化时只返回当前 sys.modules 中的模块对象，不再执行 PyImport_ReloadModule。
-		std::string filePath = getPyModuleFilePath(pyModule);
-		uint64 currStamp = 0;
-		bool firstTrack = false;
-		bool changed = filePath.empty() || isTrackedScriptFileChanged(moduleName, filePath, currStamp, firstTrack);
-		rememberReloadFile(changed, moduleName, filePath);
-
-		if (changed)
-		{
-			// 只有脚本文件确实变化才 reload 主模块。reload 后 EntityApp 会把在线 Entity/Component
-			// 的 __class__ 指向新类；未变化模块则继续使用旧类，减少无意义更新和日志噪声。
-			PyObject* pyReloadedModule = PyImport_ReloadModule(pyModule);
-			Py_DECREF(pyModule);
-			pyModule = pyReloadedModule;
-
-			if (pyModule)
-			{
-				++g_reloadStats.reloadedModules;
-				INFO_MSG(fmt::format("EntityDef::loadScriptModule: reload changed module={}, file={}, firstTrack={}, stamp={}.\n",
-					moduleName, filePath, firstTrack, currStamp));
-			}
-			else
-			{
-				g_reloadStats.ok = false;
-			}
-		}
-	}
-
-	// 检查该模块路径是否是KBE脚本目录下的，防止因用户取名与python模块名称冲突而误导入了系统模块
-	if (pyModule)
-	{
-		std::string userScriptsPath = Resmgr::getSingleton().getPyUserScriptsPath();
-		std::string pyModulePath = getPyModuleFilePath(pyModule);
-
-		// 非 reload 的首次导入阶段建立文件版本戳基线；后续 reloadScript 才能只刷新变更文件。
-		if (!g_isReload)
-			rememberInitialScriptFileStamp(moduleName, pyModulePath);
-
-		strutil::kbe_replace(userScriptsPath, "/", "");
-		strutil::kbe_replace(userScriptsPath, "\\", "");
-		strutil::kbe_replace(pyModulePath, "/", "");
-		strutil::kbe_replace(pyModulePath, "\\", "");
-
-		if (pyModulePath.find(userScriptsPath) == std::string::npos)
-		{
-			WARNING_MSG(fmt::format("EntityDef::initialize: The script module name[{}] and system module name conflict!\n",
-				moduleName.c_str()));
-
-			pyModule = NULL;
-		}
-	}
-
-	return pyModule;
-}
-
-//-------------------------------------------------------------------------------------
-bool EntityDef::loadAllComponentScriptModules(std::string entitiesPath, std::vector<PyTypeObject*>& scriptBaseTypes)
+bool EntityDef::loadAllScriptModules(std::string entitiesPath,
+									std::vector<PyTypeObject*>& scriptBaseTypes)
 {
 	std::string entitiesFile = entitiesPath + "entities.xml";
 
-	// 打开这个entities.xml文件
-	// 允许纯脚本定义，则可能没有这个文件
-	if (access(entitiesFile.c_str(), 0) != 0)
-	{
-		return true;
-	}
-
 	SmartPointer<XML> xml(new XML());
-	if (!xml->openSection(entitiesFile.c_str()))
+	if(!xml->openSection(entitiesFile.c_str()))
 		return false;
 
-	TiXmlNode* node = xml->getRootNode();
-	if (node == NULL)
-		return true;
-
-	// 所有需要加载脚本的组件类别名称
-	std::set<std::string> componentTypes;
-
-	XML_FOR_BEGIN(node)
+	// 插件实体和宿主实体共享同一套 Python 类型校验，插件先处理以匹配实体定义的 utype 顺序。
+	// Plugin and host entities share the same Python type validation, with plugins processed first to match entity-definition utype order.
+	auto loadScriptModule = [&](const std::string& moduleName) -> bool
 	{
-		std::string moduleName = xml.get()->getKey(node);
 		ScriptDefModule* pScriptModule = findScriptModule(moduleName.c_str());
-
-		const ScriptDefModule::COMPONENTDESCRIPTION_MAP& componentDescrs = pScriptModule->getComponentDescrs();
-		ScriptDefModule::COMPONENTDESCRIPTION_MAP::const_iterator comp_iter = componentDescrs.begin();
-		for (; comp_iter != componentDescrs.end(); ++comp_iter)
+		if (pScriptModule == NULL)
 		{
-			componentTypes.insert(comp_iter->second->getName());
+			ERROR_MSG(fmt::format("EntityDef::loadAllScriptModules: module [{}] has no definition.\n", moduleName));
+			return false;
 		}
-	}
-	XML_FOR_END(node);
 
-	// 加载实体组件的脚本
-	std::set<std::string>::iterator comp_iter = componentTypes.begin();
-	for (; comp_iter != componentTypes.end(); ++comp_iter)
-	{
-		std::string componentScriptName = (*comp_iter);
-		ScriptDefModule* pScriptModule = findScriptModule(componentScriptName.c_str());
-		PyObject* pyModule = loadScriptModule(componentScriptName);
+		PyObject* pyModule =
+			PyImport_ImportModule(const_cast<char*>(moduleName.c_str()));
+
+		if (g_isReload && pyModule)
+			pyModule = PyImport_ReloadModule(pyModule);
+
+		// 检查该模块路径是否是KBE脚本目录下的，防止因用户取名与python模块名称冲突而误导入了系统模块
+		if (pyModule)
+		{
+			std::string userScriptsPath = Resmgr::getSingleton().getPyUserScriptsPath();
+			std::string pyModulePath = "";
+			
+			PyObject *fileobj = NULL;
+
+			fileobj = PyModule_GetFilenameObject(pyModule);
+			if (fileobj)
+				pyModulePath = PyUnicode_AsUTF8(fileobj);
+
+			if (fileobj)
+				Py_DECREF(fileobj);
+
+			strutil::kbe_replace(userScriptsPath, "/", "");
+			strutil::kbe_replace(userScriptsPath, "\\", "");
+			strutil::kbe_replace(pyModulePath, "/", "");
+			strutil::kbe_replace(pyModulePath, "\\", "");
+
+			if (pyModulePath.find(userScriptsPath) == std::string::npos)
+			{
+				WARNING_MSG(fmt::format("EntityDef::initialize: The script module name[{}] and system module name conflict!\n",
+					moduleName.c_str()));
+
+				S_RELEASE(pyModule);
+				pyModule = NULL;
+			}
+		}
 
 		if (pyModule == NULL)
 		{
-			// 如果当前是工具，如kbcmd， 那么无法加载脚本，如果某个模块没有客户端则删除它
-			if (g_componentType == TOOL_TYPE)
-			{
-				if (!pScriptModule->hasClient())
-				{
-					goto ERASE_PROPERTYS;
-				}
-				else
-				{
-					PyErr_Clear();
-					continue;
-				}
-			}
-
 			// 是否加载这个模块 （取决于是否在def文件中定义了与当前组件相关的方法或者属性）
-			if (isLoadScriptModule(pScriptModule))
+			if(isLoadScriptModule(pScriptModule))
 			{
-				ERROR_MSG(fmt::format("EntityDef::initialize: Could not load EntityComponentModule[{}]\n",
-					componentScriptName.c_str()));
+				ERROR_MSG(fmt::format("EntityDef::initialize: Could not load module[{}]\n", 
+					moduleName.c_str()));
 
 				PyErr_Print();
 				return false;
-			}
-
-ERASE_PROPERTYS:
-			std::vector<ScriptDefModulePtr>::iterator entityScriptModuleIter = EntityDef::__scriptModules.begin();
-			for (; entityScriptModuleIter != EntityDef::__scriptModules.end(); ++entityScriptModuleIter)
-			{
-				ScriptDefModule::PROPERTYDESCRIPTION_MAP& propertyDescrs = (*entityScriptModuleIter)->getPropertyDescrs();
-				ScriptDefModule::PROPERTYDESCRIPTION_MAP::iterator compPropertyInter = propertyDescrs.begin();
-				for (; compPropertyInter != propertyDescrs.end();)
-				{
-					if (compPropertyInter->second->getDataType()->type() == DATA_TYPE_ENTITY_COMPONENT)
-					{
-						ScriptDefModule* pCompScriptModule = static_cast<EntityComponentType*>(compPropertyInter->second->getDataType())->pScriptDefModule();
-						if (pCompScriptModule->getName() == componentScriptName)
-						{
-							uint32 flags = compPropertyInter->second->getFlags();
-
-							if (g_componentType == BASEAPP_TYPE)
-							{
-								flags &= ~ENTITY_BASE_DATA_FLAGS;
-								flags &= ~ED_FLAG_BASE_AND_CLIENT;
-							}
-							else if (g_componentType == CELLAPP_TYPE)
-							{
-								flags &= ~ENTITY_CELL_DATA_FLAGS;
-								flags &= ~(ED_FLAG_ALL_CLIENTS | ED_FLAG_CELL_PUBLIC_AND_OWN | ED_FLAG_OTHER_CLIENTS | ED_FLAG_OWN_CLIENT);
-							}
-							else
-							{
-								flags &= ~ENTITY_CLIENT_DATA_FLAGS;
-							}
-
-							compPropertyInter->second->setFlags(flags);
-							compPropertyInter->second->decRef();
-
-							propertyDescrs.erase(compPropertyInter++);
-							continue;
-						}
-					}
-
-					compPropertyInter++;
-				}
 			}
 
 			PyErr_Clear();
 
 			// 必须在这里才设置， 在这之前设置会导致isLoadScriptModule失效，从而没有错误输出
 			setScriptModuleHasComponentEntity(pScriptModule, false);
-			continue;
+			return true;
 		}
 
 		setScriptModuleHasComponentEntity(pScriptModule, true);
 
-		{
-			std::vector<ScriptDefModulePtr>::iterator entityScriptModuleIter = EntityDef::__scriptModules.begin();
-			for (; entityScriptModuleIter != EntityDef::__scriptModules.end(); ++entityScriptModuleIter)
-			{
-				std::vector<PropertyDescription*>& componentPropertys = g_logComponentPropertys[(*entityScriptModuleIter)->getName()];
-				std::vector<PropertyDescription*>::iterator componentPropertysIter = componentPropertys.begin();
-				for (; componentPropertysIter != componentPropertys.end(); ++componentPropertysIter)
-				{
-					PropertyDescription* pComponentPropertyDescription = (*componentPropertysIter);
-					ScriptDefModule* pCompScriptModule = static_cast<EntityComponentType*>(pComponentPropertyDescription->getDataType())->pScriptDefModule();
-
-					if (pCompScriptModule->getName() != componentScriptName)
-						continue;
-
-					uint32 pflags = pComponentPropertyDescription->getFlags();
-
-					if (g_componentType == BASEAPP_TYPE)
-					{
-						pflags |= ENTITY_BASE_DATA_FLAGS;
-
-						if(pCompScriptModule->hasClient())
-							pflags |= ED_FLAG_BASE_AND_CLIENT;
-					}
-					else if (g_componentType == CELLAPP_TYPE)
-					{
-						pflags |= ENTITY_CELL_DATA_FLAGS;
-
-						if (pCompScriptModule->hasClient())
-							pflags |= (ED_FLAG_ALL_CLIENTS | ED_FLAG_CELL_PUBLIC_AND_OWN | ED_FLAG_OTHER_CLIENTS | ED_FLAG_OWN_CLIENT);
-					}
-					else
-					{
-						pflags |= ENTITY_CLIENT_DATA_FLAGS;
-					}
-
-					pComponentPropertyDescription->setFlags(pflags);
-					if (pComponentPropertyDescription->isPersistent() && pCompScriptModule->numPropertys() == 0)
-					{
-						pComponentPropertyDescription->isPersistent(false);
-
-						if ((*entityScriptModuleIter)->findPersistentPropertyDescription(pComponentPropertyDescription->getUType()))
-						{
-							(*entityScriptModuleIter)->getPersistentPropertyDescriptions().erase(pComponentPropertyDescription->getName());
-							(*entityScriptModuleIter)->getPersistentPropertyDescriptions_uidmap().erase(pComponentPropertyDescription->getUType());
-						}
-					}
-
-					if ((*entityScriptModuleIter)->findPropertyDescription(pComponentPropertyDescription->getName(), g_componentType) != pComponentPropertyDescription)
-					{
-						(*entityScriptModuleIter)->addPropertyDescription(pComponentPropertyDescription->getName(), pComponentPropertyDescription, g_componentType, true);
-					}
-				}
-			}
-		}
-
-		PyObject* pyClass =
-			PyObject_GetAttrString(pyModule, const_cast<char *>(componentScriptName.c_str()));
+		PyObject* pyClass = 
+			PyObject_GetAttrString(pyModule, const_cast<char *>(moduleName.c_str()));
 
 		if (pyClass == NULL)
 		{
-			ERROR_MSG(fmt::format("EntityDef::initialize: Could not find ComponentClass[{}]\n",
-				componentScriptName.c_str()));
+			ERROR_MSG(fmt::format("EntityDef::initialize: Could not find class[{}]\n",
+				moduleName.c_str()));
 
 			return false;
 		}
-		else
+		else 
 		{
 			std::string typeNames = "";
 			bool valid = false;
 			std::vector<PyTypeObject*>::iterator iter = scriptBaseTypes.begin();
-			for (; iter != scriptBaseTypes.end(); ++iter)
+			for(; iter != scriptBaseTypes.end(); ++iter)
 			{
-				if (!PyObject_IsSubclass(pyClass, (PyObject *)(*iter)))
+				if(!PyObject_IsSubclass(pyClass, (PyObject *)(*iter)))
 				{
 					typeNames += "'";
 					typeNames += (*iter)->tp_name;
@@ -3197,152 +2439,10 @@ ERASE_PROPERTYS:
 					break;
 				}
 			}
-
-			if (!valid)
+			
+			if(!valid)
 			{
-				ERROR_MSG(fmt::format("EntityDef::initialize: ComponentClass {} is not derived from KBEngine.[{}]\n",
-					componentScriptName.c_str(), typeNames.c_str()));
-
-				return false;
-			}
-		}
-
-		if (!PyType_Check(pyClass))
-		{
-			ERROR_MSG(fmt::format("EntityDef::initialize: ComponentClass[{}] is valid!\n",
-				componentScriptName.c_str()));
-
-			return false;
-		}
-
-		if (!checkDefMethod(pScriptModule, pyClass, componentScriptName))
-		{
-			ERROR_MSG(fmt::format("EntityDef::initialize: ComponentClass[{}] checkDefMethod is failed!\n",
-				componentScriptName.c_str()));
-
-			return false;
-		}
-
-		DEBUG_MSG(fmt::format("loaded component-script:{}({}).\n", componentScriptName.c_str(),
-			pScriptModule->getUType()));
-
-		pScriptModule->setScriptType((PyTypeObject *)pyClass);
-		S_RELEASE(pyModule);
-	}
-
-	g_logComponentPropertys.clear();
-	return true;
-}
-
-//-------------------------------------------------------------------------------------
-std::string EntityDef::isSubClass(PyObject* pyClass)
-{
-	std::string typeNames = "";
-	bool valid = false;
-
-	std::vector<PyTypeObject*>::iterator iter = __scriptBaseTypes.begin();
-	for (; iter != __scriptBaseTypes.end(); ++iter)
-	{
-		if (!PyObject_IsSubclass(pyClass, (PyObject *)(*iter)))
-		{
-			typeNames += "'";
-			typeNames += (*iter)->tp_name;
-			typeNames += "'";
-		}
-		else
-		{
-			valid = true;
-			break;
-		}
-	}
-
-	if (!valid)
-		return typeNames;
-
-	return "";
-}
-
-//-------------------------------------------------------------------------------------
-bool EntityDef::loadAllEntityScriptModules(std::string entitiesPath,
-									std::vector<PyTypeObject*>& scriptBaseTypes)
-{
-	std::string entitiesFile = entitiesPath + "entities.xml";
-
-	if (!loadAllComponentScriptModules(entitiesPath, scriptBaseTypes))
-		return false;
-
-	// 所有需要加载脚本的组件类别名称
-	std::set<std::string> checkedComponentTypes;
-
-	std::vector<std::string> moduleNames;
-	const std::vector<PluginEntityDescriptor>& pluginEntities = PluginManager::instance().entities();
-	for (std::vector<PluginEntityDescriptor>::const_iterator iter = pluginEntities.begin(); iter != pluginEntities.end(); ++iter)
-	{
-		// EntityDef 注册已经按插件前置完成，这里导入 Python Entity 脚本时保持相同顺序。
-		moduleNames.push_back(iter->name);
-	}
-
-	if (access(entitiesFile.c_str(), 0) == 0)
-	{
-		SmartPointer<XML> xml(new XML());
-		if(!xml->openSection(entitiesFile.c_str()))
-			return false;
-
-		TiXmlNode* node = xml->getRootNode();
-		if(node != NULL)
-		{
-			XML_FOR_BEGIN(node)
-			{
-				moduleNames.push_back(xml.get()->getKey(node));
-			}
-			XML_FOR_END(node);
-		}
-	}
-
-	for (std::vector<std::string>::iterator moduleIter = moduleNames.begin(); moduleIter != moduleNames.end(); ++moduleIter)
-	{
-		std::string moduleName = *moduleIter;
-		ScriptDefModule* pScriptModule = findScriptModule(moduleName.c_str());
-
-		PyObject* pyModule = loadScriptModule(moduleName);
-		if (pyModule == NULL)
-		{
-			// 是否加载这个模块 （取决于是否在def文件中定义了与当前组件相关的方法或者属性）
-			if(isLoadScriptModule(pScriptModule))
-			{
-				ERROR_MSG(fmt::format("EntityDef::initialize: Could not load EntityModule[{}]\n",
-					moduleName.c_str()));
-
-				PyErr_Print();
-				return false;
-			}
-
-			PyErr_Clear();
-
-			// 必须在这里才设置， 在这之前设置会导致isLoadScriptModule失效，从而没有错误输出
-			setScriptModuleHasComponentEntity(pScriptModule, false);
-			continue;
-		}
-
-		setScriptModuleHasComponentEntity(pScriptModule, true);
-
-		PyObject* pyClass =
-			PyObject_GetAttrString(pyModule, const_cast<char *>(moduleName.c_str()));
-
-		if (pyClass == NULL)
-		{
-			ERROR_MSG(fmt::format("EntityDef::initialize: Could not find EntityClass[{}]\n",
-				moduleName.c_str()));
-
-			return false;
-		}
-		else
-		{
-			std::string typeNames = isSubClass(pyClass);
-
-			if(typeNames.size() > 0)
-			{
-				ERROR_MSG(fmt::format("EntityDef::initialize: EntityClass {} is not derived from KBEngine.[{}]\n",
+				ERROR_MSG(fmt::format("EntityDef::initialize: Class {} is not derived from KBEngine.[{}]\n",
 					moduleName.c_str(), typeNames.c_str()));
 
 				return false;
@@ -3351,67 +2451,69 @@ bool EntityDef::loadAllEntityScriptModules(std::string entitiesPath,
 
 		if(!PyType_Check(pyClass))
 		{
-			ERROR_MSG(fmt::format("EntityDef::initialize: EntityClass[{}] is valid!\n",
+			ERROR_MSG(fmt::format("EntityDef::initialize: class[{}] is valid!\n",
 				moduleName.c_str()));
 
 			return false;
 		}
-
+		
 		if(!checkDefMethod(pScriptModule, pyClass, moduleName))
 		{
-			ERROR_MSG(fmt::format("EntityDef::initialize: EntityClass[{}] checkDefMethod is failed!\n",
+			ERROR_MSG(fmt::format("EntityDef::initialize: class[{}] checkDefMethod is failed!\n",
 				moduleName.c_str()));
 
 			return false;
 		}
-
-		DEBUG_MSG(fmt::format("loaded entity-script:{}({}).\n", moduleName.c_str(),
+		
+		DEBUG_MSG(fmt::format("loaded script:{}({}).\n", moduleName.c_str(), 
 			pScriptModule->getUType()));
 
 		pScriptModule->setScriptType((PyTypeObject *)pyClass);
 		S_RELEASE(pyModule);
+		return true;
+	};
 
-		// 查找实体在该进程上是否有相对应需要实现的实体组件，如果没有则提示错误
-		const ScriptDefModule::COMPONENTDESCRIPTION_MAP& componentDescrs = pScriptModule->getComponentDescrs();
-		ScriptDefModule::COMPONENTDESCRIPTION_MAP::const_iterator comp_iter = componentDescrs.begin();
-		for (; comp_iter != componentDescrs.end(); ++comp_iter)
-		{
-			std::string componentScriptName = comp_iter->second->getName();
-
-			std::set<std::string>::iterator fiter = checkedComponentTypes.find(componentScriptName);
-			if (fiter != checkedComponentTypes.end())
-				continue;
-
-			ScriptDefModule* pComponentScriptModule = findScriptModule(componentScriptName.c_str());
-
-			// 是否加载这个模块，如果需要加载且当前没有模块则提示错误
-			if (!pComponentScriptModule->getScriptType() && isLoadScriptModule(pComponentScriptModule))
-			{
-				ERROR_MSG(fmt::format("EntityDef::initialize: Could not load ComponentModule[{}]\n",
-					componentScriptName.c_str()));
-
-				PyErr_Print();
-				return false;
-			}
-
-			checkedComponentTypes.insert(componentScriptName);
-		}
+	// 组件属性初始化会通过 ScriptDefModule::createObject 直接分配对应脚本类，因此必须先绑定所有组件类型。
+	// Component-property initialization allocates its script class through ScriptDefModule::createObject, so every component type must be bound first.
+	// 直接遍历统一模块表同时覆盖宿主与插件组件，并保持定义阶段确定的模块编号顺序。
+	// Iterating the unified module table covers host and plugin components while preserving the module-ID order fixed during definition loading.
+	for (SCRIPT_MODULES::const_iterator moduleIter = __scriptModules.begin();
+		moduleIter != __scriptModules.end(); ++moduleIter)
+	{
+		ScriptDefModule* pScriptModule = moduleIter->get();
+		if (pScriptModule->isComponentModule() && !loadScriptModule(pScriptModule->getName()))
+			return false;
 	}
+
+	const std::vector<PluginEntityDescriptor>& pluginEntities = PluginManager::instance().entities();
+	for (std::vector<PluginEntityDescriptor>::const_iterator pluginIter = pluginEntities.begin();
+		pluginIter != pluginEntities.end(); ++pluginIter)
+	{
+		if (!loadScriptModule(pluginIter->name))
+			return false;
+	}
+
+	TiXmlNode* node = xml->getRootNode();
+	if(node == NULL)
+		return true;
+
+	XML_FOR_BEGIN(node)
+	{
+		if (!loadScriptModule(xml.get()->getKey(node)))
+			return false;
+	}
+	XML_FOR_END(node);
 
 	return true;
 }
 
 //-------------------------------------------------------------------------------------
-ScriptDefModule* EntityDef::findScriptModule(ENTITY_SCRIPT_UID utype, bool notFoundOutErr)
+ScriptDefModule* EntityDef::findScriptModule(ENTITY_SCRIPT_UID utype)
 {
 	// utype 最小为1
 	if (utype == 0 || utype >= __scriptModules.size() + 1)
 	{
-		if (notFoundOutErr)
-		{
-			ERROR_MSG(fmt::format("EntityDef::findScriptModule: is not exist(utype:{})!\n", utype));
-		}
-
+		ERROR_MSG(fmt::format("EntityDef::findScriptModule: is not exist(utype:{})!\n", utype));
 		return NULL;
 	}
 
@@ -3419,18 +2521,14 @@ ScriptDefModule* EntityDef::findScriptModule(ENTITY_SCRIPT_UID utype, bool notFo
 }
 
 //-------------------------------------------------------------------------------------
-ScriptDefModule* EntityDef::findScriptModule(const char* scriptName, bool notFoundOutErr)
+ScriptDefModule* EntityDef::findScriptModule(const char* scriptName)
 {
-	std::map<std::string, ENTITY_SCRIPT_UID>::iterator iter =
+	std::map<std::string, ENTITY_SCRIPT_UID>::iterator iter = 
 		__scriptTypeMappingUType.find(scriptName);
 
 	if(iter == __scriptTypeMappingUType.end())
 	{
-		if (notFoundOutErr)
-		{
-			ERROR_MSG(fmt::format("EntityDef::findScriptModule: [{}] not found!\n", scriptName));
-		}
-
+		ERROR_MSG(fmt::format("EntityDef::findScriptModule: [{}] not found!\n", scriptName));
 		return NULL;
 	}
 
@@ -3438,28 +2536,20 @@ ScriptDefModule* EntityDef::findScriptModule(const char* scriptName, bool notFou
 }
 
 //-------------------------------------------------------------------------------------
-ScriptDefModule* EntityDef::findOldScriptModule(const char* scriptName, bool notFoundOutErr)
+ScriptDefModule* EntityDef::findOldScriptModule(const char* scriptName)
 {
-	std::map<std::string, ENTITY_SCRIPT_UID>::iterator iter =
+	std::map<std::string, ENTITY_SCRIPT_UID>::iterator iter = 
 		__oldScriptTypeMappingUType.find(scriptName);
 
 	if(iter == __oldScriptTypeMappingUType.end())
 	{
-		if (notFoundOutErr)
-		{
-			ERROR_MSG(fmt::format("EntityDef::findOldScriptModule: [{}] not found!\n", scriptName));
-		}
-
+		ERROR_MSG(fmt::format("EntityDef::findOldScriptModule: [{}] not found!\n", scriptName));
 		return NULL;
 	}
 
 	if (iter->second >= __oldScriptModules.size() + 1)
 	{
-		if (notFoundOutErr)
-		{
-			ERROR_MSG(fmt::format("EntityDef::findOldScriptModule: is not exist(utype:{})!\n", iter->second));
-		}
-
+		ERROR_MSG(fmt::format("EntityDef::findOldScriptModule: is not exist(utype:{})!\n", iter->second));
 		return NULL;
 	}
 
@@ -3474,14 +2564,12 @@ bool EntityDef::installScript(PyObject* mod)
 		return true;
 
 	script::PyMemoryStream::installScript(NULL);
-	APPEND_SCRIPT_MODULE_METHOD(mod, MemoryStream, script::PyMemoryStream::py_new, METH_VARARGS, 0);
+	APPEND_SCRIPT_MODULE_METHOD(mod, MemoryStream, script::PyMemoryStream::py_new, METH_NOARGS, 0);
 
 	EntityCall::installScript(NULL);
-	EntityComponentCall::installScript(NULL);
 	FixedArray::installScript(NULL);
 	FixedDict::installScript(NULL);
 	VolatileInfo::installScript(NULL);
-	script::entitydef::installModule("EntityDef");
 
 	_isInit = true;
 	return true;
@@ -3494,20 +2582,18 @@ bool EntityDef::uninstallScript()
 	{
 		script::PyMemoryStream::uninstallScript();
 		EntityCall::uninstallScript();
-		EntityComponentCall::uninstallScript();
 		FixedArray::uninstallScript();
 		FixedDict::uninstallScript();
 		VolatileInfo::uninstallScript();
-		script::entitydef::uninstallModule();
 	}
 
-	return script::entitydef::finalise() && EntityDef::finalise();
+	return EntityDef::finalise();
 }
 
 //-------------------------------------------------------------------------------------
 bool EntityDef::initializeWatcher()
 {
-	return script::entitydef::initializeWatcher();
+	return true;
 }
 
 //-------------------------------------------------------------------------------------

@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "entity_table_mysql.h"
 #include "kbe_table_mysql.h"
@@ -10,17 +28,9 @@
 #include "entitydef/scriptdef_module.h"
 #include "server/serverconfig.h"
 #include "server/common.h"
-#include <limits>
+#include <mysql/mysqld_error.h>
 
 namespace KBEngine { 
-namespace
-{
-inline unsigned long toMysqlLength(size_t v)
-{
-	KBE_ASSERT(v <= static_cast<size_t>(std::numeric_limits<unsigned long>::max()));
-	return static_cast<unsigned long>(v);
-}
-}
 
 //-------------------------------------------------------------------------------------
 bool KBEEntityLogTableMysql::syncToDB(DBInterface* pdbi)
@@ -122,7 +132,7 @@ bool KBEEntityLogTableMysql::syncToDB(DBInterface* pdbi)
 			mysql_free_result(pResult);
 		}
 
-		if (erases_ids.size() > 0)
+		if (erases_ids.size())
 		{
 			sqlstr = fmt::format("delete from " KBE_TABLE_PERFIX "_entitylog where serverGroupID in (");
 
@@ -169,8 +179,8 @@ bool KBEEntityLogTableMysql::logEntity(DBInterface * pdbi, const char* ip, uint3
 	sqlstr += tbuf;
 	sqlstr += ",\"";
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, ip, toMysqlLength(strlen(ip)));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, ip, strlen(ip));
 
 	sqlstr += tbuf;
 	sqlstr += "\",";
@@ -189,13 +199,17 @@ bool KBEEntityLogTableMysql::logEntity(DBInterface * pdbi, const char* ip, uint3
 
 	SAFE_RELEASE_ARRAY(tbuf);
 
-	if(!pdbi->query(sqlstr.c_str(), sqlstr.size(), false))
+	try
 	{
-		// 1062 int err = pdbi->getlasterror();
-		return false;
+		return pdbi->query(sqlstr.c_str(), sqlstr.size(), false);
 	}
-
-	return true;
+	catch (const DBException& e)
+	{
+		// 重连成功不代表 INSERT 已提交。只有唯一键冲突允许在当前事务内查询已有记录。
+		if (e.errorNumber() == ER_DUP_ENTRY)
+			return false;
+		throw;
+	}
 }
 
 //-------------------------------------------------------------------------------------
@@ -244,25 +258,15 @@ bool KBEEntityLogTableMysql::queryEntity(DBInterface * pdbi, DBID dbid, EntityLo
 }
 
 //-------------------------------------------------------------------------------------
-bool KBEEntityLogTableMysql::eraseEntityLog(DBInterface * pdbi, DBID dbid, ENTITY_SCRIPT_UID entityType)
+bool KBEEntityLogTableMysql::eraseEntityLog(DBInterface* pdbi, DBID dbid, ENTITY_SCRIPT_UID entityType,
+	const Owner* expected)
 {
-	std::string sqlstr = "delete from " KBE_TABLE_PERFIX "_entitylog where entityDBID=";
-
-	char tbuf[MAX_BUF];
-
-	kbe_snprintf(tbuf, MAX_BUF, "%" PRDBID, dbid);
-	sqlstr += tbuf;
-
-	sqlstr += " and entityType=";
-	kbe_snprintf(tbuf, MAX_BUF, "%u", entityType);
-	sqlstr += tbuf;
-
-	if(!pdbi->query(sqlstr.c_str(), sqlstr.size(), false))
-	{
-		return false;
-	}
-
-	return true;
+	auto sql = fmt::format("DELETE FROM " KBE_TABLE_PERFIX "_entitylog WHERE entityDBID={} AND entityType={}",
+		dbid, entityType);
+	if (expected)
+		sql += fmt::format(" AND componentID={} AND entityID={} AND serverGroupID={}",
+			expected->componentID, expected->entityID, uint64(getUserUID()));
+	return pdbi->query(sql.c_str(), sql.size(), false);
 }
 
 //-------------------------------------------------------------------------------------
@@ -319,7 +323,7 @@ bool KBEServerLogTableMysql::updateServer(DBInterface * pdbi)
 
 	char* tbuf = new char[MAX_BUF * 3];
 
-	kbe_snprintf(tbuf, MAX_BUF, "%" PRTime, time(NULL));
+	kbe_snprintf(tbuf, MAX_BUF, "%" PRTime, static_cast<int64>(time(NULL)));
 	sqlstr += tbuf;
 	sqlstr += ",";
 
@@ -331,7 +335,7 @@ bool KBEServerLogTableMysql::updateServer(DBInterface * pdbi)
 	sqlstr += tbuf;
 	sqlstr += ") ON DUPLICATE KEY UPDATE heartbeatTime=";
 
-	kbe_snprintf(tbuf, MAX_BUF, "%" PRTime, time(NULL));
+	kbe_snprintf(tbuf, MAX_BUF, "%" PRTime, static_cast<int64>(time(NULL)));
 	sqlstr += tbuf;
 	sqlstr += ",";
 
@@ -340,9 +344,23 @@ bool KBEServerLogTableMysql::updateServer(DBInterface * pdbi)
 	
 	SAFE_RELEASE_ARRAY(tbuf);
 
-	if(!pdbi->query(sqlstr.c_str(), sqlstr.size(), false))
+	try
 	{
-		// 1062 int err = pdbi->getlasterror();
+		if(!pdbi->query(sqlstr.c_str(), sqlstr.size(), false))
+		{
+			// 1062 int err = pdbi->getlasterror(); 
+			return false;
+		}
+	}
+	catch (std::exception & e)
+	{
+		DBException& dbe = static_cast<DBException&>(e);
+		if(dbe.isLostConnection())
+		{
+			if(pdbi->processException(e))
+				return true;
+		}
+
 		return false;
 	}
 
@@ -591,8 +609,8 @@ bool KBEAccountTableMysql::setFlagsDeadline(DBInterface * pdbi, const std::strin
 {
 	char* tbuf = new char[name.size() * 2 + 1];
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, name.c_str(), toMysqlLength(name.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, name.c_str(), name.size());
 
 	std::string sqlstr = fmt::format("update " KBE_TABLE_PERFIX "_accountinfos set flags={}, deadline={} where accountName=\"{}\"", 
 		flags, deadline, tbuf);
@@ -613,8 +631,8 @@ bool KBEAccountTableMysql::queryAccount(DBInterface * pdbi, const std::string& n
 
 	char* tbuf = new char[name.size() * 2 + 1];
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, name.c_str(), toMysqlLength(name.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, name.c_str(), name.size());
 
 	sqlstr += tbuf;
 	sqlstr += "\" or email=\"";
@@ -658,8 +676,8 @@ bool KBEAccountTableMysql::queryAccountAllInfos(DBInterface * pdbi, const std::s
 
 	char* tbuf = new char[name.size() * 2 + 1];
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, name.c_str(), toMysqlLength(name.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, name.c_str(), name.size());
 
 	sqlstr += tbuf;
 	sqlstr += "\" or email=\"";
@@ -709,15 +727,15 @@ bool KBEAccountTableMysql::updatePassword(DBInterface * pdbi, const std::string&
 	char* tbuf = new char[MAX_BUF * 3];
 	char* tbuf1 = new char[MAX_BUF * 3];
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, password.c_str(), toMysqlLength(password.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, password.c_str(), password.size());
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf1, name.c_str(), toMysqlLength(name.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf1, name.c_str(), name.size());
 
 	// 如果查询失败则返回存在， 避免可能产生的错误
-	if(!pdbi->query(fmt::format("update " KBE_TABLE_PERFIX "_accountinfos set password=\"{}\" where accountName like \"{}\"", 
-		password, tbuf1), false))
+	if(!pdbi->query(fmt::format("update " KBE_TABLE_PERFIX "_accountinfos set password='{}' where accountName like '{}'",
+		tbuf, tbuf1), false))
 	{
 		SAFE_RELEASE_ARRAY(tbuf);
 		SAFE_RELEASE_ARRAY(tbuf1);
@@ -736,32 +754,30 @@ bool KBEAccountTableMysql::logAccount(DBInterface * pdbi, ACCOUNT_INFOS& info)
 
 	char* tbuf = new char[MAX_BUF > info.datas.size() ? MAX_BUF * 3 : info.datas.size() * 3];
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, info.name.c_str(), toMysqlLength(info.name.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, info.name.c_str(), info.name.size());
 
 	sqlstr += "\"";
 	sqlstr += tbuf;
 	sqlstr += "\",";
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, info.password.c_str(), toMysqlLength(info.password.size()));
+	// MySQL 9移除了服务端MD5函数；必须对原始密码字节求摘要，不能对SQL转义文本求摘要。
+	// MySQL 9 removed the server-side MD5 function; hash the original password bytes rather than their SQL-escaped representation.
+	const std::string passwordDigest = KBE_MD5::getDigest(
+		info.password.data(), static_cast<int>(info.password.size()));
+	sqlstr += "'";
+	sqlstr += passwordDigest;
+	sqlstr += "',";
 
-	//sqlstr += "md5(\"";
-	//sqlstr += tbuf;
-	//sqlstr += "\"),";
-	sqlstr += "\"";
-	sqlstr += KBE_MD5::getDigest(tbuf, strlen(tbuf));
-	sqlstr += "\",";
-
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, info.datas.data(), toMysqlLength(info.datas.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, info.datas.data(), info.datas.size());
 
 	sqlstr += "\"";
 	sqlstr += tbuf;
 	sqlstr += "\",";
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, info.email.c_str(), toMysqlLength(info.email.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, info.email.c_str(), info.email.size());
 
 	sqlstr += "\"";
 	sqlstr += tbuf;
@@ -779,11 +795,11 @@ bool KBEAccountTableMysql::logAccount(DBInterface * pdbi, ACCOUNT_INFOS& info)
 	sqlstr += tbuf;
 	sqlstr += ",";
 	
-	kbe_snprintf(tbuf, MAX_BUF, "%" PRTime, time(NULL));
+	kbe_snprintf(tbuf, MAX_BUF, "%" PRTime, static_cast<int64>(time(NULL)));
 	sqlstr += tbuf;
 	sqlstr += ",";
 
-	kbe_snprintf(tbuf, MAX_BUF, "%" PRTime, time(NULL));
+	kbe_snprintf(tbuf, MAX_BUF, "%" PRTime, static_cast<int64>(time(NULL)));
 	sqlstr += tbuf;
 	sqlstr += ")";
 
@@ -819,8 +835,8 @@ bool KBEEmailVerificationTableMysql::queryAccount(DBInterface * pdbi, int8 type,
 
 	char* tbuf = new char[name.size() * 2 + 1];
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, name.c_str(), toMysqlLength(name.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, name.c_str(), name.size());
 
 	sqlstr += tbuf;
 
@@ -865,8 +881,8 @@ bool KBEEmailVerificationTableMysql::logAccount(DBInterface * pdbi, int8 type, c
 	char* tbuf = new char[MAX_BUF > datas.size() ? MAX_BUF * 3 : 
 		(code.size() > datas.size() ? code.size() * 3 : datas.size() * 3)];
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, name.c_str(), toMysqlLength(name.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, name.c_str(), name.size());
 
 	sqlstr += "\"";
 	sqlstr += tbuf;
@@ -875,21 +891,21 @@ bool KBEEmailVerificationTableMysql::logAccount(DBInterface * pdbi, int8 type, c
 	kbe_snprintf(tbuf, MAX_BUF, "%d,", type);
 	sqlstr += tbuf;
 	
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, datas.c_str(), toMysqlLength(datas.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, datas.c_str(), datas.size());
 
 	sqlstr += "\"";
 	sqlstr += tbuf;
 	sqlstr += "\",";
 	
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, code.c_str(), toMysqlLength(code.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, code.c_str(), code.size());
 
 	sqlstr += "\"";
 	sqlstr += tbuf;
 	sqlstr += "\",";
 
-	kbe_snprintf(tbuf, MAX_BUF, "%" PRTime, time(NULL));
+	kbe_snprintf(tbuf, MAX_BUF, "%" PRTime, static_cast<int64>(time(NULL)));
 
 	sqlstr += tbuf;
 	sqlstr += ")";
@@ -914,8 +930,8 @@ bool KBEEmailVerificationTableMysql::activateAccount(DBInterface * pdbi, const s
 
 	char* tbuf = new char[code.size() * 2 + 1];
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, code.c_str(), toMysqlLength(code.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, code.c_str(), code.size());
 
 	sqlstr += tbuf;
 
@@ -927,8 +943,8 @@ bool KBEEmailVerificationTableMysql::activateAccount(DBInterface * pdbi, const s
 
 	if(!pdbi->query(sqlstr.c_str(), sqlstr.size(), false))
 	{
-		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::activateAccount({}): sql({}) is failed({})!\n", 
-				code, sqlstr, pdbi->getstrerror()));
+		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::activateAccount: query failed({})!\n",
+				pdbi->getstrerror()));
 
 		return false;
 	}
@@ -952,16 +968,15 @@ bool KBEEmailVerificationTableMysql::activateAccount(DBInterface * pdbi, const s
 
 	if(logtime > 0 && time(NULL) - logtime > g_kbeSrvConfig.emailAtivationInfo_.deadline)
 	{
-		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::activateAccount({}): is expired! {} > {}.\n", 
-				code, (time(NULL) - logtime), g_kbeSrvConfig.emailAtivationInfo_.deadline));
+		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::activateAccount: verification expired! {} > {}.\n",
+				(time(NULL) - logtime), g_kbeSrvConfig.emailAtivationInfo_.deadline));
 
 		return false;
 	}
 
 	if(info.name.size() == 0)
 	{
-		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::activateAccount({}): name is NULL.\n", 
-				code));
+		ERROR_MSG("KBEEmailVerificationTableMysql::activateAccount: name is NULL.\n");
 
 		return false;
 	}
@@ -980,8 +995,8 @@ bool KBEEmailVerificationTableMysql::activateAccount(DBInterface * pdbi, const s
 
 	if((info.flags & ACCOUNT_FLAG_NOT_ACTIVATED) <= 0)
 	{
-		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::activateAccount({}): Has been activated, flags={}.\n", 
-				code, info.flags));
+		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::activateAccount: account has been activated, flags={}.\n",
+				info.flags));
 
 		return false;
 	}
@@ -990,15 +1005,15 @@ bool KBEEmailVerificationTableMysql::activateAccount(DBInterface * pdbi, const s
 
 	if(!pTable->setFlagsDeadline(pdbi, info.name, info.flags, info.deadline))
 	{
-		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::activateAccount({}): set deadline error({})!\n", 
-				code, pdbi->getstrerror()));
+		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::activateAccount: set deadline error({})!\n",
+				pdbi->getstrerror()));
 		return false;
 	}
 
 	if(!pTable->updatePassword(pdbi, info.name, password))
 	{
-		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::activateAccount({}): update password error({})!\n", 
-				code, pdbi->getstrerror()));
+		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::activateAccount: update password error({})!\n",
+				pdbi->getstrerror()));
 
 		return false;
 	}
@@ -1018,14 +1033,14 @@ bool KBEEmailVerificationTableMysql::activateAccount(DBInterface * pdbi, const s
 	// 如果查询失败则返回存在， 避免可能产生的错误
 	tbuf = new char[MAX_BUF * 3];
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, info.name.c_str(), toMysqlLength(info.name.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, info.name.c_str(), info.name.size());
 
 	if(!pdbi->query(fmt::format("update " KBE_TABLE_PERFIX "_accountinfos set entityDBID={} where accountName like \"{}\"", 
 		info.dbid, tbuf), false))
 	{
-		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::activateAccount({}): update " KBE_TABLE_PERFIX "_accountinfos error({})!\n", 
-				code, pdbi->getstrerror()));
+		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::activateAccount: update " KBE_TABLE_PERFIX "_accountinfos error({})!\n",
+				pdbi->getstrerror()));
 
 		SAFE_RELEASE_ARRAY(tbuf);
 		return false;
@@ -1051,8 +1066,8 @@ bool KBEEmailVerificationTableMysql::bindEMail(DBInterface * pdbi, const std::st
 
 	char* tbuf = new char[code.size() * 2 + 1];
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, code.c_str(), toMysqlLength(code.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, code.c_str(), code.size());
 
 	sqlstr += tbuf;
 
@@ -1064,8 +1079,8 @@ bool KBEEmailVerificationTableMysql::bindEMail(DBInterface * pdbi, const std::st
 
 	if(!pdbi->query(sqlstr.c_str(), sqlstr.size(), false))
 	{
-		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::bindEMail({}): sql({}) is failed({})!\n", 
-				code, sqlstr, pdbi->getstrerror()));
+		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::bindEMail: query failed({})!\n",
+				pdbi->getstrerror()));
 
 		return false;
 	}
@@ -1091,39 +1106,38 @@ bool KBEEmailVerificationTableMysql::bindEMail(DBInterface * pdbi, const std::st
 
 	if(logtime > 0 && time(NULL) - logtime > g_kbeSrvConfig.emailBindInfo_.deadline)
 	{
-		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::bindEMail({}): is expired! {} > {}.\n", 
-				code, (time(NULL) - logtime), g_kbeSrvConfig.emailBindInfo_.deadline));
+		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::bindEMail: verification expired! {} > {}.\n",
+				(time(NULL) - logtime), g_kbeSrvConfig.emailBindInfo_.deadline));
 
 		return false;
 	}
 
 	if(qname.size() == 0 || qemail.size() == 0)
 	{
-		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::bindEMail({}): name or email is NULL.\n", 
-				code));
+		ERROR_MSG("KBEEmailVerificationTableMysql::bindEMail: name or email is NULL.\n");
 
 		return false;
 	}
 	
 	if(qemail != name)
 	{
-		WARNING_MSG(fmt::format("KBEEmailVerificationTableMysql::bindEMail: code({}) username({}:{}, {}) not match.\n" 
-			, code, name, qname, qemail));
+		WARNING_MSG(fmt::format("KBEEmailVerificationTableMysql::bindEMail: username({}:{}, {}) not match.\n",
+			name, qname, qemail));
 
 		return false;
 	}
 
 	tbuf = new char[code.size() * 2 + 1];
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, qemail.c_str(), toMysqlLength(qemail.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, qemail.c_str(), qemail.size());
 
 	sqlstr = "update " KBE_TABLE_PERFIX "_accountinfos set email=\"";
 	sqlstr += tbuf;
 	sqlstr += "\" where accountName like \"";
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, qname.c_str(), toMysqlLength(qname.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, qname.c_str(), qname.size());
 	
 	sqlstr += tbuf;
 	sqlstr += "\"";
@@ -1132,8 +1146,8 @@ bool KBEEmailVerificationTableMysql::bindEMail(DBInterface * pdbi, const std::st
 
 	if(!pdbi->query(sqlstr, false))
 	{
-		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::bindEMail({}): update " KBE_TABLE_PERFIX "_accountinfos({}) error({})!\n", 
-				code, qname, pdbi->getstrerror()));
+		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::bindEMail: update " KBE_TABLE_PERFIX "_accountinfos({}) error({})!\n",
+				qname, pdbi->getstrerror()));
 
 		return false;
 	}
@@ -1157,8 +1171,8 @@ bool KBEEmailVerificationTableMysql::resetpassword(DBInterface * pdbi, const std
 
 	char* tbuf = new char[code.size() * 2 + 1];
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, code.c_str(), toMysqlLength(code.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, code.c_str(), code.size());
 
 	sqlstr += tbuf;
 
@@ -1170,8 +1184,8 @@ bool KBEEmailVerificationTableMysql::resetpassword(DBInterface * pdbi, const std
 
 	if(!pdbi->query(sqlstr.c_str(), sqlstr.size(), false))
 	{
-		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::resetpassword({}): sql({}) is failed({})!\n", 
-				code, sqlstr, pdbi->getstrerror()));
+		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::resetpassword: query failed({})!\n",
+				pdbi->getstrerror()));
 
 		return false;
 	}
@@ -1196,24 +1210,23 @@ bool KBEEmailVerificationTableMysql::resetpassword(DBInterface * pdbi, const std
 
 	if(logtime > 0 && time(NULL) - logtime > g_kbeSrvConfig.emailResetPasswordInfo_.deadline)
 	{
-		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::resetpassword({}): is expired! {} > {}.\n", 
-				code, (time(NULL) - logtime), g_kbeSrvConfig.emailResetPasswordInfo_.deadline));
+		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::resetpassword: verification expired! {} > {}.\n",
+				(time(NULL) - logtime), g_kbeSrvConfig.emailResetPasswordInfo_.deadline));
 
 		return false;
 	}
 
 	if(qname.size() == 0 || password.size() == 0)
 	{
-		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::resetpassword({}): name or password is NULL.\n", 
-				code));
+		ERROR_MSG("KBEEmailVerificationTableMysql::resetpassword: name or password is NULL.\n");
 
 		return false;
 	}
 
 	if(qname != name)
 	{
-		WARNING_MSG(fmt::format("KBEEmailVerificationTableMysql::resetpassword: code({}) username({} != {}) not match.\n" 
-			, code, name, qname));
+		WARNING_MSG(fmt::format("KBEEmailVerificationTableMysql::resetpassword: username({} != {}) not match.\n",
+			name, qname));
 
 		return false;
 	}
@@ -1224,8 +1237,8 @@ bool KBEEmailVerificationTableMysql::resetpassword(DBInterface * pdbi, const std
 
 	if(!pTable->updatePassword(pdbi, qname, KBE_MD5::getDigest(password.data(), password.length())))
 	{
-		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::resetpassword({}): update accountName({}) password error({})!\n", 
-				code, qname, pdbi->getstrerror()));
+		ERROR_MSG(fmt::format("KBEEmailVerificationTableMysql::resetpassword: update accountName({}) password error({})!\n",
+				qname, pdbi->getstrerror()));
 
 		return false;
 	}
@@ -1249,8 +1262,8 @@ bool KBEEmailVerificationTableMysql::delAccount(DBInterface * pdbi, int8 type, c
 
 	char* tbuf = new char[MAX_BUF * 3];
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, name.c_str(), toMysqlLength(name.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, name.c_str(), name.size());
 
 	sqlstr += "\"";
 	sqlstr += tbuf;

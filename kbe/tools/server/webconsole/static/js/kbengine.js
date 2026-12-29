@@ -21,7 +21,7 @@ KBEngine = {
         INTERFACES_TYPE			: 13,
         COMPONENT_END_TYPE		: 14,
     },
-    
+
     COMPONENT_NAME2TYPE : {
         unknown    : 0,
         dbmgr      : 1,
@@ -38,7 +38,7 @@ KBEngine = {
         watcher    : 12,
         interfaces : 13,
     },
-    
+
     COMPONENT_NAME : [
         "unknown",
         "dbmgr",
@@ -55,21 +55,21 @@ KBEngine = {
         "watcher",
         "interfaces",
     ],
-    
+
     vt100reg : new RegExp("\33\\[.*?D|\33\\[.*?C|\33\\[.*?m"),
-    
+
     // 对接收到的数据进行过滤，把vt100终端命令过滤掉
     filterConsoleCmd : function(data) {
         var d = data.replace(this.vt100reg, "");
         return d;
     },
-    
+
     resetPyTickProfileData : function() {
         $.data.pyTickProfileDatas = [];
         $.data.lastPyTickProfileData = null;
         $.data.lastReceivedTickData = null;
     },
-    
+
     newLastPyTickProfileData : function () {
         $.data.lastPyTickProfileData = {
             title   : "",
@@ -80,14 +80,14 @@ KBEngine = {
         };
         return $.data.lastPyTickProfileData;
     },
-    
+
     pushLastReceivedTickData : function (data) {
         if ($.data.lastReceivedTickData)
             $.data.lastReceivedTickData += data;
         else
             $.data.lastReceivedTickData = data;
     },
-    
+
     parsePyTickProfileData : function (data,cmd) {
        // 把上次未结束的数据取出来继续处理
         if ($.data.lastReceivedTickData)
@@ -101,16 +101,16 @@ KBEngine = {
             $.data.lastReceivedTickData = data;
             return;
         }
-        
+
         var ds = data.split("\r\n");
 
         if (data.slice(-2) != "\r\n")
         {
             $.data.lastReceivedTickData = ds.pop();
         }
-            
+
         var tickData = $.data.lastPyTickProfileData;
-        
+
         // 开始处理
         for (var i = 0; i < ds.length; i++)
         {
@@ -123,12 +123,12 @@ KBEngine = {
                     $.data.pyTickProfileDatas.push(tickData);
                     tickData = null;
                 }
-                
+
                 continue;
             }
 
             //获取pytickprofile的数据
-            if ( cmd == 'pytickprofile') 
+            if ( cmd == 'pytickprofile')
             {
                 if (line.match(/^\d+ function calls.* in [0-9.]+ seconds/)) // tick profile start or end
                 {
@@ -137,7 +137,7 @@ KBEngine = {
                         //$.data.pyTickProfileDatas.push(tickData);
                     }
                     tickData = this.newLastPyTickProfileData();
-                    
+
                     //ls = line.split(/^(\d+) function calls.* in ([0-9.]+) seconds/g);
                     tickData.title = line;
                     var vs = line.split(/^(\d+) function calls.* in ([0-9.]+) seconds/);
@@ -145,13 +145,13 @@ KBEngine = {
                     tickData.tottime = parseFloat(vs[2]);
                     continue;
                 }
-                
+
                 if (!tickData)
                 {
                     console.error("KBEngine::parsePyTickProfileData(), unknown title data: %s", line);
                     continue;
                 }
-                
+
                 if (line.match(/^Ordered by:.*/))
                 {
                     continue;
@@ -174,7 +174,7 @@ KBEngine = {
             }
 
             //获取cprofile的数据
-            if (cmd == 'cprofile') 
+            if (cmd == 'cprofile')
             {
                 if (line.match(/^ncalls[ \t]+tottime[ \t]+percall[ \t]+cumtime[ \t]+percall.*/)) // tick profile start or end
                 {
@@ -186,7 +186,7 @@ KBEngine = {
                     tickData.title = line;
                     continue;
                 }
-                
+
                 if (!tickData)
                 {
                     console.error("KBEngine::parsePyTickProfileData(), unknown title data: %s", line);
@@ -209,7 +209,7 @@ KBEngine = {
             }
 
             //获取pyprofile的数据
-            if (cmd == 'pyprofile') 
+            if (cmd == 'pyprofile')
             {
                 if (line.match(/^\d+ function calls.* in [0-9.]+ seconds/)) // tick profile start or end
                 {
@@ -218,7 +218,7 @@ KBEngine = {
                         //$.data.pyTickProfileDatas.push(tickData);
                     }
                     tickData = this.newLastPyTickProfileData();
-                    
+
                     //ls = line.split(/^(\d+) function calls.* in ([0-9.]+) seconds/g);
                     tickData.title = line;
                     var vs = line.split(/^(\d+) function calls.* in ([0-9.]+) seconds/);
@@ -226,13 +226,13 @@ KBEngine = {
                     tickData.tottime = parseFloat(vs[2]);
                     continue;
                 }
-                
+
                 if (!tickData)
                 {
                     console.error("KBEngine::parsePyTickProfileData(), unknown title data: %s", line);
                     continue;
                 }
-                
+
                 if (line.match(/^Ordered by:.*/))
                 {
                     continue;
@@ -263,21 +263,21 @@ KBEngine = {
                         //$.data.pyTickProfileDatas.push(tickData);
                     }
                     tickData = this.newLastPyTickProfileData();
-                    
+
                     tickData.title = line;
                     tickData.head = ["name", "count", "size"];
                     continue;
                 }
-                
+
                 if (!tickData)
                 {
                     console.error("KBEngine::parsePyTickProfileData(), unknown title data: %s", line);
                     continue;
                 }
-                
+
                 else if (line.match(/^name[ \W]+count[ \W]+size/))
                 {
-                    
+
                     continue;
                 }
                 else if (line.match(/(.+)[ \W]+([0-9.]+)[ \W]+([0-9.])/))
@@ -291,7 +291,7 @@ KBEngine = {
                 }
             }
             //获取networkprofile的数据
-            if (cmd == 'networkprofile') 
+            if (cmd == 'networkprofile')
             {
                 if (line.match(/^name[ \t]+sent#[ \t]+size[ \t]+avg[ \t]+total#[ \t]+totalsize[ \t]+recv#[ \t]+size[ \t]+avg[ \t]+total#[ \t]+totalsize.*/)) // tick profile start or end
                 {
@@ -300,12 +300,12 @@ KBEngine = {
                         //$.data.pyTickProfileDatas.push(tickData);
                     }
                     tickData = this.newLastPyTickProfileData();
-                    
+
                     tickData.title = line;
                     tickData.head = ["ncalls", "sent#", "size", "avg", "total#", "totalsize","recv#","size","avg","total#","totalsize"];
                     continue;
                 }
-                
+
                 if (!tickData)
                 {
                     console.error("KBEngine::parsePyTickProfileData(), unknown title data: %s", line);
@@ -325,7 +325,6 @@ KBEngine = {
 
         }
     },
-    
+
 
 };
-

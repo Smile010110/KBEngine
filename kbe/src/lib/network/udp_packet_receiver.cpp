@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "udp_packet_receiver.h"
@@ -66,9 +84,14 @@ UDPPacketReceiver::~UDPPacketReceiver()
 }
 
 //-------------------------------------------------------------------------------------
-Channel* UDPPacketReceiver::findChannel(const Address& addr)
+Channel* UDPPacketReceiver::findChannel(const Address& address)
 {
-	return pNetworkInterface_->findChannel(addr);
+	// TCP and UDP may legitimately share the same numeric peer port. The listener
+	// must query the UDP namespace explicitly or a transient TCP Channel can consume
+	// the lookup and prevent the KCP handshake from ever receiving its ACK.
+	// TCP 与 UDP 可以合法共享同一数值对端端口。listener 必须显式查询 UDP
+	// 命名空间，否则临时 TCP Channel 会占用查找结果并使 KCP 握手永远收不到 ACK。
+	return pNetworkInterface_->findChannel(address, PROTOCOL_UDP);
 }
 
 //-------------------------------------------------------------------------------------
@@ -76,15 +99,14 @@ bool UDPPacketReceiver::processRecv(bool expectingPacket)
 {	
 	Address	srcAddr;
 	UDPPacket* pChannelReceiveWindow = UDPPacket::createPoolObject(OBJECTPOOL_POINT);
-
 	EventPoller* pPoller = this->dispatcher().pPoller();
 	if (pPoller != NULL && pPoller->supportsCompletion())
 	{
-		// UDP/KCP 在 completion 模式下消费 poller 队列。
-		// srcAddr 来自 completion context，避免这里再次 recvfrom。
+		// completion 后端已经保留来源地址和报文边界，不能退回 recvfrom 读取同一个数据报。
+		// A completion backend preserves the source address and datagram boundary, so recvfrom must not read the same datagram again.
 		std::vector<char> data;
 		int errorCode = 0;
-		if (!pPoller->takeUdpReceivedData(static_cast<int>(*pEndpoint_), data, srcAddr, errorCode))
+		if (!pPoller->takeUdpReceivedData(*pEndpoint_, data, srcAddr, errorCode))
 		{
 			UDPPacket::reclaimPoolObject(pChannelReceiveWindow);
 			return false;
@@ -92,12 +114,12 @@ bool UDPPacketReceiver::processRecv(bool expectingPacket)
 
 		if (errorCode != 0)
 		{
-			UDPPacket::reclaimPoolObject(pChannelReceiveWindow);
 #if KBE_PLATFORM == PLATFORM_WIN32
 			WSASetLastError(errorCode);
 #else
 			errno = errorCode;
 #endif
+			UDPPacket::reclaimPoolObject(pChannelReceiveWindow);
 			PacketReceiver::RecvState rstate = this->checkSocketErrors(-1, expectingPacket);
 			return rstate == PacketReceiver::RECV_STATE_CONTINUE;
 		}
@@ -108,12 +130,14 @@ bool UDPPacketReceiver::processRecv(bool expectingPacket)
 			return false;
 		}
 
-		memcpy(pChannelReceiveWindow->data(), data.data(), data.size());
-		pChannelReceiveWindow->wpos(static_cast<uint32>(data.size()));
+		// append 保持 UDP 报文的完整边界，并复用原有的 Channel 查找和协议解析流程。
+		// append preserves the complete UDP datagram boundary while reusing the existing channel lookup and protocol parsing flow.
+		pChannelReceiveWindow->append(data.data(), data.size());
 	}
 	else
 	{
 	int len = pChannelReceiveWindow->recvFromEndPoint(*pEndpoint_, &srcAddr);
+
 
 	if (len <= 0)
 	{
@@ -121,25 +145,27 @@ bool UDPPacketReceiver::processRecv(bool expectingPacket)
 		PacketReceiver::RecvState rstate = this->checkSocketErrors(len, expectingPacket);
 		return rstate == PacketReceiver::RECV_STATE_CONTINUE;
 	}
-	}
 	
+
+	}
+
 	Channel* pSrcChannel = findChannel(srcAddr);
 
 	if(pSrcChannel == NULL) 
 	{
 		EndPoint* pNewEndPoint = EndPoint::createPoolObject(OBJECTPOOL_POINT);
-		pNewEndPoint->addr(srcAddr);
-		pNewEndPoint->setSocketRef(pEndpoint_->socket());
+		pNewEndPoint->addr(srcAddr.port, srcAddr.ip);
+		// 每个远端地址拥有独立的 Channel 状态，但底层 UDP listener socket 由监听器统一持有。
+		// Each remote address owns independent Channel state while the underlying UDP listener socket remains owned by the listener.
+		pNewEndPoint->setSocketRef(static_cast<KBESOCKET>(*pEndpoint_));
 
 		pSrcChannel = Network::Channel::createPoolObject(OBJECTPOOL_POINT);
-		bool ret = pSrcChannel->initialize(*pNetworkInterface_, pNewEndPoint, Channel::EXTERNAL, PROTOCOL_UDP, protocolSubType());
+		bool ret = pSrcChannel->initialize(*pNetworkInterface_, pNewEndPoint, Channel::EXTERNAL,
+			PROTOCOL_UDP, NULL, CHANNEL_ID_NULL, protocolSubType());
 		if(!ret)
 		{
 			ERROR_MSG(fmt::format("UDPPacketReceiver::processRecv: initialize({}) is failed!\n",
 				pSrcChannel->c_str()));
-
-			if (pSrcChannel->pEndPoint() != pNewEndPoint)
-				EndPoint::reclaimPoolObject(pNewEndPoint);
 
 			pSrcChannel->destroy();
 			Network::Channel::reclaimPoolObject(pSrcChannel);
@@ -182,17 +208,26 @@ bool UDPPacketReceiver::processRecv(bool expectingPacket)
 		return false;
 	}
 
+	// listener 只负责按来源地址找到 Channel；协议解析必须交给该 Channel 的 receiver，才能保留各自的 KCP 控制块与过滤器状态。
+	// The listener only resolves the source Channel; protocol parsing belongs to that Channel's receiver so each KCP control block and filter state remains isolated.
 	return static_cast<UDPPacketReceiver*>(pPacketReceiver)->processRecv(pChannelReceiveWindow);
 }
 
 //-------------------------------------------------------------------------------------
 bool UDPPacketReceiver::processRecv(UDPPacket* pReceiveWindow)
 {
-	Reason ret = this->processPacket(getChannel(), pReceiveWindow);
+	Channel* pChannel = getChannel();
+	if (pChannel == NULL || pChannel->isDestroyed() || pChannel->condemn() > 0)
+	{
+		UDPPacket::reclaimPoolObject(pReceiveWindow);
+		return false;
+	}
 
-	if (ret != REASON_SUCCESS)
+	Reason ret = this->processPacket(pChannel, pReceiveWindow);
+
+	if(ret != REASON_SUCCESS)
 		this->dispatcher().errorReporter().reportException(ret, pEndpoint_->addr());
-
+	
 	return true;
 }
 
@@ -238,7 +273,7 @@ PacketReceiver::RecvState UDPPacketReceiver::checkSocketErrors(int len, bool exp
 		return RECV_STATE_BREAK;
 	}
 
-#if KBE_PLATFORM_UNIX_FAMILY
+#if KBE_PLATFORM == PLATFORM_UNIX || KBE_PLATFORM == PLATFORM_APPLE
 	if (errno == EAGAIN ||
 		errno == ECONNREFUSED ||
 		errno == EHOSTUNREACH)
@@ -270,15 +305,6 @@ PacketReceiver::RecvState UDPPacketReceiver::checkSocketErrors(int len, bool exp
 #else
 	if (wsaErr == WSAECONNRESET)
 	{
-		return RECV_STATE_CONTINUE;
-	}
-
-	if (wsaErr == ERROR_PORT_UNREACHABLE)
-	{
-		// Windows UDP/KCP 在对端关闭或端口不可达时可能返回
-		// ERROR_PORT_UNREACHABLE(1234)。这是 ICMP 反馈，不代表本地
-		// UDP socket 坏掉；旧逻辑依赖 KCP 发送失败/超时来清理 channel，
-		// 所以这里保持静默继续，避免大量 REASON_GENERAL_NETWORK。
 		return RECV_STATE_CONTINUE;
 	}
 #endif // unix

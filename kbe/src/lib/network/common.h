@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_NETWORK_COMMON_H
 #define KBE_NETWORK_COMMON_H
@@ -40,36 +58,56 @@ extern int8 g_channelExternalEncryptType;
 // listen监听队列最大值
 extern uint32 g_SOMAXCONN;
 
-// Completion后端每tick最多连续处理的完成事件数量，以及连续处理的时间预算。
-// 用于避免IOCP等completion模型在断线/启动burst时长时间占用主循环。
+// Completion 后端每 Tick 的数量上限和自适应时间预算上限。
+// Per-tick completion count limit and adaptive processing-time ceiling.
 extern uint32 g_maxCompletionsPerTick;
 extern uint32 g_maxCompletionProcessingTimeMS;
 
-// udp握手包
-extern const char* UDP_HELLO;
-extern const char* UDP_HELLO_ACK;
+// 内部 completion TCP 链路的生产端背压水位。高水位为零时关闭，低水位用于恢复迟滞。
+// Producer-side watermarks for internal completion TCP links. A zero high watermark disables it.
+extern uint32 g_completionIntTcpSendBackpressureHighBytes;
+extern uint32 g_completionIntTcpSendBackpressureLowBytes;
 
-// UDP参数
+// KCP 可靠 UDP 的队列、时钟和拥塞控制参数由 Channel 统一读取，后续配置层只需覆盖这些默认值。
+// KCP reliable-UDP queue, clock, and congestion parameters are centralized here so the configuration layer can override the defaults later.
 extern uint32 g_rudp_intWritePacketsQueueSize;
 extern uint32 g_rudp_intReadPacketsQueueSize;
 extern uint32 g_rudp_extWritePacketsQueueSize;
 extern uint32 g_rudp_extReadPacketsQueueSize;
+extern uint32 g_rudp_intFlushSegmentsBudget;
+extern uint32 g_rudp_extFlushSegmentsBudget;
+extern uint32 g_rudp_extWriteQueueMaxBytes;
+extern uint32 g_rudp_extVolatileBackpressureHighSegments;
+extern uint32 g_rudp_extVolatileBackpressureLowSegments;
+extern uint32 g_rudp_extVolatileBackpressureHighBytes;
+extern uint32 g_rudp_extVolatileBackpressureLowBytes;
 extern uint32 g_rudp_tickInterval;
 extern uint32 g_rudp_minRTO;
-extern uint32 g_rudp_mtu;
 extern uint32 g_rudp_missAcksResend;
+extern uint32 g_rudp_mtu;
 extern bool g_rudp_congestionControl;
 extern bool g_rudp_nodelay;
+
+// Nex 2.8 客户端使用固定明文探测 UDP endpoint，ACK 之后才启动 KCP 数据流。
+// Nex 2.8 clients probe the UDP endpoint with fixed plaintext tokens and start KCP only after the ACK.
+extern const char* UDP_HELLO;
+extern const char* UDP_HELLO_ACK;
 
 // Certificate file required for HTTPS/WSS/SSL communication
 extern std::string g_sslCertificate;
 extern std::string g_sslPrivateKey;
 
-// KBEngine.urlopen default timeout settings.
-extern uint32 g_urlopenTimeout;
-extern uint32 g_urlopenConnectTimeout;
-extern uint32 g_urlopenLowSpeedTime;
-extern uint32 g_urlopenLowSpeedLimit;
+struct HttpRequestTimeoutConfig
+{
+	uint32 totalSeconds;
+	uint32 connectSeconds;
+	uint32 lowSpeedSeconds;
+	uint32 lowSpeedBytesPerSecond;
+};
+
+// HTTP请求共享一份启动期只读配置，避免每个请求复制分散的默认常量。
+// HTTP requests share one startup-only configuration instead of duplicating scattered default constants.
+extern HttpRequestTimeoutConfig g_httpRequestTimeoutConfig;
 
 // 不做通道超时检查
 #define CLOSE_CHANNEL_INACTIVITIY_DETECTION()										\
@@ -139,6 +177,8 @@ enum ProtocolType
 	PROTOCOL_UDP = 1,
 };
 
+// UDP 与 KCP 共用同一种 socket 类型，但生命周期和报文处理不同，因此需要独立的子协议标识。
+// UDP and KCP share the same socket type but use different lifecycles and packet processing, so they require a separate subtype.
 enum ProtocolSubType
 {
 	SUB_PROTOCOL_DEFAULT = 0,
@@ -406,7 +446,7 @@ const char * reasonToString(Reason reason)
 	}																										\
 
 
-bool kbe_poll(int fd);
+bool kbe_poll(KBESOCKET fd);
 
 void destroyObjPool();
 

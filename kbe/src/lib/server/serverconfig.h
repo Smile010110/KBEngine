@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 /*
 		ServerConfig::getSingleton().loadConfig("../../res/server/KBEngine.xml");
@@ -17,9 +35,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
-#include <iostream>
-#include <stdarg.h>
-#include <map>
+#include <iostream>	
+#include <stdarg.h> 
 #include "common/singleton.h"
 #include "thread/threadmutex.h"
 #include "thread/threadguard.h"
@@ -80,23 +97,51 @@ struct EmailSendInfo
 	uint32 deadline;
 };
 
+struct DBMysqlTLSInfo
+{
+	DBMysqlTLSInfo() :
+		enabled(false),
+		verifyServerCert(true)
+	{
+	}
+
+	// TLS默认关闭以保持现有部署兼容；启用后默认验证服务端证书，避免静默降级为不可信连接。
+	// TLS stays disabled for existing deployments; once enabled, server certificates are verified by default to avoid silently accepting untrusted connections.
+	bool enabled;
+	bool verifyServerCert;
+
+	// 客户端证书和私钥必须成对配置，CA路径可以独立用于单向TLS验证。
+	// The client certificate and private key form a required pair, while the CA path may be used independently for one-way TLS verification.
+	std::string caPath;
+	std::string clientCertPath;
+	std::string clientKeyPath;
+};
+
 struct DBInterfaceInfo
 {
+	enum DBID_TYPE
+	{
+		DBID_TYPE_DEFAULT,
+		DBID_TYPE_UUID64
+	};
+
 	DBInterfaceInfo()
 	{
 		index = 0;
 		isPure = false;
 		db_numConnections = 5;
 		db_passwordEncrypt = true;
+		db_autoIncrementInit = 1;
+		db_idType = DBID_TYPE_DEFAULT;
 
 		memset(name, 0, sizeof(name));
 		memset(db_type, 0, sizeof(db_type));
 		memset(db_ip, 0, sizeof(db_ip));
 		memset(db_username, 0, sizeof(db_username));
 		memset(db_password, 0, sizeof(db_password));
+		memset(db_authSource, 0, sizeof(db_authSource));
+		memset(db_replicaSet, 0, sizeof(db_replicaSet));
 		memset(db_name, 0, sizeof(db_name));
-		memset(db_autoIncrementInit, 0, sizeof(db_autoIncrementInit));
-		memset(db_idType, 0, sizeof(db_idType));
 	}
 
 	int index;
@@ -107,17 +152,24 @@ struct DBInterfaceInfo
 	char db_ip[MAX_BUF];									// 数据库的ip地址
 	char db_username[MAX_NAME];								// 数据库的用户名
 	char db_password[MAX_BUF * 10];							// 数据库的密码
+	// MongoDB 认证数据库；为空时使用业务数据库以保持现有配置兼容。
+	// MongoDB authentication database; an empty value uses the application database for backward compatibility.
+	char db_authSource[MAX_NAME];
+	// MongoDB 副本集名称；为空时保持单节点部署行为。
+	// MongoDB replica-set name; an empty value preserves standalone deployment behavior.
+	char db_replicaSet[MAX_NAME];
 	bool db_passwordEncrypt;								// db密码是否是加密的
 	char db_name[MAX_NAME];									// 数据库名
 	uint16 db_numConnections;								// 数据库最大连接
-	char db_autoIncrementInit[MAX_BUF];							// 自增索引起始
-	char db_idType[MAX_BUF];									// 数据库ID类型: Default(自增) / UUID64
+	// 自增起始值使用数值类型保存，避免未经校验的配置文本进入建表 SQL。
+	// Store the initial auto-increment value as a number so unchecked configuration text never reaches schema SQL.
+	uint64 db_autoIncrementInit;
+	DBID_TYPE db_idType;									// 数据库ID类型: Default(数据库生成) / UUID64(引擎生成)
 	std::string db_unicodeString_characterSet;				// 设置数据库字符集
 	std::string db_unicodeString_collation;
-	bool db_mysql_ssl;									// 是否使用mysql ssl连接
-	std::string db_mysql_caPath; // mysql CA证书路径
-	std::string db_mysql_clientCertPath; // mysql客户端证书路径
-	std::string db_mysql_clientKeyPath; // mysql客户端私钥路径
+	// MySQL专属TLS配置由MySQL适配层消费，其他数据库接口保持无感知。
+	// MySQL-specific TLS settings are consumed only by the MySQL adapter and remain invisible to other database backends.
+	DBMysqlTLSInfo db_mysqlTLS;
 };
 
 // 引擎组件信息结构体
@@ -135,9 +187,33 @@ typedef struct EngineComponentInfo
 		enableRawDatabaseCommandBlacklist = false;
 
 		externalAddress[0] = '\0';
+		externalTcpPorts_min = 0;
+		externalTcpPorts_max = 0;
+		externalUdpPorts_min = -1;
+		externalUdpPorts_max = -1;
 
 		isOnInitCallPropertysSetMethods = true;
 		forceInternalLogin = false;
+		bots_transport = "kcp";
+		bots_allow_tcp_fallback = true;
+		witness_volatile_bytes_per_tick = 512;
+		witness_total_bytes_per_tick = 2048;
+		witness_global_bytes_per_tick = 1048576;
+		witness_global_updates_per_tick = 1024;
+		witness_volatile_lod_enabled = true;
+		witness_volatile_lod_minimum_view_entities = 32;
+		witness_volatile_lod_near_distance = 20.f;
+		witness_volatile_lod_medium_distance = 50.f;
+		witness_volatile_lod_medium_interval_ticks = 2;
+		witness_volatile_lod_far_interval_ticks = 4;
+		cellappmgr_space_assignment_max_skew = 2;
+		cellappmgr_witness_pending_pressure_weight = 1.f;
+		cellappmgr_space_partitioning_enabled = false;
+		cellappmgr_space_partitioning_auto_handoff = false;
+		cellappmgr_space_partitioning_handoff_margin = 2.f;
+		cellappmgr_space_partitioning_preparation_timeout_seconds = 30;
+		cellappmgr_space_balance_enabled = false;
+		cellappmgr_space_balance_load_threshold = 0.65f;
 	}
 
 	~EngineComponentInfo()
@@ -154,9 +230,8 @@ typedef struct EngineComponentInfo
 	float defaultViewRadius;								// 配置在cellapp节点中的player的view半径大小
 	float defaultViewHysteresisArea;						// 配置在cellapp节点中的player的view的滞后范围
 	uint16 witness_timeout;									// 观察者默认超时时间(秒)
-	const Network::Address* externalTcpAddr;				// 外部地址
-	const Network::Address* externalUdpAddr;				// 外部地址
-	const Network::Address* internalTcpAddr;				// 内部地址
+	const Network::Address* externalAddr;					// 外部地址
+	const Network::Address* internalAddr;					// 内部地址
 	COMPONENT_ID componentID;
 
 	float ghostDistance;									// ghost区域距离
@@ -166,6 +241,31 @@ typedef struct EngineComponentInfo
 	bool use_coordinate_system;								// 是否使用坐标系统 如果为false, view, trap, move等功能将不再维护
 	bool coordinateSystem_hasY;								// 范围管理器是管理Y轴， 注：有y轴则view、trap等功能有了高度， 但y轴的管理会带来一定的消耗
 	uint16 entity_posdir_additional_updates;				// 实体位置停止发生改变后，引擎继续向客户端更新tick次的位置信息，为0则总是更新。
+	// 每个 Witness 每 Tick 的位置方向字节预算，0表示不限制。
+	uint32 witness_volatile_bytes_per_tick;
+	// 每个 Witness 以及整个 CellApp 每 Tick 的总同步预算，0表示不限制。
+	uint32 witness_total_bytes_per_tick;
+	uint32 witness_global_bytes_per_tick;
+	// 每 Tick 允许执行 AOI 序列化的 Witness 数；窗口会轮转，0表示不限制。
+	uint32 witness_global_updates_per_tick;
+	// 高密度 AOI 仅降低位置/方向刷新频率，结构消息始终实时发送。
+	bool witness_volatile_lod_enabled;
+	uint32 witness_volatile_lod_minimum_view_entities;
+	float witness_volatile_lod_near_distance;
+	float witness_volatile_lod_medium_distance;
+	uint32 witness_volatile_lod_medium_interval_ticks;
+	uint32 witness_volatile_lod_far_interval_ticks;
+	// 自动分配的新 Space 在 CellApp 间允许的最大数量差；0关闭。
+	uint32 cellappmgr_space_assignment_max_skew;
+	// 新 Space 分配时，CellApp Witness pending/active 比例的评分权重；0关闭。
+	float cellappmgr_witness_pending_pressure_weight;
+	// 旧项目缺省时保持单个 Space 由一个 Cell 承载，不关闭已有显式传送。
+	bool cellappmgr_space_partitioning_enabled;
+	bool cellappmgr_space_partitioning_auto_handoff;
+	float cellappmgr_space_partitioning_handoff_margin;
+	uint16 cellappmgr_space_partitioning_preparation_timeout_seconds;
+	bool cellappmgr_space_balance_enabled;
+	float cellappmgr_space_balance_load_threshold;
 	uint16 entity_posdir_updates_type;						// 实体位置更新方式，0：非优化高精度同步, 1:优化同步, 2:智能选择模式
 	uint16 entity_posdir_updates_smart_threshold;			// 实体位置更新智能模式下的同屏人数阈值
 
@@ -175,11 +275,12 @@ typedef struct EngineComponentInfo
 	char internalInterface[MAX_NAME];						// 内部网卡接口名称
 	char externalInterface[MAX_NAME];						// 外部网卡接口名称
 	char externalAddress[MAX_NAME];							// 外部IP地址
-
-	int32 externalTcpPorts_min;								// 对外socket TCP端口使用指定范围
+	// 对外 TCP socket 使用独立端口范围。/ External TCP sockets use an independent port range.
+	int32 externalTcpPorts_min;
 	int32 externalTcpPorts_max;
-
-	int32 externalUdpPorts_min;								// 对外socket UDP端口使用指定范围
+	// UDP 使用独立端口范围；-1 表示该组件不创建外部 UDP endpoint。
+	// UDP uses an independent port range; -1 means the component does not create an external UDP endpoint.
+	int32 externalUdpPorts_min;
 	int32 externalUdpPorts_max;
 
 	std::vector<DBInterfaceInfo> dbInterfaceInfos;			// 数据库接口
@@ -213,7 +314,13 @@ typedef struct EngineComponentInfo
 	uint32 defaultAddBots_tickCount;						// 默认启动进程后自动添加这么多个bots 每次添加数量
 
 	bool forceInternalLogin;								// 对应baseapp的externalAddress的解决方案，当externalAddress强制下发公网IP提供登陆时，
-															// 如果局域网内部使用机器人测试也走公网IP和流量可能会不合适，此时可以设置为true，登陆时强制直接使用内网环境
+													// 如果局域网内部使用机器人测试也走公网IP和流量可能会不合适，此时可以设置为true，登陆时强制直接使用内网环境
+	// Bots 的 LoginApp 链路始终使用 TCP；这里只选择登录成功后的 BaseApp 游戏传输。
+	// Bots always use TCP for LoginApp; this selects only the BaseApp gameplay transport after login.
+	std::string bots_transport;
+	// KCP 建立失败是否允许降级到 TCP；正式纯协议压测应关闭，避免样本混杂。
+	// Whether failed KCP setup may fall back to TCP; pure protocol benchmarks disable it to avoid mixed samples.
+	bool bots_allow_tcp_fallback;
 
 	std::string bots_account_name_prefix;					// 机器人账号名称的前缀
 	uint32 bots_account_name_suffix_inc;					// 机器人账号名称的后缀递增, 0使用随机数递增， 否则按照baseNum填写的数递增
@@ -241,8 +348,10 @@ typedef struct EngineComponentInfo
 
 	bool debugDBMgr;										// debug模式下可输出读写操作信息
 
-	bool enableRawDatabaseCommandBlacklist;					// 是否启用executeRawDatabaseCommand命令黑名单
-	std::map<std::string, std::vector<std::string> > rawDatabaseCommandBlacklist;	// executeRawDatabaseCommand按数据库类型配置的命令黑名单
+	// 原始数据库命令黑名单默认关闭，避免改变现有项目行为；启用后按数据库类型读取独立策略。
+	// The raw database command blacklist defaults to disabled for compatibility and uses a separate policy per backend when enabled.
+	bool enableRawDatabaseCommandBlacklist;
+	std::map<std::string, std::vector<std::string> > rawDatabaseCommandBlacklist;
 
 	bool isOnInitCallPropertysSetMethods;					// 机器人(bots)专用：在Entity初始化时是否触发属性的set_*事件
 } ENGINE_COMPONENT_INFO;
@@ -251,10 +360,8 @@ class ServerConfig : public Singleton<ServerConfig>
 {
 public:
 	/**
-		脚本层自定义配置项。
-		customCfg只面向Python脚本读取，不参与实体属性同步、网络协议序列化或数据库持久化。
-		name用于脚本查询，type用于决定返回的Python对象类型，value保留XML中的原始文本值。
-		XML中的desc只作为配置文件注释信息存在，不读入内存，避免运行时保存无用元数据。
+		脚本层只读的自定义配置项，保留 XML 声明的类型和值，Python 导出层按需转换。
+		Read-only script configuration that retains the XML type and value for on-demand Python conversion.
 	*/
 	struct CustomCfgItem
 	{
@@ -267,6 +374,14 @@ public:
 	~ServerConfig();
 	
 	bool loadConfig(std::string fileName);
+	bool loadStartupConfig(const std::string& defaults, const std::string& project,
+		const std::vector<std::string>& overrides);
+	void warnAboutManagementAdminToken() const;
+	bool matchesManagementAdminToken(const std::string& token) const;
+	const std::string& cellRecoveryKey() const { return cellRecoveryKey_; }
+	bool cellRecoveryTerminate() const { return cellRecoveryTerminate_; }
+	const std::string& credentialEncryptionPublicKeyPath() const { return credentialEncryptionPublicKeyPath_; }
+	const std::string& credentialEncryptionPrivateKeyPath() const { return credentialEncryptionPrivateKeyPath_; }
 	
 	INLINE ENGINE_COMPONENT_INFO& getCellApp(void);
 	INLINE ENGINE_COMPONENT_INFO& getBaseApp(void);
@@ -284,17 +399,20 @@ public:
 	INLINE ENGINE_COMPONENT_INFO& getConfig();
 
  	void updateInfos(bool isPrint, COMPONENT_TYPE componentType, COMPONENT_ID componentID, 
- 				const Network::Address& internalTcpAddr, const Network::Address& externalTcpAddr, const Network::Address& externalUdpAddr);
+ 				const Network::Address& internalAddr, const Network::Address& externalAddr);
  	
 	void updateExternalAddress(char* buf);
 
 	INLINE int16 gameUpdateHertz(void) const;
+	INLINE float asyncioRepeatOffset(void) const;
+	INLINE bool performanceProbesEnabled(void) const;
+	INLINE const std::string& managementAdminToken(void) const;
 
 	std::string interfacesAddress(void) const;
 	int32 interfacesPortMin(void) const;
 	int32 interfacesPortMax(void) const;
 	INLINE std::vector< Network::Address > interfacesAddrs(void) const;
-
+	
 	const ChannelCommon& channelCommon(){ return channelCommon_; }
 
 	uint32 tcp_SOMAXCONN(COMPONENT_TYPE componentType);
@@ -312,16 +430,11 @@ public:
 	INLINE const char* dbInterfaceIndex2dbInterfaceName(size_t dbInterfaceIndex);
 	bool enableRawDatabaseCommandBlacklist() const;
 	const std::vector<std::string>& rawDatabaseCommandBlacklist(const std::string& dbType) const;
-
-	INLINE float asyncioRepeatOffset(void) const;
-
-	/**
-		返回所有自定义配置项。
-		这里返回const引用，保证脚本导出层只能读取配置，不能通过该接口修改底层配置表。
-	*/
 	INLINE const std::map<std::string, CustomCfgItem>& customCfg(void) const { return customCfg_; }
 
 private:
+	class StartupConfigXML;
+	bool readConfig(const std::string& fileName, StartupConfigXML& xml);
 	void _updateEmailInfos();
 
 private:
@@ -335,9 +448,16 @@ private:
 	ENGINE_COMPONENT_INFO _botsInfo;
 	ENGINE_COMPONENT_INFO _loggerInfo;
 	ENGINE_COMPONENT_INFO _interfacesInfo;
+	std::string cellRecoveryKey_;
+	bool cellRecoveryTerminate_ = false;
+	std::string credentialEncryptionPublicKeyPath_;
+	std::string credentialEncryptionPrivateKeyPath_;
 
 public:
 	int16 gameUpdateHertz_;
+	float asyncioRepeatOffset_;
+	bool performanceProbesEnabled_;
+	std::string managementAdminToken_;
 	uint32 tick_max_buffered_logs_;
 	uint32 tick_max_sync_logs_;
 
@@ -365,16 +485,15 @@ public:
 	EmailSendInfo emailResetPasswordInfo_;
 	EmailSendInfo emailBindInfo_;
 
-	
-	float asyncioRepeatOffset_; // asyncio调度频率（秒）
-	// 自定义配置项表，key为<param name="...">中的name，便于Python层按名称快速查找。
+	// 同名配置按默认配置、业务配置的加载顺序覆盖，查询路径保持 O(log n)。
+	// Duplicate keys follow default/project load order while lookups remain O(log n).
 	std::map<std::string, CustomCfgItem> customCfg_;
-
 
 };
 
 #define g_kbeSrvConfig ServerConfig::getSingleton()
 }
+
 
 #ifdef CODE_INLINE
 #include "serverconfig.inl"

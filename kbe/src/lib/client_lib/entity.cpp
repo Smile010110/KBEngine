@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "clientapp.h"
@@ -8,6 +26,7 @@
 #include "moveto_point_handler.h"	
 #include "entitydef/entity_call.h"
 #include "entitydef/entity_component.h"
+#include "entitydef/client_property.h"
 #include "network/channel.h"	
 #include "network/bundle.h"	
 #include "network/fixed_messages.h"
@@ -26,12 +45,11 @@ namespace client
 
 //-------------------------------------------------------------------------------------
 CLIENT_ENTITY_METHOD_DECLARE_BEGIN(ClientApp, Entity)
-SCRIPT_METHOD_DECLARE("moveToPoint",				pyMoveToPoint,					METH_VARARGS,					0)
-SCRIPT_METHOD_DECLARE("cancelController",			pyCancelController,				METH_VARARGS,					0)
-SCRIPT_METHOD_DECLARE("isPlayer",					pyIsPlayer,						METH_VARARGS,					0)
-SCRIPT_METHOD_DECLARE("addTimer",					pyAddTimer,						METH_VARARGS,					0)	
-SCRIPT_METHOD_DECLARE("delTimer",					pyDelTimer,						METH_VARARGS,					0)	
-SCRIPT_METHOD_DECLARE("getComponent",				pyGetComponent,					METH_VARARGS | METH_KEYWORDS,	0)
+SCRIPT_TYPED_METHOD("moveToPoint", pyMoveToPoint, moveToPoint)
+SCRIPT_FAST_METHOD("cancelController", __py_pyCancelController)
+SCRIPT_NOARGS_METHOD("isPlayer", pyIsPlayer)
+SCRIPT_TYPED_METHOD("addTimer", pyAddTimer, addTimer)
+SCRIPT_FAST_METHOD("delTimer", __py_pyDelTimer)
 CLIENT_ENTITY_METHOD_DECLARE_END()
 
 SCRIPT_MEMBER_DECLARE_BEGIN(Entity)
@@ -75,6 +93,7 @@ isControlled_(false)
 Entity::~Entity()
 {
 	stopMove();
+	scriptTimers_.cancelAll();
 
 	enterworld_ = false;
 	ENTITY_DECONSTRUCTION(Entity);
@@ -83,43 +102,57 @@ Entity::~Entity()
 
 	script::PyGC::decTracing("Entity");
 	
-	if(pClientApp_->pEntities())
-		pClientApp_->pEntities()->pGetbages()->erase(id());
+	if (pClientApp_ != NULL)
+	{
+		if(pClientApp_->pEntities())
+			pClientApp_->pEntities()->pGetbages()->erase(id());
 
-	Py_DECREF(pClientApp_);
+		Py_DECREF(pClientApp_);
+		pClientApp_ = NULL;
+	}
 }	
 
 //-------------------------------------------------------------------------------------
 void Entity::pClientApp(ClientObjectBase* p)
 { 
-	if(p)
-		Py_INCREF(p);
-	else
-		Py_DECREF(pClientApp_);
+	if (p == pClientApp_)
+		return;
 
-	pClientApp_ = p; 
+	// Move callbacks belong to the current ClientObject timer set. Cancel them before changing
+	// owners; otherwise a later callback release can re-enter an Entity with no valid owner.
+	// 移动回调归当前 ClientObject 的定时器集合所有；切换 owner 前取消，避免延迟释放重入无有效 owner 的 Entity。
+	if (pClientApp_ != NULL)
+	{
+		stopMove();
+		scriptTimers_.cancelAll();
+	}
+
+	Py_XINCREF(p);
+	ClientObjectBase* pPrevious = pClientApp_;
+	pClientApp_ = p;
+	Py_XDECREF(pPrevious);
 }
 
 //-------------------------------------------------------------------------------------
 PyObject* Entity::pyGetBaseEntityCall()
 { 
-	EntityCall* entityCall = baseEntityCall();
-	if(entityCall == NULL)
+	EntityCall* entitycall = baseEntityCall();
+	if(entitycall == NULL)
 		S_Return;
 
-	Py_INCREF(entityCall);
-	return entityCall; 
+	Py_INCREF(entitycall);
+	return entitycall; 
 }
 
 //-------------------------------------------------------------------------------------
 PyObject* Entity::pyGetCellEntityCall()
 { 
-	EntityCall* entityCall = cellEntityCall();
-	if(entityCall == NULL)
+	EntityCall* entitycall = cellEntityCall();
+	if(entitycall == NULL)
 		S_Return;
 
-	Py_INCREF(entityCall);
-	return entityCall; 
+	Py_INCREF(entitycall);
+	return entitycall; 
 }
 
 //-------------------------------------------------------------------------------------
@@ -143,53 +176,46 @@ PyObject* Entity::onScriptGetAttribute(PyObject* attr)
 //-------------------------------------------------------------------------------------
 void Entity::onInitializeScript()
 {
-
+	// 客户端实体当前无需额外初始化；统一钩子确保组件脚本与 owner 均已就绪。
+	// Client entities currently need no extra work; the shared hook runs only after component scripts and owners are ready.
 }
 
 //-------------------------------------------------------------------------------------
-void Entity::onDefDataChanged(EntityComponent* pEntityComponent, const PropertyDescription* propertyDescription, PyObject* pyData)
+void Entity::onDefDataChanged(EntityComponent* pEntityComponent,
+	const PropertyDescription* propertyDescription, PyObject* pyData)
 {
+	(void)pEntityComponent;
+	(void)propertyDescription;
+	(void)pyData;
 }
 
 //-------------------------------------------------------------------------------------
 void Entity::onRemoteMethodCall(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_METHOD_UID utype = 0;
-	
 	MethodDescription* pMethodDescription = NULL;
 	ScriptDefModule* pScriptModule = pScriptModule_;
-	PropertyDescription* pComponentPropertyDescription = NULL;
-
-	if (pScriptModule->usePropertyDescrAlias())
-	{
-		uint8 componentPropertyAliasID;
-		s >> componentPropertyAliasID;
-
-		if (componentPropertyAliasID > 0)
-		{
-			pComponentPropertyDescription = pScriptModule_->findAliasPropertyDescription(componentPropertyAliasID);
-		}
-	}
-	else
-	{
-		ENTITY_PROPERTY_UID componentPropertyUID = 0;
-		if (componentPropertyUID > 0)
-		{
-			pComponentPropertyDescription = pScriptModule_->findClientPropertyDescription(componentPropertyUID);
-		}
-	}
-
+	const auto mountID = ClientProperty::readID(s, *pScriptModule);
 	PyObject* pyCallObject = this;
-
-	if (pComponentPropertyDescription)
+	if (mountID != 0)
 	{
-		DataType* pDataType = pComponentPropertyDescription->getDataType();
-		KBE_ASSERT(pDataType->type() == DATA_TYPE_ENTITY_COMPONENT);
+		PropertyDescription* mount = ClientProperty::find(*pScriptModule, mountID);
+		if (!mount || mount->getDataType()->type() != DATA_TYPE_ENTITY_COMPONENT)
+		{
+			s.done();
+			ERROR_MSG(fmt::format("{}::onRemoteMethodCall: invalid component id={}, entityID={}.\n",
+				this->scriptName(), mountID, id_));
+			return;
+		}
 
-		pScriptModule = static_cast<EntityComponentType*>(pDataType)->pScriptDefModule();
-
-		pyCallObject = PyObject_GetAttrString(this, const_cast<char*>
-			(pComponentPropertyDescription->getName()));
+		pScriptModule = &ClientProperty::fieldModule(*pScriptModule, mount);
+		pyCallObject = PyObject_GetAttrString(this, mount->getName());
+		if (!pyCallObject)
+		{
+			s.done();
+			SCRIPT_ERROR_CHECK();
+			return;
+		}
 	}
 
 	if(pScriptModule->useMethodDescrAlias())
@@ -207,6 +233,7 @@ void Entity::onRemoteMethodCall(Network::Channel* pChannel, MemoryStream& s)
 
 	if(pMethodDescription == NULL)
 	{
+		s.done();
 		ERROR_MSG(fmt::format("{2}::onRemoteMethodCall: can't found method. utype={0}, methodName=unknown, callerID:{1}.\n", 
 			utype, id_, this->scriptName()));
 
@@ -218,9 +245,8 @@ void Entity::onRemoteMethodCall(Network::Channel* pChannel, MemoryStream& s)
 
 	if(g_debugEntity)
 	{
-		DEBUG_MSG(fmt::format("{3}::onRemoteMethodCall: {0}, {3}::{4}{1}(utype={2}).\n", 
-			id_, (pMethodDescription ? pMethodDescription->getName() : "unknown"), utype, this->scriptName(),
-			(pComponentPropertyDescription ? (std::string(pScriptModule->getName()) + "::") : "")));
+		DEBUG_MSG(fmt::format("{3}::onRemoteMethodCall: {0}, {3}::{1}(utype={2}).\n", 
+			id_, (pMethodDescription ? pMethodDescription->getName() : "unknown"), utype, this->scriptName()));
 	}
 
 	PyObject* pyFunc = PyObject_GetAttrString(pyCallObject, const_cast<char*>
@@ -230,14 +256,14 @@ void Entity::onRemoteMethodCall(Network::Channel* pChannel, MemoryStream& s)
 	{
 		if(pMethodDescription->getArgSize() == 0)
 		{
-			pMethodDescription->call(pyFunc, NULL);
+			pMethodDescription->callAndDiscard(pyFunc, NULL);
 		}
 		else
 		{
 			PyObject* pyargs = pMethodDescription->createFromStream(&s);
 			if(pyargs)
 			{
-				pMethodDescription->call(pyFunc, pyargs);
+				pMethodDescription->callAndDiscard(pyFunc, pyargs);
 				Py_DECREF(pyargs);
 			}
 			else
@@ -258,7 +284,8 @@ void Entity::onRemoteMethodCall(Network::Channel* pChannel, MemoryStream& s)
 //-------------------------------------------------------------------------------------
 void Entity::onUpdatePropertys(MemoryStream& s)
 {
-	// 由于在属性更新过程中可能产生新的组件属性，需要在此设置
+	// 客户端属性更新可能创建组件实例，先提供 app、entity 和 Client 域上下文。
+	// Client property updates may construct component instances, so provide app, entity, and Client-domain context first.
 	EntityDef::context().currClientappID = pClientApp_->appID();
 	EntityDef::context().currEntityID = id();
 	EntityDef::context().currComponentType = CLIENT_TYPE;
@@ -292,33 +319,17 @@ void Entity::onUpdatePropertys(MemoryStream& s)
 
 	while(s.length() > 0)
 	{
-		ENTITY_PROPERTY_UID uid;
-		ENTITY_PROPERTY_UID child_uid;
-
-		uint8 aliasID = 0;
-		uint8 child_aliasID = 0;
+		const ENTITY_PROPERTY_UID uid = ClientProperty::readID(s, *pScriptModule_);
+		ENTITY_PROPERTY_UID childUID;
 		PropertyDescription* pPropertyDescription = NULL;
 		PyObject* setToObj = this;
 
-		if(pScriptModule_->usePropertyDescrAlias())
+		// 父属性为零表示普通实体属性；非零表示组件属性，随后由子 ID 定位组件内部字段。
+		// A zero parent identifies a direct entity property; a nonzero parent selects a component before its child property.
+		if(uid == 0)
 		{
-			// 父属性ID
-			s >> aliasID;
-			s >> child_aliasID;
-			uid = aliasID;
-			child_uid = child_aliasID;
-		}
-		else
-		{
-			// 父属性ID
-			s >> uid;
-			s >> child_uid;
-		}
-
-		// 如果是位置或者朝向信息则
-		if (uid == 0)
-		{
-			if (child_uid == posuid)
+			childUID = ClientProperty::readID(s, *pScriptModule_);
+			if(childUID == posuid)
 			{
 				Position3D pos;
 
@@ -336,7 +347,7 @@ void Entity::onUpdatePropertys(MemoryStream& s)
 				clientPos(pos);
 				continue;
 			}
-			else if (child_uid == diruid)
+			else if(childUID == diruid)
 			{
 				Direction3D dir;
 
@@ -359,7 +370,7 @@ void Entity::onUpdatePropertys(MemoryStream& s)
 				clientDir(dir);
 				continue;
 			}
-			else if (child_uid == spaceuid)
+			else if(childUID == spaceuid)
 			{
 				SPACE_ID ispaceID;
 				s >> ispaceID;
@@ -367,52 +378,58 @@ void Entity::onUpdatePropertys(MemoryStream& s)
 				continue;
 			}
 
-			if (pScriptModule_->usePropertyDescrAlias())
-				pPropertyDescription = pScriptModule()->findAliasPropertyDescription(child_aliasID);
-			else
-				pPropertyDescription = pScriptModule()->findClientPropertyDescription(child_uid);
+			pPropertyDescription = ClientProperty::find(*pScriptModule_, childUID);
 		}
 		else
 		{
-			// 先得到父属性找到属性名称
-			if (pScriptModule_->usePropertyDescrAlias())
-				pPropertyDescription = pScriptModule()->findAliasPropertyDescription(aliasID);
-			else
-				pPropertyDescription = pScriptModule()->findClientPropertyDescription(uid);
+			pPropertyDescription = ClientProperty::find(*pScriptModule_, uid);
 
-			if (pPropertyDescription == NULL)
+			if(!pPropertyDescription || pPropertyDescription->getDataType()->type() != DATA_TYPE_ENTITY_COMPONENT)
 			{
-				ERROR_MSG(fmt::format("{}::onUpdatePropertys: not found EntityComponentProperty(uid={}, aliasID={})!\n", pScriptModule_->getName(), uid, aliasID));
+				s.done();
+				ERROR_MSG(fmt::format("{}::onUpdatePropertys: invalid component parent id={}!\n",
+					pScriptModule_->getName(), uid));
 				return;
 			}
 
-			// 然后得到组件属性，再从其中找到子属性
-			EntityComponent* pEntityComponent = static_cast<EntityComponent*>(PyObject_GetAttrString(this, pPropertyDescription->getName()));
-			if (!pEntityComponent)
+			// 先读出子属性编号，避免流截断时已持有 Python 组件引用。
+			auto& module = ClientProperty::fieldModule(*pScriptModule_, pPropertyDescription);
+			childUID = ClientProperty::readID(s, module);
+			setToObj = PyObject_GetAttrString(this, pPropertyDescription->getName());
+			if(!setToObj || !PyObject_TypeCheck(setToObj, EntityComponent::getScriptType()))
 			{
+				s.done();
+				Py_XDECREF(setToObj);
 				SCRIPT_ERROR_CHECK();
+				ERROR_MSG(fmt::format("{}::onUpdatePropertys: component {} is unavailable!\n",
+					pScriptModule_->getName(), pPropertyDescription->getName()));
+				return;
 			}
-			else
-			{
-				pPropertyDescription = pEntityComponent->getProperty(child_uid);
-				setToObj = pEntityComponent;
-			}
+
+			pPropertyDescription = ClientProperty::find(module, childUID);
 		}
 
 		if(pPropertyDescription == NULL)
 		{
-			ERROR_MSG(fmt::format("Entity::onUpdatePropertys: not found uid={}, aliasID={}, child_uid={}\n", uid, aliasID, child_uid));
-
-			if (setToObj != static_cast<PyObject*>(this))
+			s.done();
+			ERROR_MSG(fmt::format("Entity::onUpdatePropertys: property not found, parent={}, child={}\n", uid, childUID));
+			if(setToObj != static_cast<PyObject*>(this))
 				Py_DECREF(setToObj);
-
 			return;
 		}
 
 		PyObject* pyobj = pPropertyDescription->createFromStream(&s);
+		if(!pyobj)
+		{
+			s.done();
+			if(setToObj != static_cast<PyObject*>(this))
+				Py_DECREF(setToObj);
+			SCRIPT_ERROR_CHECK();
+			return;
+		}
 
 		PyObject* pyOld = PyObject_GetAttrString(setToObj, pPropertyDescription->getName());
-		if (!pyOld)
+		if(!pyOld)
 		{
 			SCRIPT_ERROR_CHECK();
 			pyOld = Py_None;
@@ -433,10 +450,8 @@ void Entity::onUpdatePropertys(MemoryStream& s)
 
 		Py_DECREF(pyobj);
 		Py_DECREF(pyOld);
-
 		if(setToObj != static_cast<PyObject*>(this))
 			Py_DECREF(setToObj);
-
 		SCRIPT_ERROR_CHECK();
 	}
 }
@@ -447,12 +462,25 @@ void Entity::writeToDB(void* data, void* extra1, void* extra2)
 }
 
 //-------------------------------------------------------------------------------------
+Entity::VectorView::VectorView(Vector3& value, script::ScriptVector3::PYVector3ChangedCallback changed) :
+	callback(std::move(changed)), vector(new script::ScriptVector3(&value, &callback))
+{
+}
+
+Entity::VectorView::~VectorView()
+{
+	// 外部脚本若持有该对象，只保留坐标快照，不再引用实体内存或触发回调。
+	if (Py_REFCNT(vector) > 1)
+		vector->onLoseRef();
+	Py_DECREF(vector);
+}
+
 int Entity::pySetPosition(PyObject *value)
 {
-	if(!script::ScriptVector3::check(value))
+	if (positionView_ && value == positionView_->vector)
+		return 0;
+	if (!script::ScriptVector3::convertPyObjectToVector3(position(), value))
 		return -1;
-
-	script::ScriptVector3::convertPyObjectToVector3(position(), value);
 	onPositionChanged();
 	return 0;
 }
@@ -460,13 +488,15 @@ int Entity::pySetPosition(PyObject *value)
 //-------------------------------------------------------------------------------------
 PyObject* Entity::pyGetPosition()
 {
-	return new script::ScriptVector3(&position(), NULL);
+	if (!positionView_)
+		positionView_ = std::make_unique<VectorView>(position(), [this] { onPositionChanged(); });
+	return Py_NewRef(positionView_->vector);
 }
 
 //-------------------------------------------------------------------------------------
 void Entity::onPositionChanged()
 {
-	if(isPlayer())
+	if (!pClientApp_ || isDestroyed() || isPlayer())
 		return;
 
 	EventData_PositionChanged eventdata;
@@ -483,32 +513,10 @@ void Entity::onPositionChanged()
 //-------------------------------------------------------------------------------------
 int Entity::pySetDirection(PyObject *value)
 {
-	if(PySequence_Check(value) <= 0)
-	{
-		PyErr_Format(PyExc_TypeError, "args of direction is must a sequence.");
-		PyErr_PrintEx(0);
+	if (directionView_ && value == directionView_->vector)
+		return 0;
+	if (!script::ScriptVector3::convertPyObjectToVector3(direction().dir, value))
 		return -1;
-	}
-
-	Py_ssize_t size = PySequence_Size(value);
-	if(size != 3)
-	{
-		PyErr_Format(PyExc_TypeError, "len(direction) != 3. can't set.");
-		PyErr_PrintEx(0);
-		return -1;
-	}
-
-	Direction3D& dir = direction();
-	PyObject* pyItem = PySequence_GetItem(value, 0);
-	dir.roll(float(PyFloat_AsDouble(pyItem)));
-	Py_DECREF(pyItem);
-	pyItem = PySequence_GetItem(value, 1);
-	dir.pitch(float(PyFloat_AsDouble(pyItem)));
-	Py_DECREF(pyItem);
-	pyItem = PySequence_GetItem(value, 2);
-	dir.yaw(float(PyFloat_AsDouble(pyItem)));
-	Py_DECREF(pyItem);
-
 	onDirectionChanged();
 	return 0;
 }
@@ -516,13 +524,15 @@ int Entity::pySetDirection(PyObject *value)
 //-------------------------------------------------------------------------------------
 PyObject* Entity::pyGetDirection()
 {
-	return new script::ScriptVector3(&direction().dir, NULL);
+	if (!directionView_)
+		directionView_ = std::make_unique<VectorView>(direction().dir, [this] { onDirectionChanged(); });
+	return Py_NewRef(directionView_->vector);
 }
 
 //-------------------------------------------------------------------------------------
 void Entity::onDirectionChanged()
 {
-	if(isPlayer())
+	if (!pClientApp_ || isDestroyed() || isPlayer())
 		return;
 
 	EventData_DirectionChanged eventdata;
@@ -562,8 +572,7 @@ void Entity::onEnterWorld()
 {
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 	enterworld_ = true;
-
-	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onEnterWorld"), GETERR));
+	SCRIPT_OBJECT_CALL_ARGS0(this, const_cast<char*>("onEnterWorld"), false);
 }
 
 //-------------------------------------------------------------------------------------
@@ -572,8 +581,7 @@ void Entity::onLeaveWorld()
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 	enterworld_ = false;
 	spaceID(0);
-
-	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onLeaveWorld"), GETERR));
+	SCRIPT_OBJECT_CALL_ARGS0(this, const_cast<char*>("onLeaveWorld"), false);
 }
 
 //-------------------------------------------------------------------------------------
@@ -581,7 +589,7 @@ void Entity::onEnterSpace()
 {
 	this->stopMove();
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onEnterSpace"), GETERR));
+	SCRIPT_OBJECT_CALL_ARGS0(this, const_cast<char*>("onEnterSpace"), false);
 }
 
 //-------------------------------------------------------------------------------------
@@ -589,14 +597,12 @@ void Entity::onLeaveSpace()
 {
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 	spaceID(0);
-
-	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onLeaveSpace"), GETERR));
-
+	SCRIPT_OBJECT_CALL_ARGS0(this, const_cast<char*>("onLeaveSpace"), false);
 	this->stopMove();
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* Entity::__py_pyDestroyEntity(PyObject* self, PyObject* args, PyObject * kwargs)
+PyObject* Entity::__py_pyDestroyEntity(PyObject* self, const script::Args& args)
 {
 	S_Return;
 }
@@ -639,7 +645,7 @@ void Entity::onBecomePlayer()
 	}
 
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onBecomePlayer"), GETERR));
+	SCRIPT_OBJECT_CALL_ARGS0(this, const_cast<char*>("onBecomePlayer"), false);
 }
 
 //-------------------------------------------------------------------------------------
@@ -649,7 +655,7 @@ void Entity::onBecomeNonPlayer()
 		return;
 	
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onBecomeNonPlayer"), GETERR));
+	SCRIPT_OBJECT_CALL_ARGS0(this, const_cast<char*>("onBecomeNonPlayer"), false);
 
 	PyObject_SetAttrString(static_cast<PyObject*>(this), "__class__", (PyObject*)this->pScriptModule_->getScriptType());
 	SCRIPT_ERROR_CHECK();
@@ -660,8 +666,14 @@ bool Entity::stopMove()
 {
 	if(pMoveHandlerID_ > 0)
 	{
-		pClientApp_->scriptCallbacks().delCallback(pMoveHandlerID_);
+		// Clear first because cancel() synchronously releases its handler and may re-enter Python.
+		// cancel() 会同步释放 handler 并可能重入 Python，因此先清零以保证停止操作幂等。
+		ScriptID moveHandlerID = pMoveHandlerID_;
 		pMoveHandlerID_ = 0;
+
+		if (pClientApp_ != NULL)
+			pClientApp_->scriptCallbacks().delCallback(moveHandlerID);
+
 		return true;
 	}
 
@@ -672,6 +684,9 @@ bool Entity::stopMove()
 uint32 Entity::moveToPoint(const Position3D& destination, float velocity, float distance, PyObject* userData, 
 						 bool faceMovement, bool moveVertically)
 {
+	if (pMoveHandlerID_ > 0)
+		++g_moveControllerReplacements;
+
 	stopMove();
 
 	int hertz = 0;
@@ -684,6 +699,8 @@ uint32 Entity::moveToPoint(const Position3D& destination, float velocity, float 
 
 	pMoveHandlerID_ = pClientApp_->scriptCallbacks().addCallback(0.0f, 0.1f, new MoveToPointHandler(pClientApp_->scriptCallbacks(), this, 0, destination, velocity, 
 		distance, faceMovement, moveVertically, userData));
+	if (pMoveHandlerID_ > 0)
+		++g_moveControllerStarts;
 
 	return pMoveHandlerID_;
 }
@@ -696,28 +713,12 @@ PyObject* Entity::pyMoveToPoint(PyObject_ptr pyDestination, float velocity, floa
 	{
 		PyErr_Format(PyExc_AssertionError, "%s::moveToPoint: %d is destroyed!\n",		
 			scriptName(), id());		
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	Position3D destination;
-
-	if(!PySequence_Check(pyDestination))
-	{
-		PyErr_Format(PyExc_TypeError, "%s::moveToPoint: args1(position) not is PySequence!", scriptName());
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	if(PySequence_Size(pyDestination) != 3)
-	{
-		PyErr_Format(PyExc_TypeError, "%s::moveToPoint: args1(position) invalid!", scriptName());
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	// 将坐标信息提取出来
-	script::ScriptVector3::convertPyObjectToVector3(destination, pyDestination);
+	if (!script::ScriptVector3::convertPyObjectToVector3(destination, pyDestination))
+		return nullptr;
 	Py_INCREF(userData);
 
 	return PyLong_FromLong(moveToPoint(destination, velocity, distance, userData, faceMovement > 0, moveVertically > 0));
@@ -730,8 +731,9 @@ void Entity::onMove(uint32 controllerId, int layer, const Position3D& oldPos, Py
 		return;
 
 	AUTO_SCOPED_PROFILE("onMove");
-	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS2(pyTempObj, const_cast<char*>("onMove"),
-		const_cast<char*>("IO"), controllerId, userarg, GETERR));
+
+	SCRIPT_OBJECT_CALL_ARGS2(this, const_cast<char*>("onMove"), 
+		const_cast<char*>("IO"), controllerId, userarg, false);
 }
 
 //-------------------------------------------------------------------------------------
@@ -740,11 +742,19 @@ void Entity::onMoveOver(uint32 controllerId, int layer, const Position3D& oldPos
 	if(this->isDestroyed())
 		return;
 
-	stopMove();
+	// The movement handler owns its Timer and cancels it after this callback returns. Calling
+	// stopMove() here synchronously deleted that handler while its requestMoveOver() frame was
+	// still executing. Clear only the matching ID so Python may safely start the next movement;
+	// the old handler then releases itself through its normal Timer lifecycle.
+	// 移动 handler 持有 Timer，并会在本回调返回后自行取消。此处调用 stopMove() 会在
+	// requestMoveOver() 尚未返回时同步删除 handler。这里只清除匹配 ID，使 Python 可安全
+	// 启动下一段移动，旧 handler 随后按正常 Timer 生命周期释放自身。
+	if (controllerId == static_cast<uint32>(pMoveHandlerID_))
+		pMoveHandlerID_ = 0;
 
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS2(pyTempObj, const_cast<char*>("onMoveOver"),
-		const_cast<char*>("IO"), controllerId, userarg, GETERR));
+	SCRIPT_OBJECT_CALL_ARGS2(this, const_cast<char*>("onMoveOver"), 
+		const_cast<char*>("IO"), controllerId, userarg, false);
 }
 
 //-------------------------------------------------------------------------------------
@@ -756,8 +766,8 @@ void Entity::onMoveFailure(uint32 controllerId, PyObject* userarg)
 	stopMove();
 
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS2(pyTempObj, const_cast<char*>("onMoveFailure"),
-		const_cast<char*>("IO"), controllerId, userarg, GETERR));
+	SCRIPT_OBJECT_CALL_ARGS2(this, const_cast<char*>("onMoveFailure"), 
+		const_cast<char*>("IO"), controllerId, userarg, false);
 }
 
 //-------------------------------------------------------------------------------------
@@ -774,48 +784,32 @@ void Entity::cancelController(uint32 id)
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* Entity::__py_pyCancelController(PyObject* self, PyObject* args)
+PyObject* Entity::__py_pyCancelController(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t currargsSize = PyTuple_Size(args);
 	Entity* pobj = static_cast<Entity*>(self);
 
 	uint32 id = 0;
 	PyObject* pyargobj = NULL;
 
-	if(currargsSize != 1)
-	{
-		PyErr_Format(PyExc_AssertionError, "%s::cancel: args require 1 args(controllerID|int or \"Movement\"|str), gived %d! is script[%s].\n",								
-			pobj->scriptName(), currargsSize);														
-																																
-		PyErr_PrintEx(0);																										
-		return 0;																								
-	}
-
-	if(!PyArg_ParseTuple(args, "O", &pyargobj))
-	{
-		PyErr_Format(PyExc_TypeError, "%s::cancel: args(controllerID|int or \"Movement\"|str) error!", pobj->scriptName());
-		PyErr_PrintEx(0);
-		return 0;
-	}
+	if (!args.parse(script::sig::cancelController, &pyargobj))
+		return nullptr;
 	
 	if(pyargobj == NULL)
 	{
 		PyErr_Format(PyExc_TypeError, "%s::cancel: args(controllerID|int or \"Movement\"|str) error!", pobj->scriptName());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	if(PyUnicode_Check(pyargobj))
 	{
-		if (strcmp(PyUnicode_AsUTF8AndSize(pyargobj, NULL), "Movement") == 0)
+		if (PyUnicode_CompareWithASCIIString(pyargobj, "Movement") == 0)
 		{
 			pobj->stopMove();
 		}
 		else
 		{
 			PyErr_Format(PyExc_TypeError, "%s::cancel: args not is \"Movement\"!", pobj->scriptName());
-			PyErr_PrintEx(0);
-			return 0;
+			return nullptr;
 		}
 
 		S_Return;
@@ -825,11 +819,11 @@ PyObject* Entity::__py_pyCancelController(PyObject* self, PyObject* args)
 		if(!PyLong_Check(pyargobj))
 		{
 			PyErr_Format(PyExc_TypeError, "%s::cancel: args(controllerID|int) error!", pobj->scriptName());
-			PyErr_PrintEx(0);
-			return 0;
+			return nullptr;
 		}
 
-		id = PyLong_AsLong(pyargobj);
+		if (PyLong_AsUInt32(pyargobj, &id) < 0)
+			return nullptr;
 	}
 
 	pobj->cancelController(id);
@@ -839,7 +833,7 @@ PyObject* Entity::__py_pyCancelController(PyObject* self, PyObject* args)
 //-------------------------------------------------------------------------------------
 bool Entity::isPlayer()
 {
-	return id() == pClientApp_->entityID();
+	return pClientApp_ && id() == pClientApp_->entityID();
 }
 
 //-------------------------------------------------------------------------------------
@@ -891,11 +885,25 @@ void Entity::callPropertysSetMethods()
 }
 
 //-------------------------------------------------------------------------------------
+ScriptID Entity::scheduleScriptTimer(float delay, float repeat, int32 userArg, TimerHandler* handler)
+{
+	if (!pClientApp_)
+	{
+		PyErr_SetString(PyExc_RuntimeError, "Cannot add a timer without a client owner");
+		return 0;
+	}
+
+	// 和移动、callback 共用客户端时钟，ID 和取消范围仍归当前实体所有。
+	const int hertz = g_componentType == BOTS_TYPE ?
+		g_kbeSrvConfig.gameUpdateHertz() : Config::getSingleton().gameUpdateHertz();
+	return scriptTimers_.addTimer(pClientApp_->timers(), hertz, delay, repeat, userArg, handler);
+}
+
 void Entity::onTimer(ScriptID timerID, int useraAgs)
 {
 	SCOPED_PROFILE(ONTIMER_PROFILE);
-	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS2(pyTempObj, const_cast<char*>("onTimer"),
-		const_cast<char*>("Ii"), timerID, useraAgs, GETERR));
+	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS2(pyTempObj,
+		"onTimer", "Ii", timerID, useraAgs, GETERR));
 }
 
 //-------------------------------------------------------------------------------------
@@ -904,9 +912,7 @@ void Entity::onControlled(bool p_controlled)
     isControlled_ = p_controlled;
 
     PyObject *pyval = p_controlled ? Py_True : Py_False;
-
-	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS1(pyTempObj, const_cast<char*>("onControlled"),
-		const_cast<char*>("O"), pyval, GETERR));
+    SCRIPT_OBJECT_CALL_ARGS1(this, const_cast<char*>("onControlled"), const_cast<char*>("O"), pyval, false);
 }
 
 //-------------------------------------------------------------------------------------

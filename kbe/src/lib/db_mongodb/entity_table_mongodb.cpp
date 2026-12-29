@@ -1,3 +1,23 @@
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
 #include "entity_table_mongodb.h"
 #include "kbe_table_mongodb.h"
 #include "mongo_cursor_guard.h"
@@ -44,10 +64,12 @@ namespace KBEngine {
 
 	bool EntityTableMongodb::initialize(ScriptDefModule* sm, std::string name)
 	{
-		// 获取表名
+		// 实体模块名直接映射为集合名，保持各数据库后端的逻辑表名一致。
+		// Map the entity module name directly to the collection name to keep logical table names consistent across backends.
 		tableName(name);
 
-		// 找到所有存储属性并且创建出所有的字段
+		// 只为持久化属性创建字段适配器，非持久化属性不进入数据库文档。
+		// Create field adapters only for persistent properties so transient properties never enter database documents.
 		ScriptDefModule::PROPERTYDESCRIPTION_MAP& pdescrsMap = sm->getPersistentPropertyDescriptions();
 		ScriptDefModule::PROPERTYDESCRIPTION_MAP::const_iterator iter = pdescrsMap.begin();
 		std::string hasUnique = "";
@@ -56,15 +78,14 @@ namespace KBEngine {
 		{
 			PropertyDescription* pdescrs = iter->second;
 
-			// 如果某个实体没有cell部分， 而组件属性没有base部分则忽略
+			// 无 Cell 部分的实体忽略仅属于 Cell 的组件字段，避免读取数据流中不存在的值。
+			// Entities without a Cell part skip component fields owned only by Cell to avoid reading values absent from the stream.
 			if (!sm->hasCell())
 			{
 				if (pdescrs->getDataType()->type() == DATA_TYPE_ENTITY_COMPONENT && !pdescrs->hasBase())
 					continue;
 			}
 
-
-			// DEBUG_MSG(fmt::format("EntityTableMongodb::initialize: {} {} {}\n", this->tableName(), pdescrs->getName(), pdescrs->getDataType()->getName()));
 
 			EntityTableItem* pETItem = this->createItem(pdescrs->getDataType()->getName(), pdescrs->getDefaultValStr());
 
@@ -84,7 +105,8 @@ namespace KBEngine {
 			tableFixedOrderItems_.push_back(pETItem);
 		}
 
-		// 特殊处理， 数据库保存方向和位置
+		// 空间方向和位置由引擎隐式持久化，只有存在 Cell 部分时才加入固定字段顺序。
+		// Direction and position are engine-managed persistent fields and join the fixed order only when a Cell part exists.
 		if (sm->hasCell())
 		{
 			ENTITY_PROPERTY_UID posuid = ENTITY_BASE_PROPERTY_UTYPE_POSITION_XYZ;
@@ -134,7 +156,8 @@ namespace KBEngine {
 		EntityTable::TABLEITEM_MAP::iterator iter = tableItems_.begin();
 		for (; iter != tableItems_.end(); ++iter)
 		{
-			// 处理fixedDict字段名称的特例情况
+			// FixedDict 子字段使用父字段前缀，避免同一文档中的键名发生冲突。
+			// FixedDict child fields use their parent prefix to prevent key collisions within one document.
 			std::string exstrFlag = "";
 			if (iter->second->type() == TABLE_ITEM_TYPE_FIXEDDICT)
 			{
@@ -149,7 +172,8 @@ namespace KBEngine {
 
 	bool EntityTableMongodb::syncIndexToDB(DBInterface* pdbi)
 	{
-		//先确定需要索引的字段
+		// 从实体定义收集期望索引，随后与 MongoDB 当前索引做差量同步。
+		// Collect expected indexes from the entity definition, then reconcile them with MongoDB's current indexes.
 		std::vector<EntityTableItem*> indexs;
 
 		EntityTable::TABLEITEM_MAP::iterator iter = tableItems_.begin();
@@ -161,13 +185,11 @@ namespace KBEngine {
 			indexs.push_back(iter->second.get());
 		}
 
-		//获取目前的索引
 		char name[MAX_BUF];
 		kbe_snprintf(name, MAX_BUF, ENTITY_TABLE_PERFIX "_%s", tableName());
 
 		KBEUnordered_map<std::string, std::string> currDBKeys;
 		DBInterfaceMongodb* pdbiMongodb = static_cast<DBInterfaceMongodb*>(pdbi);
-		// mongoc_cursor_t* cursor = pdbiMongodb->collectionFindIndexes(name);
 		std::unique_ptr<MongoCursorGuard> guard = pdbiMongodb->collectionFindIndexes(name);
 
 		const bson_t* indexinfo;
@@ -178,7 +200,7 @@ namespace KBEngine {
 				BSON_ITER_HOLDS_UTF8(&idx_spec_iter))
 			{
 				std::string keyname = bson_iter_utf8(&idx_spec_iter, NULL);
-				if (bson_iter_init_find(&idx_spec_iter, indexinfo, "unique")) //是否具有唯一性标识
+				if (bson_iter_init_find(&idx_spec_iter, indexinfo, "unique"))
 				{
 
 					currDBKeys[keyname] = "UNIQUE";
@@ -190,31 +212,32 @@ namespace KBEngine {
 			}
 		}
 
-		// mongoc_cursor_destroy(cursor);
-
-		//开始删除多余的索引，增加新的索引
-		bson_t keys;
-		bson_init(&keys);
-		bson_t opt;
-		bson_init(&opt);
+		bson_error_t cursorError = {};
+		if (mongoc_cursor_error(guard->cursor(), &cursorError))
+		{
+			pdbiMongodb->setLastError(cursorError);
+			ERROR_MSG(fmt::format("EntityTableMongodb::syncIndexToDB({}): {}\n", name, cursorError.message));
+			pdbiMongodb->throwError();
+		}
 
 		std::vector<EntityTableItem*>::iterator iiter = indexs.begin();
 		for (; iiter != indexs.end();)
 		{
-			std::string itemName = fmt::format(TABLE_ITEM_PERFIX"_{}_1", (*iiter)->itemName()); //默认查找升序索引
+			std::string itemName = fmt::format(TABLE_ITEM_PERFIX"_{}_1", (*iiter)->itemName());
 			std::string itemIndexsName = fmt::format(TABLE_ITEM_PERFIX"_{}", (*iiter)->itemName());
 			KBEUnordered_map<std::string, std::string>::iterator fiter = currDBKeys.find(itemName);
 			if (fiter != currDBKeys.end())
 			{
 				bool deleteIndex = fiter->second != (*iiter)->indexType();
 
-				// 删除已经处理的，剩下的就是要从数据库删除的index
+				// 从映射移除已处理索引，循环结束后剩余项就是实体定义已经删除的索引。
+				// Remove handled indexes from the map; remaining entries represent indexes removed from the entity definition.
 				currDBKeys.erase(fiter);
 
 				if (deleteIndex)
 				{
-					//先删除索引，后面在创建需要的索引
-					pdbiMongodb->collectionDropIndex(name, itemName.c_str());
+					if (!pdbiMongodb->collectionDropIndex(name, itemName.c_str()))
+						return false;
 				}
 				else
 				{
@@ -223,24 +246,8 @@ namespace KBEngine {
 				}
 			}
 
-			//if (std::string("UNIQUE") == (*iiter)->indexType())
-			//{
-			//	//需要增加唯一索引
-			//	bson_init(&keys);
-			//	mongoc_index_opt_init(&opt);
-			//	opt.unique = true;
-			//	bson_append_int32(&keys, itemIndexsName.c_str(), -1, 1);
-			//	pdbiMongodb->collectionCreateIndex(name, &keys, &opt);
-			//}
-			//else
-			//{
-			//	bson_init(&keys);
-			//	mongoc_index_opt_init(&opt);
-			//	bson_append_int32(&keys, itemIndexsName.c_str(), -1, 1);
-			//	pdbiMongodb->collectionCreateIndex(name, &keys, &opt);
-			//}
-
-
+			bson_t keys;
+			bson_t opt;
 			bson_init(&keys);
 			bson_init(&opt);
 
@@ -251,22 +258,25 @@ namespace KBEngine {
 				BSON_APPEND_BOOL(&opt, "unique", true);
 			}
 
-			pdbiMongodb->collectionCreateIndex(name, &keys, &opt);
-
+			bool created = pdbiMongodb->collectionCreateIndex(name, &keys, &opt);
+			bson_destroy(&opt);
+			bson_destroy(&keys);
+			if (!created)
+				return false;
 
 			++iiter;
 		}
-		bson_destroy(&keys);
-		bson_destroy(&opt);
 
-		// 剩下的就是要从数据库删除的index
+		// 删除定义中不再存在的索引，但保留 MongoDB 主键和 KBEngine 实体 ID 索引。
+		// Drop indexes absent from the definition while preserving MongoDB's primary key and KBEngine's entity ID index.
 		KBEUnordered_map<std::string, std::string>::iterator dbkey_iter = currDBKeys.begin();
 		for (; dbkey_iter != currDBKeys.end(); ++dbkey_iter)
 		{
 			if (dbkey_iter->first == "_id_" || dbkey_iter->first == "id_1")
 				continue;
 
-			pdbiMongodb->collectionDropIndex(name, dbkey_iter->first.c_str());
+			if (!pdbiMongodb->collectionDropIndex(name, dbkey_iter->first.c_str()))
+				return false;
 		}
 
 		return true;
@@ -274,117 +284,36 @@ namespace KBEngine {
 
 	bool EntityTableMongodb::syncToDB(DBInterface* pdbi)
 	{
-		//ERROR_MSG(fmt::format("EntityTableMysql::syncToDB(): {}.\n", tableName()));
 		if (hasSync())
 			return true;
 
 		sync_ = true;
-
-		// DEBUG_MSG(fmt::format("EntityTableMysql::syncToDB(): {}.\n", tableName()));
 
 		char name[MAX_BUF];
 		kbe_snprintf(name, MAX_BUF, ENTITY_TABLE_PERFIX "_%s", tableName());
 
 		if (!isChild_)
 		{
-			//在这里写执行命令，初始化数据库的表结构
+			// 顶层实体使用独立集合；子结构以内嵌文档保存，不创建额外集合。
+			// Top-level entities use dedicated collections, while child structures remain embedded and require no extra collection.
 			DBInterfaceMongodb* pdbiMongodb = static_cast<DBInterfaceMongodb*>(pdbi);
-			if (pdbiMongodb->createCollection(name))
-			{
-				// 第一次创建表，需要对主表ID加唯一索引
-				bson_t keys;
-				bson_t opts;
+			if (!pdbiMongodb->createCollection(name))
+				return false;
 
-				bson_init(&keys);
-				bson_init(&opts);
+			bson_t keys;
+			bson_t opts;
+			bson_init(&keys);
+			bson_init(&opts);
+			BSON_APPEND_INT32(&keys, "id", 1);
+			BSON_APPEND_BOOL(&opts, "unique", true);
+			bool idIndexReady = pdbiMongodb->collectionCreateIndex(name, &keys, &opts);
+			bson_destroy(&keys);
+			bson_destroy(&opts);
+			if (!idIndexReady)
+				return false;
 
-				// key: { id: 1 }
-				BSON_APPEND_INT32(&keys, "id", 1);
-
-				// unique: true
-				BSON_APPEND_BOOL(&opts, "unique", true);
-
-				pdbiMongodb->collectionCreateIndex(name, &keys, &opts);
-
-				bson_destroy(&keys);
-				bson_destroy(&opts);
-			}
-
-			//因为mongodb缺少对数组的批量修改，导致无法像mysql那样做def字段的增加和删改。为了解决这个问题，要发挥mongodb的文件型数据库的的特点
-			//将对数据表结构不进行更新，通过兼容性达到表的正确使用。
-			//bson_t query;
-			//bson_init(&query);
-			//mongoc_cursor_t * cursor = pdbiMongodb->collectionFind(name, MONGOC_QUERY_NONE, 0, 0, 0, &query, NULL, NULL);
-
-			//const bson_t *doc = NULL;
-			//if (mongoc_cursor_more(cursor))
-			//{
-			//	mongoc_cursor_next(cursor, &doc);
-			//}
-
-			//if (doc == NULL)
-			//{
-			//	mongoc_cursor_destroy(cursor);
-			//	bson_destroy(&query);
-			//	return true;
-			//}
-
-			//如果存在数据，我们通过遍历数据，就可以知道目前列的值,删除多余的列
-			//bson_iter_t iter;
-			//bson_iter_init(&iter, doc);
-			//
-			//while (bson_iter_next(&iter))
-			//{
-			//	const char *ikey = bson_iter_key(&iter);
-			//	std::string tname(ikey);
-
-			//	if (tname == "_id" || tname == TABLE_ID_CONST_STR ||
-			//		tname == TABLE_ITEM_PERFIX"_" TABLE_AUTOLOAD_CONST_STR ||
-			//		tname == TABLE_PARENTID_CONST_STR)
-			//	{
-			//		continue;
-			//	}
-
-			//	EntityTable::TABLEITEM_MAP::iterator iter = tableItems_.begin();
-			//	bool found = false;
-
-			//	for (; iter != tableItems_.end(); ++iter)
-			//	{
-			//		if (iter->second->isSameKey(tname))
-			//		{
-			//			found = true;
-			//			break;
-			//		}
-			//	}
-
-			//	
-			//	if (!found)
-			//	{
-			//		//在新的def中没有发现，所以要执行删除命令
-			//		bson_t query;
-			//		bson_init(&query);
-
-			//		bson_error_t  error;					
-			//		char command[MAX_BUF];
-			//		kbe_snprintf(command, MAX_BUF, "{\"$set\":{\"%s\":10}}", tname.c_str());
-			//		std::string t_command(command);
-			//		bson_t * bsons = bson_new_from_json((const uint8_t *)t_command.c_str(), t_command.length(), &error);
-			//		
-
-			//		if (bsons == NULL)
-			//		{
-			//			ERROR_MSG(fmt::format("{}\n", error.message));
-			//		}
-
-			//		DBInterfaceMongodb *pdbiMongodb = static_cast<DBInterfaceMongodb *>(pdbi);
-			//		pdbiMongodb->updateCollection(name, MONGOC_UPDATE_MULTI_UPDATE, &query, bsons, NULL);
-			//	}
-			//}
-
-			//mongoc_cursor_destroy(cursor);
-			//bson_destroy(&query);
-
-			//只对表的第一层进行索引，第二层mongodb无法进行索引，也没有必要制作
+			// 只同步顶层属性索引，内嵌数组和组件随所属实体文档原子读写，不单独建表。
+			// Synchronize indexes only for top-level properties; embedded arrays and components are atomically stored with their entity document.
 			if (!syncIndexToDB(pdbi))
 				return false;
 		}
@@ -426,10 +355,12 @@ namespace KBEngine {
 				outs.push_back(dbid);
 		}
 
-		bson_error_t error;
+		bson_error_t error = {};
 		if (mongoc_cursor_error(guard->cursor(), &error))
 		{
+			pdbiMongodb->setLastError(error);
 			ERROR_MSG(fmt::format("EntityTableMongodb::queryAutoLoadEntities: {}\n", error.message));
+			pdbiMongodb->throwError();
 		}
 
 		bson_destroy(&fields);
@@ -439,7 +370,6 @@ namespace KBEngine {
 	EntityTableItem* EntityTableMongodb::createItem(std::string type, std::string defaultVal)
 	{
 
-		// DEBUG_MSG(fmt::format("EntityTableItemMongodb_DIGI::createItem: {} {} {}\n", db_item_name(), (int8)defaultValue_, resultDBID));
 		if (type == "INT8")
 		{
 			int8 v = 0;
@@ -663,19 +593,17 @@ namespace KBEngine {
 			if (pTableItem == NULL)
 			{
 				ERROR_MSG(fmt::format("EntityTable::writeTable: not found item[{}].\n", child_pid));
-				return dbid;
+				return 0;
 			}
 
 			static_cast<EntityTableItemMongodbBase*>(pTableItem)->getWriteSqlItem(pdbi, s, context, &doc);
 		}
 
-		//size_t len = 0;
-		//char* json = bson_as_json(&doc, &len);
-
-
 		bool writeOK = false;
 
-		if (context.dbid > 0) //更新
+		// 已有 DBID 表示更新整个实体文档的持久化字段。
+		// An existing DBID updates the persisted fields of the entity document.
+		if (context.dbid > 0)
 		{
 			bson_t query;
 			bson_init(&query);
@@ -688,7 +616,8 @@ namespace KBEngine {
 			BSON_APPEND_INT64(&doc, "id", context.dbid);
 
 
-			// 用 $set 包住 doc
+			// 使用 $set 保留文档中的引擎元数据和未来兼容字段，只覆盖本次实体属性。
+			// Wrap fields in $set to preserve engine metadata and forward-compatible fields while replacing current entity properties.
 			bson_t update;
 			bson_init(&update);
 			BSON_APPEND_DOCUMENT(&update, "$set", &doc);
@@ -700,7 +629,9 @@ namespace KBEngine {
 			bson_destroy(&query);
 
 		}
-		else //插入
+		// 新实体在插入前生成全局 DBID，并与自动加载标志一起写入文档。
+		// A new entity receives its global DBID before insertion together with the auto-load flag.
+		else
 		{
 			DBInterfaceMongodb* pdbiMongodb = static_cast<DBInterfaceMongodb*>(pdbi);
 			char name[MAX_BUF];
@@ -719,7 +650,8 @@ namespace KBEngine {
 
 		dbid = context.dbid;
 
-		// 设置实体是否自动加载
+		// 仅在调用方明确提供标志时更新自动加载状态，负值表示保持原状态。
+		// Update auto-load state only when explicitly supplied; a negative value preserves the stored state.
 		if (shouldAutoLoad > -1)
 			entityShouldAutoLoad(pdbi, dbid, shouldAutoLoad > 0);
 
@@ -769,14 +701,13 @@ namespace KBEngine {
 		BSON_APPEND_INT64(&query, TABLE_ID_CONST_STR, dbid);
 
 		bool ret = pdbiMongodb->collectionRemove(name, MONGOC_REMOVE_SINGLE_REMOVE, &query, NULL);
-		KBE_ASSERT(ret);
-
 		bson_destroy(&query);
 		return ret;
 	}
 
 	/**
 	获取所有的数据放到流中
+	Decode a complete entity document into the KBEngine entity stream.
 	*/
 	bool EntityTableMongodb::queryTable(DBInterface* pdbi, DBID dbid, MemoryStream* s, ScriptDefModule* pModule)
 	{
@@ -796,7 +727,8 @@ namespace KBEngine {
 			static_cast<EntityTableItemMongodbBase*>((*iter))->getReadSqlItem(context);
 		}
 
-		//先把数据查询到手
+		// 先取得完整实体文档，再按固定属性顺序写入数据流，保证脚本解码稳定。
+		// Fetch the complete entity document first, then write properties in fixed order for stable script decoding.
 		bson_t query;
 		bson_init(&query);
 		BSON_APPEND_INT64(&query, "id", dbid);
@@ -805,8 +737,8 @@ namespace KBEngine {
 		char name[MAX_BUF];
 		kbe_snprintf(name, MAX_BUF, ENTITY_TABLE_PERFIX "_%s", context.tableName.c_str());
 
-		// mongoc_cursor_t* cursor = pdbiMongodb->collectionFind(name, MONGOC_QUERY_NONE, 0, 0, 0, &query, NULL, NULL);
 		std::unique_ptr<MongoCursorGuard> guard = pdbiMongodb->collectionFind(name, MONGOC_QUERY_NONE, 0, 0, 0, &query, NULL, NULL);
+		bson_destroy(&query);
 
 		const bson_t* doc = NULL;
 		bson_error_t  error;
@@ -815,26 +747,21 @@ namespace KBEngine {
 		}
 
 		if (mongoc_cursor_error(guard->cursor(), &error)) {
+			pdbiMongodb->setLastError(error);
 			ERROR_MSG(fmt::format("An error occurred: {}\n", error.message));
+			pdbiMongodb->throwError();
 		}
 
 		if (doc == NULL)
 		{
-			// mongoc_cursor_destroy(cursor);
 			return false;
 		}
-
-		// char* json = bson_as_canonical_extended_json(doc, NULL);
-		// DEBUG_MSG(fmt::format("queryTable bson doc = {}\n", json));
-		// bson_free(json);
 
 		iter = tableFixedOrderItems_.begin();
 		for (; iter != tableFixedOrderItems_.end(); ++iter)
 		{
 			static_cast<EntityTableItemMongodbBase*>((*iter))->addToStream(s, context, dbid, doc);
 		}
-
-		// mongoc_cursor_destroy(cursor);
 
 		return true;
 	}
@@ -876,7 +803,7 @@ namespace KBEngine {
 		context1->readresultIdx = 0;
 
 		KBEShared_ptr< mongodb::DBContext > opTableValBox1Ptr(context1);
-		context.optable.push_back(std::pair<std::string/*tableName*/, KBEShared_ptr< mongodb::DBContext > >
+		context.optable.push_back(std::pair<std::string, KBEShared_ptr< mongodb::DBContext > >
 			((*iter)->tableName(), opTableValBox1Ptr));
 
 		for (; iter != tableFixedOrderItems_.end(); ++iter)
@@ -901,7 +828,7 @@ namespace KBEngine {
 		context1->readresultIdx = 0;
 
 		KBEShared_ptr< mongodb::DBContext > opTableValBox1Ptr(context1);
-		context.optable.push_back(std::pair<std::string/*tableName*/, KBEShared_ptr< mongodb::DBContext > >
+		context.optable.push_back(std::pair<std::string, KBEShared_ptr< mongodb::DBContext > >
 			((*iter)->tableName(), opTableValBox1Ptr));
 
 		for (; iter != tableFixedOrderItems_.end(); ++iter)
@@ -956,7 +883,6 @@ namespace KBEngine {
 
 			context.items.push_back(KBEShared_ptr<mongodb::DBContext::DB_ITEM_DATA>(pSotvs));
 
-			//bson_t
 			BSON_APPEND_DOUBLE(doc, pSotvs->sqlkey, v);
 		}
 	}
@@ -979,7 +905,8 @@ namespace KBEngine {
 			bson_iter_t iter;
 			if (!bson_iter_init_find(&iter, doc, db_item_names_[i]))
 			{
-				//如果没有找到数据，需要做兼容性处理
+				// 缺失向量字段按实体定义默认值回填，以兼容新增持久化属性的旧文档。
+				// Fill missing vector fields from entity defaults to support old documents after persistent properties are added.
 #ifdef CLIENT_NO_FLOAT
 				(*s) << (int32)0;
 #else
@@ -1033,7 +960,6 @@ namespace KBEngine {
 #endif
 			context.items.push_back(KBEShared_ptr<mongodb::DBContext::DB_ITEM_DATA>(pSotvs));
 
-			//bson_t
 			BSON_APPEND_DOUBLE(doc, pSotvs->sqlkey, v);
 		}
 	}
@@ -1056,7 +982,8 @@ namespace KBEngine {
 			bson_iter_t iter;
 			if (!bson_iter_init_find(&iter, doc, db_item_names_[i]))
 			{
-				//如果没有找到数据，需要做兼容性处理
+				// 缺失向量字段按实体定义默认值回填，以兼容新增持久化属性的旧文档。
+				// Fill missing vector fields from entity defaults to support old documents after persistent properties are added.
 #ifdef CLIENT_NO_FLOAT
 				(*s) << (int32)0;
 #else
@@ -1112,7 +1039,6 @@ namespace KBEngine {
 
 			context.items.push_back(KBEShared_ptr<mongodb::DBContext::DB_ITEM_DATA>(pSotvs));
 
-			//bson_t
 			BSON_APPEND_DOUBLE(doc, pSotvs->sqlkey, v);
 		}
 	}
@@ -1135,7 +1061,8 @@ namespace KBEngine {
 			bson_iter_t iter;
 			if (!bson_iter_init_find(&iter, doc, db_item_names_[i]))
 			{
-				//如果没有找到数据，需要做兼容性处理
+				// 缺失向量字段按实体定义默认值回填，以兼容新增持久化属性的旧文档。
+				// Fill missing vector fields from entity defaults to support old documents after persistent properties are added.
 #ifdef CLIENT_NO_FLOAT
 				(*s) << (int32)0;
 #else
@@ -1149,7 +1076,7 @@ namespace KBEngine {
 #else
 			double vv = bson_iter_double(&iter);
 			float v = static_cast<float>(vv);
-#endif			
+#endif
 			(*s) << v;
 		}
 	}
@@ -1174,7 +1101,8 @@ namespace KBEngine {
 		if (!ret)
 			return false;
 
-		// 创建子表
+		// 数组元素使用子表适配器复用字段编解码，但仍以内嵌文档存储在父实体中。
+		// Array elements reuse a child-table adapter for field encoding while remaining embedded in the parent entity document.
 		EntityTableMongodb* pTable = new EntityTableMongodb(this->pParentTable()->pEntityTables());
 
 		std::string tname = this->pParentTable()->tableName();
@@ -1242,7 +1170,8 @@ namespace KBEngine {
 
 	bool EntityTableItemMongodb_ARRAY::isSameKey(std::string key)
 	{
-		//这里和mysql做法不一样，因为mongodb的array不是单独分配一张表
+		// MongoDB 数组以内嵌字段保存，因此用子表逻辑名匹配键，而不是关联独立 SQL 表。
+		// MongoDB arrays are embedded fields, so match the child logical name instead of joining a separate SQL table.
 		return pChildTable_->tableName() == key;
 	}
 
@@ -1274,20 +1203,12 @@ namespace KBEngine {
 					bson_t item;
 					bson_init(&item);
 					static_cast<EntityTableMongodb*>(pChildTable_)->getWriteSqlItem(pdbi, s, context, &item);
-					char str[4];
-					sprintf(str, "%d", i);
+					char str[16];
+					kbe_snprintf(str, sizeof(str), "%u", static_cast<uint32>(i));
 					bson_append_document(&child, str, -1, &item);
 					bson_destroy(&item);
 				}
 			}
-			else
-			{
-				//bson_t item;
-				//bson_init(&item);
-				//static_cast<EntityTableMongodb*>(pChildTable_)->getWriteSqlItem(pdbi, NULL, context, &item);
-				//bson_append_document(&child, "0", -1, &item);
-			}
-
 			bson_append_array_end(doc, &child);
 		}
 	}
@@ -1308,7 +1229,8 @@ namespace KBEngine {
 			bson_iter_t array_iter;
 			if (!bson_iter_init_find(&biter, doc, pChildTable_->tableName()) || !BSON_ITER_HOLDS_ARRAY(&biter))
 			{
-				//如果没有找到数据，需要做兼容性处理
+				// 旧文档缺少数组字段时写入空数组，保持数据流结构完整。
+				// Emit an empty array when old documents lack the field so the entity stream remains structurally valid.
 				(*s) << (ArraySize)0;
 				return;
 			}
@@ -1323,49 +1245,44 @@ namespace KBEngine {
 					ArraySize size = 0;
 					std::list<bson_t*> bsonlist;
 
-					//先取数据
+					// 先复制所有内嵌文档，再写入流，避免游标迭代期间借用 BSON 内存越界。
+					// Copy embedded documents before streaming so borrowed BSON memory never outlives iterator traversal.
 					while (true)
 					{
-						char str[4];
-						sprintf(str, "%d", size);
-						//查找第i组数据
+						char str[16];
+						kbe_snprintf(str, sizeof(str), "%u", static_cast<uint32>(size));
+						// BSON 数组键是十进制序号，按连续序号恢复原始元素顺序。
+						// BSON array keys are decimal ordinals; scan contiguous ordinals to restore element order.
 						if (!bson_iter_find(&array_iter, str))
 							break;
 
-						//获取这个数据的bson_t
+						// 为每个内嵌元素创建自有 BSON 副本，随后统一销毁。
+						// Create an owned BSON copy for every embedded element and destroy each after decoding.
 						const uint8_t* buf;
 						uint32_t len;
 						bson_iter_document(&array_iter, &len, &buf);
 
-						// bson_t* rec = bson_new();
-						// bson_init_static(rec, buf, len);
-						// bsonlist.push_back(rec);
-
 						bson_t* rec = bson_new_from_data(buf, len);
-						// bson_init_static(rec, buf, len);
+						if (!rec)
+						{
+							ERROR_MSG("EntityTableItemMongodb_ARRAY::addToStream: invalid embedded BSON document.\n");
+							break;
+						}
 						bsonlist.push_back(rec);
 
 						size++;
 					}
 
-					//ArraySize size = (ArraySize)iter->second->dbids[resultDBID].size();
 					(*s) << size;
 
 					while (!bsonlist.empty())
 					{
-						static_cast<EntityTableMongodb*>(pChildTable_)->addToStream(s, *iter->second.get(), 0, bsonlist.front());
-					
-						bson_destroy(bsonlist.front());
+						bson_t* childDoc = bsonlist.front();
+						static_cast<EntityTableMongodb*>(pChildTable_)->addToStream(s, *iter->second.get(), 0, childDoc);
+
+						bson_destroy(childDoc);
 						bsonlist.pop_front();
 					}
-
-
-					// 遍历每个 bson_t
-					// for (auto& rec : bsonlist)
-					// {
-					// 	static_cast<EntityTableMongodb*>(pChildTable_)->addToStream(s, *iter->second.get(), 0, &rec);
-					// 	// 不需要 bson_destroy(rec)，因为使用了 bson_init_static
-					// }
 
 					return;
 				}
@@ -1383,7 +1300,6 @@ namespace KBEngine {
 
 	bool EntityTableItemMongdb_Component::isSameKey(std::string key)
 	{
-		// return key == db_item_name();
 		return pChildTable_->tableName() == key;
 	}
 
@@ -1397,7 +1313,7 @@ namespace KBEngine {
 		if (!ret)
 			return false;
 
-		
+
 
 		EntityComponentType* pEntityComponentType = const_cast<EntityComponentType*>(static_cast<const EntityComponentType*>(pDataType));
 		ScriptDefModule* pEntityComponentScriptDefModule = pEntityComponentType->pScriptDefModule();
@@ -1410,7 +1326,9 @@ namespace KBEngine {
 		pTable->tableName(tableName);
 		pTable->isChild(true);
 
-		ScriptDefModule* pScriptDefModule = EntityDef::findScriptModule(pparentTable->tableName(), false);
+		// 1.x 通过实体表名直接解析宿主模块；组件字段过滤必须和 MySQL/PostgreSQL 后端使用同一宿主定义。
+		// The 1.x API resolves the owner directly by table name; component filtering must use the same owner definition as MySQL/PostgreSQL.
+		ScriptDefModule* pScriptDefModule = EntityDef::findScriptModule(pparentTable->tableName());
 
 		ScriptDefModule::PROPERTYDESCRIPTION_MAP& pdescrsMap = pEntityComponentScriptDefModule->getPersistentPropertyDescriptions();
 		ScriptDefModule::PROPERTYDESCRIPTION_MAP::const_iterator iter = pdescrsMap.begin();
@@ -1449,41 +1367,13 @@ namespace KBEngine {
 
 	bool EntityTableItemMongdb_Component::syncToDB(DBInterface* pdbi, void* pData)
 	{
-		// MongoDB 无需 schema 同步
+		// 组件以内嵌文档存储，不需要独立集合或 schema 同步。
+		// Components are embedded documents and require neither a separate collection nor schema synchronization.
 		return true;
 	}
 
 	void EntityTableItemMongdb_Component::addToStream(MemoryStream* s, mongodb::DBContext& context, DBID resultDBID, const bson_t* doc)
 	{
-		// if (!pChildTable_)
-		// 	return;
-
-		// bson_iter_t iter;
-		// bool foundData = bson_iter_init_find(&iter, doc, pChildTable_->tableName());
-		//
-		// // 行为完全对齐 MySQL
-		// (*s) << foundData;
-		//
-		// if (!foundData)
-		// 	return;
-		//
-		// KBE_ASSERT(BSON_ITER_HOLDS_DOCUMENT(&iter));
-		//
-		// const uint8_t* buf;
-		// uint32_t len;
-		// bson_iter_document(&iter, &len, &buf);
-		//
-		// bson_t subdoc;
-		// bson_init_static(&subdoc, buf, len);
-		//
-		// /*
-		// - MongoDB 没有子表 DBID
-		// - 这里传父 resultDBID 作为“占位”
-		// - 下层 EntityTableItem 不会真的用它查 MongoDB
-		// */
-		// static_cast<EntityTableMongodb*>(pChildTable_)
-		// 	->addToStream(s, context, resultDBID, doc);
-
 		if (!pChildTable_)
 			return;
 
@@ -1514,17 +1404,18 @@ namespace KBEngine {
 		if (!pChildTable_)
 			return;
 
-		// 写入子 document
+		// 组件写入独立子文档，保持属性命名空间并支持缺失组件的兼容读取。
+		// Write a component as a nested document to preserve its property namespace and support compatible missing-component reads.
 		bson_t child;
 		bson_append_document_begin(
 			doc,
 			pChildTable_->tableName(),
 			-1,
 			&child);
-		
+
 		static_cast<EntityTableMongodb*>(pChildTable_)
 			->getWriteSqlItem(pdbi, s, context, &child);
-		
+
 		bson_append_document_end(doc, &child);
 	}
 
@@ -1582,7 +1473,7 @@ namespace KBEngine {
 	}
 
 
-	
+
 	bool EntityTableItemMongodb_FIXED_DICT::initialize(const PropertyDescription* pPropertyDescription,
 	                                                   const DataType* pDataType, std::string name)
 	{
@@ -1602,7 +1493,7 @@ namespace KBEngine {
 
 			EntityTableItem* tableItem = pParentTable_->createItem(iter->second->dataType->getName(), pPropertyDescription->getDefaultValStr());
 
-		
+
 			tableItem->pParentTable(this->pParentTable());
 			tableItem->pParentTableItem(this);
 			tableItem->utype(-pPropertyDescription->getUType());
@@ -1658,8 +1549,6 @@ namespace KBEngine {
 	{
 		if (s == NULL)
 			return;
-		// DEBUG_MSG(fmt::format("EntityTableItemMongodb_DIGI::getWriteSqlItem: {}\n", db_item_name()));
-
 		mongodb::DBContext::DB_ITEM_DATA* pSotvs = new mongodb::DBContext::DB_ITEM_DATA();
 
 
@@ -1772,7 +1661,6 @@ namespace KBEngine {
 			if (isdefault || !BSON_ITER_HOLDS_INT32(&iter))
 			{
 				(*s) << (int8)defaultValue_;
-				// DEBUG_MSG(fmt::format("EntityTableItemMongodb_DIGIT22::addToStream: {} {} {}\n", db_item_name(), (int8)defaultValue_, resultDBID));
 				return;
 			}
 
@@ -1780,11 +1668,6 @@ namespace KBEngine {
 			int8 vv = static_cast<int8>(v);
 			(*s) << vv;
 
-			// DEBUG_MSG(fmt::format("EntityTableItemMongodb_DIGIT::addToStream: {} {} {} {}\n", db_item_name(), v, vv, resultDBID));
-			// int32 v = isdefault ? (int32)defaultValue_ : bson_iter_int32(&iter);
-			// (*s) << v;
-
-			
 		}
 		else if (dataSType_ == "INT16")
 		{
@@ -1904,20 +1787,10 @@ namespace KBEngine {
 		std::string val;
 		(*s) >> val;
 
-		pSotvs->extraDatas = "\"";
-
-		char* tbuf = new char[val.size() * 2 + 1];
-		memset(tbuf, 0, val.size() * 2 + 1);
-
-		//mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(),
-		//	tbuf, val.c_str(), val.size());
-
-		pSotvs->extraDatas += tbuf;
-		pSotvs->extraDatas += "\"";
-
-		SAFE_RELEASE_ARRAY(tbuf);
-
-		memset(pSotvs, 0, sizeof(pSotvs->sqlval));
+		// BSON 编码负责字符串边界和转义，不再分配 SQL 转义缓冲区。
+		// BSON encoding owns string boundaries and escaping, so no SQL escape buffer is allocated.
+		pSotvs->extraDatas = val;
+		memset(pSotvs->sqlval, 0, sizeof(pSotvs->sqlval));
 		pSotvs->sqlkey = db_item_name();
 		context.items.push_back(KBEShared_ptr<mongodb::DBContext::DB_ITEM_DATA>(pSotvs));
 
@@ -1938,7 +1811,8 @@ namespace KBEngine {
 		bson_iter_t iter;
 		if (!bson_iter_init_find(&iter, doc, db_item_name()) || !BSON_ITER_HOLDS_UTF8(&iter))
 		{
-			//如果没有找到数据，需要做兼容性处理
+			// 旧文档缺少字符串字段时使用实体定义默认值。
+			// Use the entity-definition default when an old document lacks this string field.
 			(*s) << defaultValue_;
 			return;
 		}
@@ -1961,22 +1835,12 @@ namespace KBEngine {
 		std::string val;
 		s->readBlob(val);
 
-		char* tbuf = new char[val.size() * 2 + 1];
-		memset(tbuf, 0, val.size() * 2 + 1);
-
-		//mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(),
-		//	tbuf, val.c_str(), val.size());
-
-		pSotvs->extraDatas = "\"";
-		pSotvs->extraDatas += tbuf;
-		pSotvs->extraDatas += "\"";
-		SAFE_RELEASE_ARRAY(tbuf);
-
-		memset(pSotvs, 0, sizeof(pSotvs->sqlval));
+		pSotvs->extraDatas = val;
+		memset(pSotvs->sqlval, 0, sizeof(pSotvs->sqlval));
 		pSotvs->sqlkey = db_item_name();
 		context.items.push_back(KBEShared_ptr<mongodb::DBContext::DB_ITEM_DATA>(pSotvs));
 
-		bson_append_utf8(doc, pSotvs->sqlkey, (int)strlen(pSotvs->sqlkey), val.c_str(), static_cast<int>(val.length())); 
+		bson_append_utf8(doc, pSotvs->sqlkey, (int)strlen(pSotvs->sqlkey), val.c_str(), static_cast<int>(val.length()));
 	}
 
 	void EntityTableItemMongodb_UNICODE::getReadSqlItem(mongodb::DBContext& context)
@@ -1993,7 +1857,8 @@ namespace KBEngine {
 		bson_iter_t iter;
 		if (!bson_iter_init_find(&iter, doc, db_item_name()) || !BSON_ITER_HOLDS_UTF8(&iter))
 		{
-			//如果没有找到数据，需要做兼容性处理
+			// 旧文档缺少字符串字段时按当前实体定义回填默认值。
+			// Fill the current entity-definition default when an old document lacks this string field.
 			(*s).appendBlob(defaultValue_.data(), static_cast<ArraySize>(defaultValue_.size()));
 			return;
 		}
@@ -2015,22 +1880,13 @@ namespace KBEngine {
 		std::string val;
 		s->readBlob(val);
 
-		char* tbuf = new char[val.size() * 2 + 1];
-		memset(tbuf, 0, val.size() * 2 + 1);
-
-		//mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(),
-		//	tbuf, val.data(), val.size());
-
-		pSotvs->extraDatas = "\"";
-		pSotvs->extraDatas += tbuf;
-		pSotvs->extraDatas += "\"";
-		SAFE_RELEASE_ARRAY(tbuf);
-
-		memset(pSotvs, 0, sizeof(pSotvs->sqlval));
+		pSotvs->extraDatas = val;
+		memset(pSotvs->sqlval, 0, sizeof(pSotvs->sqlval));
 		pSotvs->sqlkey = db_item_name();
 		context.items.push_back(KBEShared_ptr<mongodb::DBContext::DB_ITEM_DATA>(pSotvs));
 
-		bson_append_utf8(doc, pSotvs->sqlkey, (int)strlen(pSotvs->sqlkey), val.c_str(), static_cast<int>(val.length()));
+		BSON_APPEND_BINARY(doc, pSotvs->sqlkey, BSON_SUBTYPE_BINARY,
+			reinterpret_cast<const uint8_t*>(val.data()), static_cast<uint32_t>(val.size()));
 	}
 
 	void EntityTableItemMongodb_BLOB::getReadSqlItem(mongodb::DBContext& context)
@@ -2044,17 +1900,35 @@ namespace KBEngine {
 	void EntityTableItemMongodb_BLOB::addToStream(MemoryStream* s, mongodb::DBContext& context, DBID resultDBID, const bson_t* doc)
 	{
 		bson_iter_t iter;
-		if (!bson_iter_init_find(&iter, doc, db_item_name()) || !BSON_ITER_HOLDS_UTF8(&iter))
+		if (!bson_iter_init_find(&iter, doc, db_item_name()))
 		{
-			//如果没有找到数据，需要做兼容性处理
+			// 旧文档缺少二进制字段时按当前实体定义回填默认值。
+			// Fill the current entity-definition default when an old document lacks this binary field.
 			(*s).appendBlob(defaultValue_.data(), static_cast<ArraySize>(defaultValue_.size()));
 			return;
 		}
 
-		uint32_t len = 0;
-		const char* value = bson_iter_utf8(&iter, &len);
-		std::string datas(value, len);
-		(*s).appendBlob(datas.data(), static_cast<ArraySize>(datas.size()));
+		if (BSON_ITER_HOLDS_BINARY(&iter))
+		{
+			bson_subtype_t subtype;
+			uint32_t len = 0;
+			const uint8_t* value = NULL;
+			bson_iter_binary(&iter, &subtype, &len, &value);
+			(*s).appendBlob(reinterpret_cast<const char*>(value), static_cast<ArraySize>(len));
+			return;
+		}
+
+		// 兼容迁移前被错误编码为 BSON UTF-8 的 BLOB 文档，下一次实体写回时自动转为 Binary。
+		// Accept legacy BLOB values incorrectly encoded as BSON UTF-8; the next entity write converts them to Binary.
+		if (BSON_ITER_HOLDS_UTF8(&iter))
+		{
+			uint32_t len = 0;
+			const char* value = bson_iter_utf8(&iter, &len);
+			(*s).appendBlob(value, static_cast<ArraySize>(len));
+			return;
+		}
+
+		(*s).appendBlob(defaultValue_.data(), static_cast<ArraySize>(defaultValue_.size()));
 
 	}
 
@@ -2069,18 +1943,8 @@ namespace KBEngine {
 		std::string val;
 		s->readBlob(val);
 
-		char* tbuf = new char[val.size() * 2 + 1];
-		memset(tbuf, 0, val.size() * 2 + 1);
-
-		//mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(),
-		//	tbuf, val.c_str(), val.size());
-
-		pSotvs->extraDatas = "\"";
-		pSotvs->extraDatas += tbuf;
-		pSotvs->extraDatas += "\"";
-		SAFE_RELEASE_ARRAY(tbuf);
-
-		memset(pSotvs, 0, sizeof(pSotvs->sqlval));
+		pSotvs->extraDatas = val;
+		memset(pSotvs->sqlval, 0, sizeof(pSotvs->sqlval));
 		pSotvs->sqlkey = db_item_name();
 		context.items.push_back(KBEShared_ptr<mongodb::DBContext::DB_ITEM_DATA>(pSotvs));
 
@@ -2100,7 +1964,8 @@ namespace KBEngine {
 		bson_iter_t iter;
 		if (!bson_iter_init_find(&iter, doc, db_item_name()) || !BSON_ITER_HOLDS_BINARY(&iter))
 		{
-			//如果没有找到数据，需要做兼容性处理
+			// 旧文档缺少二进制字段时按当前实体定义回填默认值。
+			// Fill the current entity-definition default when an old document lacks this binary field.
 			(*s).appendBlob(defaultValue_.data(), static_cast<ArraySize>(defaultValue_.size()));
 			return;
 		}

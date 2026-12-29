@@ -1,15 +1,29 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "kbcmd.h"
 #include "client_sdk.h"
-#include "client_sdk_unity.h"	
-#include "client_sdk_ue4.h"
-#include "client_sdk_ue5.h"
+#include "client_sdk_csharp.h"
 #include "client_sdk_cxx.h"
 #include "client_sdk_typescript.h"
-#include "client_sdk_csharp.h"
 #include "client_sdk_gdscript.h"
-#include "client_sdk_plugin.h"
 #include "entitydef/entitydef.h"
 #include "entitydef/scriptdef_module.h"
 #include "entitydef/property.h"
@@ -17,6 +31,7 @@
 #include "entitydef/datatypes.h"
 #include "entitydef/datatype.h"
 #include "resmgr/resmgr.h"
+#include "resmgr/plugins/plugin_manager.h"
 #include "server/common.h"
 #include "server/serverconfig.h"
 #include "common/kbeversion.h"
@@ -28,7 +43,26 @@
 #include "dbmgr/dbmgr_interface.h"
 #include "loginapp/loginapp_interface.h"
 
-namespace KBEngine {	
+#include <limits>
+
+namespace KBEngine {
+
+namespace
+{
+
+// 错误码在线上协议中固定为 uint16，必须在放入容器前校验，避免 map 键先截断后掩盖非法配置。
+// Error IDs are uint16 on the wire, so validate before insertion to prevent a narrowed map key from hiding invalid configuration.
+bool validateServerErrorID(int errorID, const char* resourceName)
+{
+	if (errorID >= 0 && errorID <= std::numeric_limits<uint16>::max())
+		return true;
+
+	ERROR_MSG(fmt::format("ClientSDK::writeServerErrorDescrsModule: errorID({}) in {} is outside uint16 range!\n",
+		errorID, resourceName));
+	return false;
+}
+
+}
 
 //-------------------------------------------------------------------------------------
 ClientSDK::ClientSDK():
@@ -55,37 +89,21 @@ ClientSDK* ClientSDK::createClientSDK(const std::string& type)
 	std::string lowerType = type;
 	std::transform(lowerType.begin(), lowerType.end(), lowerType.begin(), tolower);
 
-	if (lowerType == "unity")
+	if (lowerType == "csharp")
 	{
-		return new ClientSDKUnity();
+		return new ClientSDKCSharp();
 	}
-	else if (lowerType == "ue4")
+	else if (lowerType == "cxx")
 	{
-		return new ClientSDKUE4();
-	}
-	else if (lowerType == "ue5")
-	{
-		return new ClientSDKUE5();
-	}
-	else if (lowerType == "plugin")
-	{
-		return new ClientSDKPlugin();
+		return new ClientSDKCXX();
 	}
 	else if (lowerType == "typescript")
 	{
 		return new ClientSDKTypeScript();
 	}
-	else if (lowerType == "csharp")
-	{
-		return new ClientSDKCSharp();
-	}
 	else if (lowerType == "gdscript" || lowerType == "godot")
 	{
 		return new ClientSDKGDScript();
-	}
-	else if (lowerType == "cxx")
-	{
-		return new ClientSDKCXX();
 	}
 
 	return NULL;
@@ -105,7 +123,7 @@ void ClientSDK::onCreateEntityModuleFileName(const std::string& moduleName)
 }
 
 //-------------------------------------------------------------------------------------
-bool ClientSDK::saveFile(bool overwrite)
+bool ClientSDK::saveFile()
 {
 	bool done = false;
 
@@ -208,6 +226,23 @@ bool ClientSDK::create(const std::string& path)
 	if (basepath_[basepath_.size() - 1] != '\\' && basepath_[basepath_.size() - 1] != '/')
 		basepath_ += "/";
 
+	// SDK 生成前确认所有插件实体已经进入统一协议表，防止输出缺少插件模块的半成品。
+	// Verify that every plugin entity is present in the unified protocol table before generation, preventing incomplete SDK output.
+	if (!PluginManager::instance().initialize())
+		return false;
+
+	const std::vector<PluginEntityDescriptor>& pluginEntities = PluginManager::instance().entities();
+	for (std::vector<PluginEntityDescriptor>::const_iterator pluginIter = pluginEntities.begin();
+		pluginIter != pluginEntities.end(); ++pluginIter)
+	{
+		if (EntityDef::findScriptModule(pluginIter->name.c_str()) == NULL)
+		{
+			ERROR_MSG(fmt::format("ClientSDK::create(): plugin entity [{}] is missing from EntityDef protocol table.\n",
+				pluginIter->name));
+			return false;
+		}
+	}
+
 	currHeaderPath_ = currSourcePath_ = basepath_;
 
 	std::string findpath = "sdk_templates/client/" + name();
@@ -280,7 +315,7 @@ bool ClientSDK::copyPluginsSourceToPath(const std::string& path)
 	wpath = strutil::char2wchar(basepath_.c_str());
 	std::wstring destPath = wpath;
 	free(wpath);
-	
+
 	std::vector<std::wstring> results;
 	if (!Resmgr::getSingleton().listPathRes(sourcePath, L"*", results))
 		return false;
@@ -349,7 +384,7 @@ bool ClientSDK::copyPluginsSourceToPath(const std::string& path)
 		strutil::kbe_replace(filebody, "@{KBE_VERSION}", KBEVersion::versionString());
 		strutil::kbe_replace(filebody, "@{KBE_SCRIPT_VERSION}", KBEVersion::scriptVersionString());
 		strutil::kbe_replace(filebody, "@{KBE_SERVER_PROTO_MD5}", Network::MessageHandlers::getDigestStr());
-		strutil::kbe_replace(filebody, "@{KBE_SERVER_ENTITYDEF_MD5}", EntityDef::md5().getDigestStr());
+		strutil::kbe_replace(filebody, "@{KBE_SERVER_ENTITYDEF_MD5}", EntityDef::clientMd5().getDigestStr());
 		strutil::kbe_replace(filebody, "@{KBE_USE_ALIAS_ENTITYID}", g_kbeSrvConfig.getCellApp().aliasEntityID ? "true" : "false");
 		strutil::kbe_replace(filebody, "@{KBE_UPDATEHZ}", fmt::format("{}", g_kbeSrvConfig.gameUpdateHertz()));
 		strutil::kbe_replace(filebody, "@{KBE_LOGIN_PORT}", fmt::format("{}", g_kbeSrvConfig.getLoginApp().externalTcpPorts_min));
@@ -366,7 +401,7 @@ bool ClientSDK::copyPluginsSourceToPath(const std::string& path)
 //-------------------------------------------------------------------------------------
 bool ClientSDK::writeServerErrorDescrsModule()
 {
-	std::map<uint16, std::pair< std::string, std::string> > errsDescrs;
+	std::map<int, std::pair< std::string, std::string> > errsDescrs;
 
 	{
 		TiXmlNode *rootNode = NULL;
@@ -387,7 +422,12 @@ bool ClientSDK::writeServerErrorDescrsModule()
 			{
 				TiXmlNode* node = xml->enterNode(rootNode->FirstChild(), "id");
 				TiXmlNode* node1 = xml->enterNode(rootNode->FirstChild(), "descr");
-				errsDescrs[xml->getValInt(node)] = std::make_pair< std::string, std::string>(xml->getKey(rootNode), xml->getVal(node1));
+				const int errorID = xml->getValInt(node);
+
+				if (!validateServerErrorID(errorID, "server_errors_defaults.xml"))
+					return false;
+
+				errsDescrs[errorID] = std::make_pair< std::string, std::string>(xml->getKey(rootNode), xml->getVal(node1));
 			}
 			XML_FOR_END(rootNode);
 		}
@@ -412,7 +452,12 @@ bool ClientSDK::writeServerErrorDescrsModule()
 					{
 						TiXmlNode* node = xml->enterNode(rootNode->FirstChild(), "id");
 						TiXmlNode* node1 = xml->enterNode(rootNode->FirstChild(), "descr");
-						errsDescrs[xml->getValInt(node)] = std::make_pair< std::string, std::string>(xml->getKey(rootNode), xml->getVal(node1));
+						const int errorID = xml->getValInt(node);
+
+						if (!validateServerErrorID(errorID, "server_errors.xml"))
+							return false;
+
+						errsDescrs[errorID] = std::make_pair< std::string, std::string>(xml->getKey(rootNode), xml->getVal(node1));
 					}
 					XML_FOR_END(rootNode);
 				}
@@ -431,7 +476,7 @@ bool ClientSDK::writeServerErrorDescrsModule()
 	if (!writeServerErrorDescrsModuleBegin())
 		return false;
 
-	std::map<uint16, std::pair< std::string, std::string> >::iterator iter = errsDescrs.begin();
+	std::map<int, std::pair< std::string, std::string> >::iterator iter = errsDescrs.begin();
 
 	for (; iter != errsDescrs.end(); ++iter)
 	{
@@ -1402,7 +1447,6 @@ bool ClientSDK::writeTypes()
 	if (!writeTypesEnd())
 		return false; 
 
-
 	return saveFile();
 }
 
@@ -1473,6 +1517,8 @@ bool ClientSDK::writeEntityPropertys(ScriptDefModule* pEntityScriptDefModule,
 	{
 		PropertyDescription* pPropertyDescription = propIter->second;
 
+		// 组件描述携带目标脚本模块，具体语言生成器必须据此生成组件类成员。
+		// A component descriptor carries its target script module, which the language generator needs to emit the component class member.
 		if (pPropertyDescription->getDataType()->type() == DATA_TYPE_ENTITY_COMPONENT)
 		{
 			if (!writeEntityPropertyComponent(pEntityScriptDefModule, pCurrScriptDefModule, pPropertyDescription))

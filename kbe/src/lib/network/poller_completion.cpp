@@ -16,6 +16,7 @@ namespace
 {
 const size_t COMPLETION_TCP_SEND_BACKLOG_BYTES = 1024 * 1024;
 const size_t COMPLETION_UDP_SEND_BACKLOG_BYTES = 4 * 1024 * 1024;
+const size_t COMPLETION_UDP_DESTINATION_BACKLOG_BYTES = 128 * 1024;
 const size_t COMPLETION_TCP_RECV_BACKLOG_BYTES = 1024 * 1024;
 const size_t COMPLETION_UDP_RECV_BACKLOG_BYTES = 4 * 1024 * 1024;
 // accept 队列也必须有界。登录风暴下 listener 可能比 NetworkInterface 注册 Channel 更快，
@@ -39,11 +40,14 @@ CompletionPoller::SocketState::SocketState(KBESOCKET socketArg) :
 	tcpReadTerminated(false),
 	generation(0),
 	pPendingReadContext(NULL),
+	pendingReadContexts(),
 	pPendingWriteContext(NULL),
+	pendingTcpWriteBytes(0),
+	lastTcpSendProgressTime(0),
 	pendingTcpSends(),
-	pendingTcpSendBytes(0),
 	pendingUdpSends(),
 	pendingUdpSendBytes(0),
+	pendingUdpSendBudget(),
 	pendingTcpReceiveBytes(0),
 	pendingUdpReceiveBytes(0)
 #if KBE_PLATFORM == PLATFORM_WIN32
@@ -59,7 +63,30 @@ CompletionPoller::CompletionPoller() :
 	socketStates_(),
 	acceptedSockets_(),
 	tcpReceived_(),
-	udpReceived_()
+	udpReceived_(),
+	rearmQueue_(),
+	rearmAttemptCount_(0),
+	rearmRetryCount_(0),
+	tcpSendOwnershipTransferCount_(0),
+	tcpSendBatchCopyCount_(0),
+	tcpSendBatchCopiedBytes_(0),
+	tcpSendInlineCompletionCount_(0),
+	tcpSendBacklogPeakBytes_(0),
+	tcpSendBackpressureCount_(0),
+	tcpSendOversizedRejectCount_(0),
+	tcpPartialSendCount_(0),
+	receiveOwnershipTransferCount_(0),
+	receiveOwnershipTransferredBytes_(0),
+	udpSendBacklogPeakBytes_(0),
+	udpSendBackpressureCount_(0),
+	completionProcessRounds_(0),
+	completionProcessedCount_(0),
+	completionLastBatchCount_(0),
+	completionMaxBatchCount_(0),
+	completionBudgetExhaustionCount_(0),
+	completionConsecutiveBudgetExhaustions_(0),
+	completionMaxConsecutiveBudgetExhaustions_(0),
+	completionTimeBudgetExhaustionCount_(0)
 {
 }
 
@@ -80,7 +107,7 @@ bool CompletionPoller::supportsCompletion() const
 }
 
 //-------------------------------------------------------------------------------------
-bool CompletionPoller::takeAcceptedSocket(int fd, KBESOCKET& acceptedSocket)
+bool CompletionPoller::takeAcceptedSocket(KBESOCKET fd, KBESOCKET& acceptedSocket)
 {
 	// accept completion 由 poller 放入队列，listener 只负责消费。
 	auto iter = acceptedSockets_.find(fd);
@@ -104,7 +131,7 @@ bool CompletionPoller::takeAcceptedSocket(int fd, KBESOCKET& acceptedSocket)
 }
 
 //-------------------------------------------------------------------------------------
-bool CompletionPoller::takeTcpReceivedData(int fd, std::vector<char>& data, bool& disconnected, int& errorCode)
+bool CompletionPoller::takeTcpReceivedData(KBESOCKET fd, std::vector<char>& data, bool& disconnected, int& errorCode)
 {
 	// TCP completion 队列保持到达顺序，PacketReceiver 按旧解析逻辑消费。
 	auto iter = tcpReceived_.find(fd);
@@ -119,10 +146,10 @@ bool CompletionPoller::takeTcpReceivedData(int fd, std::vector<char>& data, bool
 	{
 		// pendingTcpReceiveBytes 只统计真实 payload 字节。
 		// 空的断开/错误 completion 不会改变 bytes，但仍会被 tcpReceivedItemCount 追踪。
-		stateIter->second->pendingTcpReceiveBytes -= item.data.size();
+		stateIter->second->pendingTcpReceiveBytes -= item.payload.size();
 	}
 
-	data.swap(item.data);
+	data.swap(item.payload);
 	disconnected = item.disconnected;
 	errorCode = item.errorCode;
 	iter->second.pop_front();
@@ -137,7 +164,7 @@ bool CompletionPoller::takeTcpReceivedData(int fd, std::vector<char>& data, bool
 }
 
 //-------------------------------------------------------------------------------------
-bool CompletionPoller::takeUdpReceivedData(int fd, std::vector<char>& data, Address& srcAddr, int& errorCode)
+bool CompletionPoller::takeUdpReceivedData(KBESOCKET fd, std::vector<char>& data, Address& srcAddr, int& errorCode)
 {
 	// UDP completion 队列按 datagram 粒度保存来源地址和数据。
 	auto iter = udpReceived_.find(fd);
@@ -151,10 +178,10 @@ bool CompletionPoller::takeUdpReceivedData(int fd, std::vector<char>& data, Addr
 	if (stateIter != socketStates_.end())
 	{
 		// UDP 按 datagram 入队，bytes 用于限制总体缓存，item 数用于限制小包风暴。
-		stateIter->second->pendingUdpReceiveBytes -= item.data.size();
+		stateIter->second->pendingUdpReceiveBytes -= item.payload.size();
 	}
 
-	data.swap(item.data);
+	data.swap(item.payload);
 	srcAddr = item.srcAddr;
 	errorCode = item.errorCode;
 	iter->second.pop_front();
@@ -169,12 +196,34 @@ bool CompletionPoller::takeUdpReceivedData(int fd, std::vector<char>& data, Addr
 }
 
 //-------------------------------------------------------------------------------------
-bool CompletionPoller::queueTcpSend(int fd, const void* data, int len)
+bool CompletionPoller::queueTcpSend(KBESOCKET fd, const void* data, int len, size_t maxPendingBytes)
 {
 	// 上层交来的 TCP 数据只入队，真正发送由具体 poller arm/write 完成。
+	// The upper layer only queues TCP data here; the concrete poller performs the actual arm/write.
 	if (len <= 0)
 	{
 		return true;
+	}
+
+	// 仅在首次建立状态时验证 socket，既能拦住注销后仍使用的已关闭 fd，又避免每个包调用 getsockopt。
+	// Validate only when creating state so a closed fd reused after deregistration is rejected without a getsockopt call per packet.
+	if (socketStates_.find(fd) == socketStates_.end())
+	{
+		SocketKind detectedKind = SOCKET_KIND_UNKNOWN;
+		if (!tryDetermineSocketKind(static_cast<KBESOCKET>(fd), detectedKind))
+		{
+			return false;
+		}
+
+		if (detectedKind != SOCKET_KIND_TCP)
+		{
+#if KBE_PLATFORM == PLATFORM_WIN32
+			WSASetLastError(WSAESOCKTNOSUPPORT);
+#else
+			errno = EPROTOTYPE;
+#endif
+			return false;
+		}
 	}
 
 	SocketState& state = socketStateForFd(fd);
@@ -183,24 +232,37 @@ bool CompletionPoller::queueTcpSend(int fd, const void* data, int len)
 		state.kind = SOCKET_KIND_TCP;
 	}
 
-	if (state.pendingTcpSendBytes + static_cast<size_t>(len) > COMPLETION_TCP_SEND_BACKLOG_BYTES)
+	const size_t backlogLimit = maxPendingBytes > 0 ? maxPendingBytes : COMPLETION_TCP_SEND_BACKLOG_BYTES;
+	const CompletionTcpSendQueue::PushResult result = state.pendingTcpSends.pushResult(
+		data, static_cast<size_t>(len), backlogLimit);
+	if (result != CompletionTcpSendQueue::PUSH_ACCEPTED)
 	{
+		if (result == CompletionTcpSendQueue::PUSH_BACKPRESSURED)
+		{
+			++tcpSendBackpressureCount_;
+		}
+		else if (result == CompletionTcpSendQueue::PUSH_OVERSIZED)
+		{
+			++tcpSendOversizedRejectCount_;
+		}
 #if KBE_PLATFORM == PLATFORM_WIN32
-		WSASetLastError(WSAEWOULDBLOCK);
+		WSASetLastError(result == CompletionTcpSendQueue::PUSH_INVALID ? WSAEINVAL :
+			(result == CompletionTcpSendQueue::PUSH_OVERSIZED ? WSAEMSGSIZE : WSAEWOULDBLOCK));
 #else
-		errno = EAGAIN;
+		errno = result == CompletionTcpSendQueue::PUSH_INVALID ? EINVAL :
+			(result == CompletionTcpSendQueue::PUSH_OVERSIZED ? EMSGSIZE : EAGAIN);
 #endif
 		return false;
 	}
 
-	std::vector<char> sendData(static_cast<const char*>(data), static_cast<const char*>(data) + len);
-	state.pendingTcpSendBytes += sendData.size();
-	state.pendingTcpSends.push_back(std::move(sendData));
+	tcpSendBacklogPeakBytes_ = std::max<uint64>(tcpSendBacklogPeakBytes_,
+		static_cast<uint64>(state.pendingTcpSends.pendingBytes() + state.pendingTcpWriteBytes));
+
 	return true;
 }
 
 //-------------------------------------------------------------------------------------
-bool CompletionPoller::queueUdpSend(int fd, const void* data, int len, const Address& dstAddr)
+bool CompletionPoller::queueUdpSend(KBESOCKET fd, const void* data, int len, const Address& dstAddr)
 {
 	// UDP 数据同样入队，具体 poller 保证按队列顺序投递 sendto。
 	if (len <= 0)
@@ -213,8 +275,14 @@ bool CompletionPoller::queueUdpSend(int fd, const void* data, int len, const Add
 
 	PendingUdpSend pending;
 	pending.data.assign(static_cast<const char*>(data), static_cast<const char*>(data) + len);
+	memset(&pending.dstAddr, 0, sizeof(pending.dstAddr));
+	pending.dstAddr.sin_family = AF_INET;
+	pending.dstAddr.sin_addr.s_addr = dstAddr.ip;
+	pending.dstAddr.sin_port = dstAddr.port;
+	const uint64 destination = udpDestinationKey(pending.dstAddr);
 	if (state.pendingUdpSendBytes + pending.data.size() > COMPLETION_UDP_SEND_BACKLOG_BYTES)
 	{
+		++udpSendBackpressureCount_;
 #if KBE_PLATFORM == PLATFORM_WIN32
 		WSASetLastError(WSAEWOULDBLOCK);
 #else
@@ -222,18 +290,26 @@ bool CompletionPoller::queueUdpSend(int fd, const void* data, int len, const Add
 #endif
 		return false;
 	}
-
-	memset(&pending.dstAddr, 0, sizeof(pending.dstAddr));
-	pending.dstAddr.sin_family = AF_INET;
-	pending.dstAddr.sin_addr.s_addr = dstAddr.ip;
-	pending.dstAddr.sin_port = dstAddr.port;
+	if (!state.pendingUdpSendBudget.tryReserve(destination, pending.data.size(), COMPLETION_UDP_DESTINATION_BACKLOG_BYTES))
+	{
+		++udpSendBackpressureCount_;
+#if KBE_PLATFORM == PLATFORM_WIN32
+		WSASetLastError(WSAEWOULDBLOCK);
+#else
+		errno = EAGAIN;
+#endif
+		return false;
+	}
 	state.pendingUdpSendBytes += pending.data.size();
 	state.pendingUdpSends.push_back(std::move(pending));
+	// 峰值在入队热路径只比较当前 socket，避免每个数据报扫描全部 fd；UDP listener 的 KCP Channel 本就共享该 socket。
+	// Compare only the current socket on the enqueue hot path to avoid scanning every fd per datagram; listener KCP Channels already share that socket.
+	udpSendBacklogPeakBytes_ = std::max<uint64>(udpSendBacklogPeakBytes_, static_cast<uint64>(state.pendingUdpSendBytes));
 	return true;
 }
 
 //-------------------------------------------------------------------------------------
-bool CompletionPoller::hasPendingSend(int fd) const
+bool CompletionPoller::hasPendingSend(KBESOCKET fd) const
 {
 	// writeArmed 表示内核或 adapter 已经持有一次发送请求。
 	auto iter = socketStates_.find(fd);
@@ -244,22 +320,158 @@ bool CompletionPoller::hasPendingSend(int fd) const
 
 	const SocketState& state = *iter->second;
 	return state.writeArmed || state.pPendingWriteContext != NULL || !state.pendingTcpSends.empty() ||
-		state.pendingTcpSendBytes > 0 || !state.pendingUdpSends.empty() || state.pendingUdpSendBytes > 0;
+		state.pendingTcpSends.pendingBytes() > 0 || !state.pendingUdpSends.empty() || state.pendingUdpSendBytes > 0;
 }
 
 //-------------------------------------------------------------------------------------
-CompletionPoller::SocketState& CompletionPoller::socketStateForFd(int fd)
+uint64 CompletionPoller::tcpSendPendingBytes(KBESOCKET fd) const
+{
+	SocketStates::const_iterator iter = socketStates_.find(fd);
+	if (iter == socketStates_.end())
+		return 0;
+
+	return static_cast<uint64>(iter->second->pendingTcpSends.pendingBytes() +
+		iter->second->pendingTcpWriteBytes);
+}
+
+//-------------------------------------------------------------------------------------
+uint64 CompletionPoller::tcpSendLastProgressTime(KBESOCKET fd) const
+{
+	SocketStates::const_iterator iter = socketStates_.find(fd);
+	return iter != socketStates_.end() ? iter->second->lastTcpSendProgressTime : 0;
+}
+
+//-------------------------------------------------------------------------------------
+uint32 CompletionPoller::pendingRearmCount() const
+{
+	return static_cast<uint32>(rearmQueue_.size());
+}
+
+//-------------------------------------------------------------------------------------
+uint64 CompletionPoller::rearmAttemptCount() const
+{
+	return rearmAttemptCount_;
+}
+
+//-------------------------------------------------------------------------------------
+uint64 CompletionPoller::rearmRetryCount() const
+{
+	return rearmRetryCount_;
+}
+
+//-------------------------------------------------------------------------------------
+uint64 CompletionPoller::tcpSendOwnershipTransferCount() const { return tcpSendOwnershipTransferCount_; }
+uint64 CompletionPoller::tcpSendBatchCopyCount() const { return tcpSendBatchCopyCount_; }
+uint64 CompletionPoller::tcpSendBatchCopiedBytes() const { return tcpSendBatchCopiedBytes_; }
+uint64 CompletionPoller::tcpSendInlineCompletionCount() const { return tcpSendInlineCompletionCount_; }
+uint64 CompletionPoller::tcpSendBacklogBytes() const
+{
+	uint64 bytes = 0;
+	for (SocketStates::const_iterator iter = socketStates_.begin(); iter != socketStates_.end(); ++iter)
+	{
+		bytes += static_cast<uint64>(iter->second->pendingTcpSends.pendingBytes() +
+			iter->second->pendingTcpWriteBytes);
+	}
+	return bytes;
+}
+uint64 CompletionPoller::tcpSendBacklogPeakBytes() const { return tcpSendBacklogPeakBytes_; }
+uint64 CompletionPoller::tcpSendBackpressureCount() const { return tcpSendBackpressureCount_; }
+uint64 CompletionPoller::tcpSendOversizedRejectCount() const { return tcpSendOversizedRejectCount_; }
+uint64 CompletionPoller::tcpPartialSendCount() const { return tcpPartialSendCount_; }
+uint64 CompletionPoller::receiveOwnershipTransferCount() const { return receiveOwnershipTransferCount_; }
+uint64 CompletionPoller::receiveOwnershipTransferredBytes() const { return receiveOwnershipTransferredBytes_; }
+uint64 CompletionPoller::udpSendBacklogBytes() const
+{
+	uint64 bytes = 0;
+	for (SocketStates::const_iterator iter = socketStates_.begin(); iter != socketStates_.end(); ++iter)
+	{
+		bytes += static_cast<uint64>(iter->second->pendingUdpSendBytes);
+	}
+	return bytes;
+}
+uint64 CompletionPoller::udpSendBacklogPeakBytes() const { return udpSendBacklogPeakBytes_; }
+uint64 CompletionPoller::udpSendBackpressureCount() const { return udpSendBackpressureCount_; }
+uint64 CompletionPoller::completionProcessRounds() const { return completionProcessRounds_; }
+uint64 CompletionPoller::completionProcessedCount() const { return completionProcessedCount_; }
+uint64 CompletionPoller::completionLastBatchCount() const { return completionLastBatchCount_; }
+uint64 CompletionPoller::completionMaxBatchCount() const { return completionMaxBatchCount_; }
+uint64 CompletionPoller::completionBudgetExhaustionCount() const { return completionBudgetExhaustionCount_; }
+uint64 CompletionPoller::completionConsecutiveBudgetExhaustions() const { return completionConsecutiveBudgetExhaustions_; }
+uint64 CompletionPoller::completionMaxConsecutiveBudgetExhaustions() const { return completionMaxConsecutiveBudgetExhaustions_; }
+uint64 CompletionPoller::completionTimeBudgetExhaustionCount() const { return completionTimeBudgetExhaustionCount_; }
+
+//-------------------------------------------------------------------------------------
+void CompletionPoller::recordCompletionBatch(uint32 processedCount, bool countBudgetExhausted,
+	bool timeBudgetExhausted)
+{
+	++completionProcessRounds_;
+	completionProcessedCount_ += processedCount;
+	completionLastBatchCount_ = processedCount;
+	completionMaxBatchCount_ = std::max<uint64>(completionMaxBatchCount_, processedCount);
+	if (timeBudgetExhausted)
+		++completionTimeBudgetExhaustionCount_;
+	if (countBudgetExhausted || timeBudgetExhausted)
+	{
+		++completionBudgetExhaustionCount_;
+		++completionConsecutiveBudgetExhaustions_;
+		completionMaxConsecutiveBudgetExhaustions_ = std::max(completionMaxConsecutiveBudgetExhaustions_,
+			completionConsecutiveBudgetExhaustions_);
+	}
+	else
+	{
+		completionConsecutiveBudgetExhaustions_ = 0;
+	}
+}
+
+//-------------------------------------------------------------------------------------
+void CompletionPoller::requestRearm(KBESOCKET fd, uint8 flags)
+{
+	rearmQueue_.request(fd, flags);
+}
+
+//-------------------------------------------------------------------------------------
+void CompletionPoller::cancelRearm(KBESOCKET fd, uint8 flags)
+{
+	rearmQueue_.cancel(fd, flags);
+}
+
+//-------------------------------------------------------------------------------------
+bool CompletionPoller::takeRearmRequest(KBESOCKET& fd, uint8& flags)
+{
+	return rearmQueue_.take(fd, flags);
+}
+
+//-------------------------------------------------------------------------------------
+size_t CompletionPoller::rearmBatchSize() const
+{
+	// 调用方只处理本轮开始时存在的请求；本轮失败重新入队后必须等下一轮，避免忙循环。
+	// Process only requests present at the start of this round; failed submissions wait for the next round to prevent a busy loop.
+	return rearmQueue_.size();
+}
+
+//-------------------------------------------------------------------------------------
+void CompletionPoller::recordRearmAttempt(bool retryRequired)
+{
+	++rearmAttemptCount_;
+	if (retryRequired)
+	{
+		++rearmRetryCount_;
+	}
+}
+
+//-------------------------------------------------------------------------------------
+CompletionPoller::SocketState& CompletionPoller::socketStateForFd(KBESOCKET fd)
 {
 	// fd 可能先由发送路径创建状态，也可能由读注册创建状态。
 	auto iter = socketStates_.find(fd);
 	if (iter == socketStates_.end())
 	{
-		SocketStatePtr state(new SocketState(static_cast<KBESOCKET>(fd)));
+		SocketStatePtr state(new SocketState(fd));
 		iter = socketStates_.insert(std::make_pair(fd, std::move(state))).first;
 	}
 
 	SocketState& state = *iter->second;
-	state.socket = static_cast<KBESOCKET>(fd);
+	state.socket = fd;
 	return state;
 }
 
@@ -308,7 +520,7 @@ bool CompletionPoller::tryDetermineSocketKind(KBESOCKET socket, SocketKind& kind
 }
 
 //-------------------------------------------------------------------------------------
-bool CompletionPoller::pushAcceptedSocket(int fd, KBESOCKET acceptedSocket)
+bool CompletionPoller::pushAcceptedSocket(KBESOCKET fd, KBESOCKET acceptedSocket)
 {
 	// accept socket 必须等 listener 消费后才会被包装成 EndPoint。
 	if (!canQueueAcceptedSocket(fd))
@@ -326,7 +538,7 @@ bool CompletionPoller::pushAcceptedSocket(int fd, KBESOCKET acceptedSocket)
 }
 
 //-------------------------------------------------------------------------------------
-bool CompletionPoller::pushTcpReceivedData(int fd, std::vector<char>& data, bool disconnected, int errorCode)
+bool CompletionPoller::pushTcpReceivedData(KBESOCKET fd, std::vector<char>& data, bool disconnected, int errorCode)
 {
 	// data 用 swap 转移所有权，避免大包复制。
 	SocketState& state = socketStateForFd(fd);
@@ -365,11 +577,23 @@ bool CompletionPoller::pushTcpReceivedData(int fd, std::vector<char>& data, bool
 	}
 
 	TcpCompletionData item;
-	item.data.swap(data);
+	++receiveOwnershipTransferCount_;
+	receiveOwnershipTransferredBytes_ += data.size();
+	item.payload.swap(data);
 	item.disconnected = disconnected;
 	item.errorCode = errorCode;
 	tcpReceived_[fd].push_back(std::move(item));
 	return true;
+}
+
+void CompletionPoller::reportTcpSendError(KBESOCKET fd, int errorCode)
+{
+	auto* writer = findForWrite(fd);
+	std::vector<char> empty;
+	if (findForRead(fd) != NULL && pushTcpReceivedData(fd, empty, false, errorCode))
+		triggerRead(fd);
+	if (writer != NULL && findForWrite(fd) == writer)
+		triggerWriteError(fd, errorCode);
 }
 
 //-------------------------------------------------------------------------------------
@@ -383,7 +607,7 @@ bool CompletionPoller::isTcpTerminalCompletion(const std::vector<char>& data, bo
 }
 
 //-------------------------------------------------------------------------------------
-bool CompletionPoller::pushUdpReceivedData(int fd, std::vector<char>& data, const sockaddr_in& srcAddr, int errorCode)
+bool CompletionPoller::pushUdpReceivedData(KBESOCKET fd, std::vector<char>& data, const sockaddr_in& srcAddr, int errorCode)
 {
 	// UDP completion 保留源地址，避免上层再调用 recvfrom。
 	SocketState& state = socketStateForFd(fd);
@@ -397,7 +621,9 @@ bool CompletionPoller::pushUdpReceivedData(int fd, std::vector<char>& data, cons
 
 	state.pendingUdpReceiveBytes += data.size();
 	UdpCompletionData item;
-	item.data.swap(data);
+	++receiveOwnershipTransferCount_;
+	receiveOwnershipTransferredBytes_ += data.size();
+	item.payload.swap(data);
 	item.srcAddr.ip = srcAddr.sin_addr.s_addr;
 	item.srcAddr.port = srcAddr.sin_port;
 	item.errorCode = errorCode;
@@ -406,7 +632,7 @@ bool CompletionPoller::pushUdpReceivedData(int fd, std::vector<char>& data, cons
 }
 
 //-------------------------------------------------------------------------------------
-bool CompletionPoller::canQueueTcpReceivedData(int fd, size_t len) const
+bool CompletionPoller::canQueueTcpReceivedData(KBESOCKET fd, size_t len) const
 {
 	// TCP 接收队列必须同时按 bytes 和 item 数有界：
 	// 1) bytes 限制大包/流量 burst；
@@ -425,7 +651,7 @@ bool CompletionPoller::canQueueTcpReceivedData(int fd, size_t len) const
 }
 
 //-------------------------------------------------------------------------------------
-bool CompletionPoller::canQueueUdpReceivedData(int fd, size_t len) const
+bool CompletionPoller::canQueueUdpReceivedData(KBESOCKET fd, size_t len) const
 {
 	// UDP/KCP datagram 天然按包入队，小包数量可能比总 bytes 更早成为问题。
 	// 因此和 TCP 一样使用 bytes + items 双上限。
@@ -448,69 +674,77 @@ void CompletionPoller::clearPendingSends(SocketState& state)
 	// 之前多个后端各自写一遍 clear + 归零，未来一旦新增队列字段很容易漏改；
 	// 这里集中处理，保证 TCP/UDP 两条发送路径的状态始终同步。
 	state.pendingTcpSends.clear();
-	state.pendingTcpSendBytes = 0;
+	state.pendingTcpWriteBytes = 0;
 	state.pendingUdpSends.clear();
 	state.pendingUdpSendBytes = 0;
+	state.pendingUdpSendBudget.clear();
 }
 
 //-------------------------------------------------------------------------------------
-bool CompletionPoller::popTcpSendBatch(SocketState& state, size_t maxBytes, std::vector<char>& batch)
+bool CompletionPoller::popTcpSendBatch(SocketState& state, size_t maxBytes, CompletionTcpSendBuffer& batch, bool& copied)
 {
-	// maxBytes 是一次异步发送允许持有的最大用户态缓冲。
-	// 设上限可以减少 completion 数量，同时避免断线/取消时单个 outstanding buffer 过大。
-	batch.clear();
-	if (maxBytes == 0 || state.pendingTcpSends.empty())
+	// 队列统一处理所有权转移、合批和 offset，三个后端不再各自复制或移动发送尾部。
+	// The queue centralizes ownership transfer, batching, and offsets so the three backends no longer copy or shift send tails independently.
+	if (!state.pendingTcpSends.popBatch(maxBytes, batch, copied))
 	{
 		return false;
 	}
 
-	size_t batchBytes = 0;
-	while (!state.pendingTcpSends.empty() && batchBytes < maxBytes)
+	if (copied)
 	{
-		std::vector<char>& front = state.pendingTcpSends.front();
-		const size_t bytesToAppend = std::min(front.size(), maxBytes - batchBytes);
-		batch.insert(batch.end(), front.begin(), front.begin() + bytesToAppend);
-		batchBytes += bytesToAppend;
-		state.pendingTcpSendBytes -= bytesToAppend;
-
-		if (bytesToAppend == front.size())
-		{
-			state.pendingTcpSends.pop_front();
-		}
-		else
-		{
-			// 只取走队首的一部分时，把未发送的尾部留在队首。
-			// 这一步仍然是 O(n) 移动，但只发生在 batch 边界，且比复制整个队列简单可靠。
-			front.erase(front.begin(), front.begin() + bytesToAppend);
-			break;
-		}
+		++tcpSendBatchCopyCount_;
+		tcpSendBatchCopiedBytes_ += batch.size();
+	}
+	else
+	{
+		++tcpSendOwnershipTransferCount_;
 	}
 
-	return !batch.empty();
+	return true;
 }
 
 //-------------------------------------------------------------------------------------
-void CompletionPoller::pushTcpSendFront(SocketState& state, std::vector<char>& data)
+bool CompletionPoller::pushTcpSendFront(SocketState& state, CompletionTcpSendBuffer& data, size_t consumedBytes)
 {
-	// 部分发送完成后的剩余字节必须回到队首，保证后续数据不会乱序。
-	// 使用 swap/move 语义转移 buffer，避免把可能较大的剩余包再复制一遍。
-	if (data.empty())
-	{
-		return;
-	}
-
-	state.pendingTcpSendBytes += data.size();
-	state.pendingTcpSends.push_front(std::move(data));
+	// 只推进 offset 并转移原 buffer，部分发送不会再分配和复制剩余尾部。
+	// Advance only an offset and transfer the original buffer so partial sends no longer allocate and copy the remaining tail.
+	return state.pendingTcpSends.restore(data, consumedBytes);
 }
 
 //-------------------------------------------------------------------------------------
-bool CompletionPoller::canQueueAcceptedSocket(int fd) const
+uint64 CompletionPoller::udpDestinationKey(const sockaddr_in& address) const
+{
+	return (static_cast<uint64>(address.sin_addr.s_addr) << 16) | static_cast<uint64>(address.sin_port);
+}
+
+//-------------------------------------------------------------------------------------
+void CompletionPoller::dequeueUdpSend(SocketState& state, PendingUdpSend& pending)
+{
+	KBE_ASSERT(!state.pendingUdpSends.empty());
+	pending = std::move(state.pendingUdpSends.front());
+	state.pendingUdpSends.pop_front();
+	state.pendingUdpSendBytes -= pending.data.size();
+	const uint64 destination = udpDestinationKey(pending.dstAddr);
+	state.pendingUdpSendBudget.release(destination, pending.data.size());
+}
+
+//-------------------------------------------------------------------------------------
+void CompletionPoller::restoreUdpSendFront(SocketState& state, PendingUdpSend&& pending)
+{
+	const uint64 destination = udpDestinationKey(pending.dstAddr);
+	state.pendingUdpSendBytes += pending.data.size();
+	state.pendingUdpSendBudget.restore(destination, pending.data.size());
+	state.pendingUdpSends.push_front(std::move(pending));
+}
+
+//-------------------------------------------------------------------------------------
+bool CompletionPoller::canQueueAcceptedSocket(KBESOCKET fd) const
 {
 	return acceptedSocketCount(fd) < COMPLETION_ACCEPT_BACKLOG_ITEMS;
 }
 
 //-------------------------------------------------------------------------------------
-bool CompletionPoller::canArmTcpReceive(int fd) const
+bool CompletionPoller::canArmTcpReceive(KBESOCKET fd) const
 {
 	// 只给 kqueue readiness adapter 使用。
 	// IOCP/io_uring 不用这个水位判断阻止 recv/accept 投递，避免 completion 后端
@@ -519,13 +753,13 @@ bool CompletionPoller::canArmTcpReceive(int fd) const
 }
 
 //-------------------------------------------------------------------------------------
-bool CompletionPoller::canArmUdpReceive(int fd) const
+bool CompletionPoller::canArmUdpReceive(KBESOCKET fd) const
 {
 	return canQueueUdpReceivedData(fd, PACKET_MAX_SIZE_UDP);
 }
 
 //-------------------------------------------------------------------------------------
-bool CompletionPoller::shouldResumeTcpReceive(int fd) const
+bool CompletionPoller::shouldResumeTcpReceive(KBESOCKET fd) const
 {
 	// kqueue 使用此低水位判断恢复 EVFILT_READ。
 	// io_uring/IOCP 不需要显式 resume 标记，因为它们每轮都会在没有 outstanding read
@@ -541,7 +775,7 @@ bool CompletionPoller::shouldResumeTcpReceive(int fd) const
 }
 
 //-------------------------------------------------------------------------------------
-bool CompletionPoller::shouldResumeUdpReceive(int fd) const
+bool CompletionPoller::shouldResumeUdpReceive(KBESOCKET fd) const
 {
 	auto iter = socketStates_.find(fd);
 	if (iter == socketStates_.end())
@@ -554,7 +788,7 @@ bool CompletionPoller::shouldResumeUdpReceive(int fd) const
 }
 
 //-------------------------------------------------------------------------------------
-void CompletionPoller::clearReceivedData(int fd)
+void CompletionPoller::clearReceivedData(KBESOCKET fd)
 {
 	// 读侧注销或 fd 生命周期重置时，旧的接收 completion 不应继续被新 channel 消费。
 	// 这里只清 recv/udp 队列，不清 acceptedSockets_：accepted socket 是 listener 生命周期的
@@ -573,21 +807,21 @@ void CompletionPoller::clearReceivedData(int fd)
 }
 
 //-------------------------------------------------------------------------------------
-size_t CompletionPoller::acceptedSocketCount(int fd) const
+size_t CompletionPoller::acceptedSocketCount(KBESOCKET fd) const
 {
 	auto iter = acceptedSockets_.find(fd);
 	return iter != acceptedSockets_.end() ? iter->second.size() : 0;
 }
 
 //-------------------------------------------------------------------------------------
-size_t CompletionPoller::tcpReceivedItemCount(int fd) const
+size_t CompletionPoller::tcpReceivedItemCount(KBESOCKET fd) const
 {
 	auto iter = tcpReceived_.find(fd);
 	return iter != tcpReceived_.end() ? iter->second.size() : 0;
 }
 
 //-------------------------------------------------------------------------------------
-size_t CompletionPoller::udpReceivedItemCount(int fd) const
+size_t CompletionPoller::udpReceivedItemCount(KBESOCKET fd) const
 {
 	auto iter = udpReceived_.find(fd);
 	return iter != udpReceived_.end() ? iter->second.size() : 0;
@@ -631,7 +865,7 @@ KBESOCKET CompletionPoller::invalidSocket() const
 }
 
 //-------------------------------------------------------------------------------------
-void CompletionPoller::cleanupStateIfUnused(int fd)
+void CompletionPoller::cleanupStateIfUnused(KBESOCKET fd)
 {
 	// 只有 fd 完全没有注册、pending IO、发送积压和接收队列时才移除状态。
 	// 特别注意：不能只看 pendingTcpReceiveBytes/pendingUdpReceiveBytes，
@@ -645,9 +879,10 @@ void CompletionPoller::cleanupStateIfUnused(int fd)
 	SocketState& state = *iter->second;
 	if (state.registeredRead || state.readArmed || state.writeArmed ||
 		state.pPendingReadContext != NULL || state.pPendingWriteContext != NULL ||
+		!state.pendingReadContexts.empty() ||
 		state.pendingTcpReceiveBytes > 0 || state.pendingUdpReceiveBytes > 0 ||
 		tcpReceivedItemCount(fd) > 0 || udpReceivedItemCount(fd) > 0 ||
-		!state.pendingTcpSends.empty() || state.pendingTcpSendBytes > 0 ||
+		!state.pendingTcpSends.empty() || state.pendingTcpSends.pendingBytes() > 0 ||
 		!state.pendingUdpSends.empty() || state.pendingUdpSendBytes > 0 || this->findForWrite(fd) != NULL)
 	{
 		return;
@@ -660,7 +895,19 @@ void CompletionPoller::cleanupStateIfUnused(int fd)
 		acceptedSockets_.erase(acceptedIter);
 	}
 
+	cancelRearm(fd);
 	socketStates_.erase(iter);
+}
+
+//-------------------------------------------------------------------------------------
+bool CompletionPoller::hasPendingReadContext(KBESOCKET fd) const
+{
+	auto iter = socketStates_.find(fd);
+	if (iter == socketStates_.end())
+		return false;
+
+	const SocketState& state = *iter->second;
+	return state.pPendingReadContext != NULL || !state.pendingReadContexts.empty();
 }
 
 }

@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_OBJECTPOOL_H
 #define KBE_OBJECTPOOL_H
@@ -23,8 +41,20 @@ namespace KBEngine{
 // 每5分钟检查一次瘦身
 #define OBJECT_POOL_REDUCING_TIME_OUT	300 * stampsPerSecondD()
 
-// 追踪对象分配处
-#define OBJECTPOOL_POINT fmt::format("{}#{}", __FUNCTION__, __LINE__).c_str() 
+// 分配点追踪会格式化字符串并维护有序映射，只在诊断构建启用，避免 Release 的高频池操作承担该成本。
+// Allocation-point tracing formats strings and maintains an ordered map, so it is enabled only in diagnostic builds to keep that cost out of hot Release pool operations.
+#if defined(_DEBUG)
+#define KBE_OBJECTPOOL_TRACK_ALLOCATION_POINTS 1
+#define OBJECTPOOL_POINT fmt::format("{}#{}", __FUNCTION__, __LINE__)
+#else
+#define KBE_OBJECTPOOL_TRACK_ALLOCATION_POINTS 0
+inline const std::string& objectPoolUnknownPoint()
+{
+	static const std::string point;
+	return point;
+}
+#define OBJECTPOOL_POINT KBEngine::objectPoolUnknownPoint()
+#endif
 
 template< typename T >
 class SmartPoolObject;
@@ -50,7 +80,9 @@ template< typename T, typename THREADMUTEX = KBEngine::thread::ThreadMutexNull >
 class ObjectPool
 {
 public:
-	typedef std::list<T*> OBJECTS;
+	// 空闲对象只需要常数时间取放和遍历观测；连续指针栈可消除每个 list 节点的分配与指针跳转。
+	// Free objects need only constant-time take/return and watcher iteration; a contiguous pointer stack removes per-list-node allocations and pointer chasing.
+	typedef std::vector<T*> OBJECTS;
 
 	ObjectPool(std::string name):
 		objects_(),
@@ -65,7 +97,9 @@ public:
 	{
 	}
 
-	ObjectPool(std::string name, unsigned int preAssignVal, size_t max):
+	// preAssignVal 为历史预留参数，当前实现不预分配对象。
+	// preAssignVal is a legacy reserved parameter; the current implementation does not pre-allocate objects.
+	ObjectPool(std::string name, unsigned int /* preAssignVal */, size_t max):
 		objects_(),
 		max_((max == 0 ? 1 : max)),
 		isDestroyed_(false),
@@ -123,6 +157,8 @@ public:
 
 	void assignObjs(unsigned int preAssignVal = OBJECT_POOL_INIT_SIZE)
 	{
+		objects_.reserve(objects_.size() + preAssignVal);
+
 		for(unsigned int i=0; i<preAssignVal; ++i)
 		{
 			T* t = new T();
@@ -139,17 +175,23 @@ public:
 	*/
 	T* createObject(const std::string& logPoint)
 	{
+		// logPoint 仅在启用分配点跟踪时使用；未启用时抑制未使用参数警告。
+		// logPoint is used only when allocation-point tracking is enabled; silence the unused-parameter warning otherwise.
+		(void)logPoint;
+
 		pMutex_->lockMutex();
 
 		while(true)
 		{
 			if(obj_count_ > 0)
 			{
-				T* t = static_cast<T*>(*objects_.begin());
-				objects_.pop_front();
+				T* t = static_cast<T*>(objects_.back());
+				objects_.pop_back();
 				--obj_count_;
+			#if KBE_OBJECTPOOL_TRACK_ALLOCATION_POINTS
 				incLogPoint(logPoint);
 				t->poolObjectCreatePoint(logPoint);
+			#endif
 				t->onEabledPoolObject();
 				t->isEnabledPoolObject(true);
 				pMutex_->unlockMutex();
@@ -254,12 +296,20 @@ public:
 
 	void incLogPoint(const std::string& logPoint)
 	{
+	#if KBE_OBJECTPOOL_TRACK_ALLOCATION_POINTS
 		++logPoints_[logPoint].count;
+	#else
+		(void)logPoint;
+	#endif
 	}
 
 	void decLogPoint(const std::string& logPoint)
 	{
+	#if KBE_OBJECTPOOL_TRACK_ALLOCATION_POINTS
 		--logPoints_[logPoint].count;
+	#else
+		(void)logPoint;
+	#endif
 	}
 
 protected:
@@ -270,12 +320,16 @@ protected:
 	{
 		if(obj != NULL)
 		{
+		#if KBE_OBJECTPOOL_TRACK_ALLOCATION_POINTS
 			decLogPoint(obj->poolObjectCreatePoint());
+		#endif
 
 			// 先重置状态
 			obj->onReclaimObject();
 			obj->isEnabledPoolObject(false);
+		#if KBE_OBJECTPOOL_TRACK_ALLOCATION_POINTS
 			obj->poolObjectCreatePoint("");
+		#endif
 
 			if(size() >= max_ || isDestroyed_)
 			{
@@ -306,8 +360,8 @@ protected:
 
 			while (reducing-- > 0)
 			{
-				T* t = static_cast<T*>(*objects_.begin());
-				objects_.pop_front();
+				T* t = static_cast<T*>(objects_.back());
+				objects_.pop_back();
 				delete t;
 
 				--obj_count_;
@@ -390,12 +444,20 @@ public:
 
 	void poolObjectCreatePoint(const std::string& logPoint)
 	{
+	#if KBE_OBJECTPOOL_TRACK_ALLOCATION_POINTS
 		poolObjectCreatePoint_ = logPoint;
+	#else
+		(void)logPoint;
+	#endif
 	}
 
 	const std::string& poolObjectCreatePoint() const
 	{
+	#if KBE_OBJECTPOOL_TRACK_ALLOCATION_POINTS
 		return poolObjectCreatePoint_;
+	#else
+		return objectPoolUnknownPoint();
+	#endif
 	}
 
 protected:
@@ -403,8 +465,11 @@ protected:
 	// 池对象是否处于激活（从池中已经取出）状态
 	bool isEnabledPoolObject_;
 
-	// 记录对象创建的位置
+	// Release 对象不携带未使用的 std::string；Debug 仍保留泄漏定位所需的创建位置。
+	// Release objects do not carry an unused std::string; Debug retains the creation point required for leak diagnosis.
+	#if KBE_OBJECTPOOL_TRACK_ALLOCATION_POINTS
 	std::string poolObjectCreatePoint_;
+	#endif
 };
 
 template< typename T >

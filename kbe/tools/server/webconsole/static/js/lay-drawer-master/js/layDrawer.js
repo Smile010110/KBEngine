@@ -1,4 +1,4 @@
-/* 
+/*
  * To change this license header, choose License Headers in Project Properties.
  * To change this template file, choose Tools | Templates
  * and open the template in the editor.
@@ -52,7 +52,7 @@ layui.define(["layer"], function (exports) {
                             $(C).offset({
                                 left: '-' + wide
                             });
-                            //if (left >= ('-' + wide)) 
+                            //if (left >= ('-' + wide))
                         } else {
                             l = true;
                             $(C).offset({
@@ -77,7 +77,7 @@ layui.define(["layer"], function (exports) {
                             $(C).offset({
                                 top: '-' + wide
                             });
-                            //if (top >= ('-' + wide)) 
+                            //if (top >= ('-' + wide))
                         } else {
                             l = true;
                             $(C).offset({
@@ -105,10 +105,10 @@ layui.define(["layer"], function (exports) {
         },
 
         /**
-         * 
+         *
          * @param {type} c
          * @param {type} position
-         * @param {type} wide 
+         * @param {type} wide
          * @param {type} close
          * 遮罩
          */
@@ -141,7 +141,7 @@ layui.define(["layer"], function (exports) {
             }
         },
         /**
-         * 
+         *
          * @param {type} l
          * @param {type} open
          * @param {type} close
@@ -203,4 +203,4 @@ layui.define(["layer"], function (exports) {
         }
     };
     exports(moduleName, obj);
-});  
+});

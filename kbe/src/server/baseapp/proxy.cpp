@@ -1,10 +1,30 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "baseapp.h"
 #include "proxy.h"
 #include "proxy_forwarder.h"
 #include "profile.h"
 #include "data_download.h"
+#include "entitydef/entity_component.h"
+#include "server/asyncio_helper.h"
 #include "client_lib/client_interface.h"
 #include "network/fixed_messages.h"
 #include "network/channel.h"
@@ -19,12 +39,12 @@
 namespace KBEngine{
 
 SCRIPT_METHOD_DECLARE_BEGIN(Proxy)
-SCRIPT_METHOD_DECLARE("giveClientTo",					pyGiveClientTo,					METH_VARARGS,			0)
-SCRIPT_METHOD_DECLARE("getClientType",					pyGetClientType,				METH_VARARGS,			0)
-SCRIPT_METHOD_DECLARE("getClientDatas",					pyGetClientDatas,				METH_VARARGS,			0)
-SCRIPT_METHOD_DECLARE("streamStringToClient",			pyStreamStringToClient,			METH_VARARGS,			0)
-SCRIPT_METHOD_DECLARE("streamFileToClient",				pyStreamFileToClient,			METH_VARARGS,			0)
-SCRIPT_METHOD_DECLARE("disconnect",						pyDisconnect,					METH_VARARGS,			0)
+SCRIPT_TYPED_METHOD("giveClientTo", pyGiveClientTo, giveClientTo)
+SCRIPT_NOARGS_METHOD("getClientType", pyGetClientType)
+SCRIPT_NOARGS_METHOD("getClientDatas", pyGetClientDatas)
+SCRIPT_FAST_METHOD("streamStringToClient", __py_pyStreamStringToClient)
+SCRIPT_FAST_METHOD("streamFileToClient", __py_pyStreamFileToClient)
+SCRIPT_NOARGS_METHOD("disconnect", pyDisconnect)
 SCRIPT_METHOD_DECLARE_END()
 
 SCRIPT_MEMBER_DECLARE_BEGIN(Proxy)
@@ -175,40 +195,46 @@ void Proxy::onClientEnabled(void)
 {
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 	clientEnabled_ = true;
-	CALL_COMPONENTS_AND_ENTITY_METHOD(this, SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onClientEnabled"), GETERR));
+	CALL_ENTITY_AND_COMPONENTS_METHOD(this,
+		SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onClientEnabled"), false));
 }
 
 //-------------------------------------------------------------------------------------
 int32 Proxy::onLogOnAttempt(const char* addr, uint32 port, const char* password)
 {
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-
 	Py_INCREF(this);
 
-	PyObject* pyResult = PyObject_CallMethod(this, 
-		const_cast<char*>("onLogOnAttempt"), const_cast<char*>("sks"), 
-		addr, 
-		port,
-		password
-	);
-	
 	int32 ret = LOG_ON_REJECT;
+	PyObject* callbackArgs = Py_BuildValue("(sks)", addr,
+		static_cast<unsigned long>(port), password);
+	if (callbackArgs == NULL)
+	{
+		PyErr_PrintEx(0);
+		Py_DECREF(this);
+		return ret;
+	}
+
+	PyObject* method = PyObject_GetAttrString(this, "onLogOnAttempt");
+	PyObject* pyResult = method ? PyObject_CallObject(method, callbackArgs) : NULL;
+	Py_XDECREF(method);
 	if(pyResult != NULL)
 	{
-		ret = PyLong_AsLong(pyResult);
-		SCRIPT_ERROR_CHECK();
+		if (!AsyncioHelper::rejectAwaitable(pyResult, "Proxy.onLogOnAttempt"))
+		{
+			ret = static_cast<int32>(PyLong_AsLong(pyResult));
+			SCRIPT_ERROR_CHECK();
+		}
 		Py_DECREF(pyResult);
 	}
 	else
 		SCRIPT_ERROR_CHECK();
 
-	CALL_ENTITY_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS3(pyTempObj, const_cast<char*>("onLogOnAttempt"),
-		const_cast<char*>("sks"),
-		addr,
-		port,
-		password,
-		GETERR));
+	// 登录是否允许，只看实体的 onLogOnAttempt 返回值；组件收到回调作通知，不参与登录判断。
+	if (!isDestroyed())
+		EntityComponent::callSyncComponents(this, pScriptModule_, "onLogOnAttempt", callbackArgs);
 
+	Py_DECREF(callbackArgs);
 	Py_DECREF(this);
 	return ret;
 }
@@ -234,7 +260,8 @@ void Proxy::onClientDeath(void)
 	addr(Network::Address::NONE);
 
 	clientEnabled_ = false;
-	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onClientDeath"), GETERR));
+	CALL_ENTITY_AND_COMPONENTS_METHOD(this,
+		SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onClientDeath"), false));
 }
 
 //-------------------------------------------------------------------------------------
@@ -245,7 +272,9 @@ void Proxy::onClientGetCell(Network::Channel* pChannel, COMPONENT_ID componentID
 		cellEntityCall_ = new EntityCall(pScriptModule_, NULL, componentID, id_, ENTITYCALL_TYPE_CELL);
 
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onClientGetCell"), GETERR));
+
+	CALL_ENTITY_AND_COMPONENTS_METHOD(this,
+		SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onClientGetCell"), false));
 }
 
 //-------------------------------------------------------------------------------------
@@ -277,18 +306,14 @@ PyObject* Proxy::pyGiveClientTo(PyObject* pyOterProxy)
 	{
 		PyErr_Format(PyExc_AssertionError, "%s: %d is destroyed!\n",
 			scriptName(), id());		
-		PyErr_PrintEx(0);
-
-		return 0;
+		return nullptr;
 	}
 
 	if (pyOterProxy == NULL || !PyObject_TypeCheck(pyOterProxy, Proxy::getScriptType()))
 	{
 		PyErr_Format(PyExc_AssertionError, "%s[%d]::giveClientTo: arg1 not is Proxy!\n",
 			scriptName(), id());
-		PyErr_PrintEx(0);
-
-		return 0;
+		return nullptr;
 	}
 
 	// 如果为None 则设置为NULL
@@ -304,7 +329,9 @@ PyObject* Proxy::pyGiveClientTo(PyObject* pyOterProxy)
 void Proxy::onGiveClientToFailure()
 {
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onGiveClientToFailure"), GETERR));
+
+	CALL_ENTITY_AND_COMPONENTS_METHOD(this,
+		SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onGiveClientToFailure"), false));
 }
 
 //-------------------------------------------------------------------------------------
@@ -400,19 +427,19 @@ void Proxy::giveClientTo(Proxy* proxy)
 		this->setClientType(UNKNOWN_CLIENT_COMPONENT_TYPE);
 		this->setLoginDatas("");
 		clientEntityCall(NULL);
-		proxy->onGiveClientTo(lpChannel);
+		proxy->onGiveClientTo(lpChannel, this->id());
 		addr(Network::Address::NONE);
 	}
 }
 
 //-------------------------------------------------------------------------------------
-void Proxy::onGiveClientTo(Network::Channel* lpChannel)
+void Proxy::onGiveClientTo(Network::Channel* lpChannel, ENTITY_ID previousProxyID)
 {
 	clientEntityCall(new EntityCall(this->pScriptModule_, 
 		&lpChannel->addr(), 0, id_, ENTITYCALL_TYPE_CLIENT));
 
 	addr(lpChannel->addr());
-	Baseapp::getSingleton().createClientProxies(this);
+	Baseapp::getSingleton().createClientProxies(this, lpChannel, false, previousProxyID);
 
 	// 如果有cell, 需要通知其获得witness， 因为这个客户端刚刚绑定到这个proxy
 	// 此时这个entity即使有cell正常情况必须是没有witness的。
@@ -422,6 +449,12 @@ void Proxy::onGiveClientTo(Network::Channel* lpChannel)
 //-------------------------------------------------------------------------------------
 void Proxy::onGetWitness()
 {
+	if (migrationEpoch_ || partitionRestorePending())
+	{
+		migrationWitnessPending_ = true;
+		return;
+	}
+
 	if(cellEntityCall())
 	{
 		// 通知cell获得客户端
@@ -435,7 +468,7 @@ void Proxy::onGetWitness()
 //-------------------------------------------------------------------------------------
 double Proxy::getRoundTripTime() const
 {
-	if(clientEntityCall() == NULL || clientEntityCall()->getChannel() == NULL)
+	if (clientEntityCall() == NULL || clientEntityCall()->getChannel() == NULL)
 		return 0.0;
 
 	return double(clientEntityCall()->getChannel()->getRTT()) / 1000000.0;
@@ -557,79 +590,33 @@ PyObject* Proxy::pyGetClientEnabled()
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* Proxy::__py_pyStreamFileToClient(PyObject* self, PyObject* args)
+PyObject* Proxy::__py_pyStreamFileToClient(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t currargsSize = PyTuple_Size(args);
 	Proxy* pobj = static_cast<Proxy*>(self);
 
 	if(pobj->clientEntityCall() == NULL)
 	{
 		PyErr_Format(PyExc_AssertionError,
-						"Proxy::streamStringToClient: has no client.");
-		PyErr_PrintEx(0);
-		return NULL;
+						"Proxy::streamFileToClient: has no client.");
+		return nullptr;
 	}
 
-	if(currargsSize > 3 || currargsSize == 0)
-	{
-		PyErr_Format(PyExc_AssertionError,
-						"Proxy::streamFileToClient: args max require 3, gived %d! is script[%s].\n",
-			currargsSize, pobj->scriptName());
-		PyErr_PrintEx(0);
-		return NULL;
-	}
-
-	PyObject* pyResourceName = NULL;
-	PyObject* pyDesc = NULL;
-	int16 id = -1;
-
-	if(currargsSize == 1)
-	{
-		if(!PyArg_ParseTuple(args, "O", &pyResourceName))
-		{
-			PyErr_Format(PyExc_TypeError, "Proxy::streamFileToClient: args error!");
-			PyErr_PrintEx(0);
-			return NULL;
-		}
-	}
-	else if(currargsSize == 2)
-	{
-		if(!PyArg_ParseTuple(args, "O|O", &pyResourceName, &pyDesc))
-		{
-			PyErr_Format(PyExc_TypeError, "Proxy::streamFileToClient: args error!");
-			PyErr_PrintEx(0);
-			return NULL;
-		}
-	}
-	else if(currargsSize == 3)
-	{
-		if(!PyArg_ParseTuple(args, "O|O|H", &pyResourceName, &pyDesc, &id))
-		{
-			PyErr_Format(PyExc_TypeError, "Proxy::streamFileToClient: args error!");
-			PyErr_PrintEx(0);
-			return NULL;
-		}
-	}
-
-	const char* pDescr = NULL;
-
-	if (pyDesc)
-	{
-		pDescr = PyUnicode_AsUTF8AndSize(pyDesc, NULL);
-	}
+	PyObject* pyResourceName;
+	const char* pDescr = nullptr;
+	uint16 rawID = static_cast<uint16>(-1);
+	if (!args.parse(script::sig::streamFileToClient, &pyResourceName, &pDescr, &rawID))
+		return nullptr;
 
 	if(pDescr && strlen(pDescr) > 255)
 	{
-		PyErr_Format(PyExc_TypeError, "Proxy::streamFileToClient: the descr-size(%d > 255)!", 
+		PyErr_Format(PyExc_TypeError, "Proxy::streamFileToClient: the descr-size(%zu > 255)!",
 			strlen(pDescr));
-
-		PyErr_PrintEx(0);
-		return NULL;
+		return nullptr;
 	}
 
 	int16 rid = pobj->streamFileToClient(pyResourceName, 
 							(pDescr == NULL ? "" : pDescr),  
-							id);
+							static_cast<int16>(rawID));
 
 	return PyLong_FromLong(rid);
 }
@@ -641,88 +628,43 @@ int16 Proxy::streamFileToClient(PyObjectPtr objptr,
 	DataDownload* pDataDownload = DataDownloadFactory::create(
 		DataDownloadFactory::DATA_DOWNLOAD_STREAM_FILE, objptr, descr, id);
 
-	pDataDownload->entityID(this->id());
+	pDataDownload->bindProxy(*this);
 	return dataDownloads_.pushDownload(pDataDownload);
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* Proxy::__py_pyStreamStringToClient(PyObject* self, PyObject* args)
+PyObject* Proxy::__py_pyStreamStringToClient(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t currargsSize = PyTuple_Size(args);
 	Proxy* pobj = static_cast<Proxy*>(self);
 
 	if(pobj->clientEntityCall() == NULL)
 	{
 		PyErr_Format(PyExc_AssertionError,
 						"Proxy::streamStringToClient: has no client.");
-		PyErr_PrintEx(0);
-		return NULL;
+		return nullptr;
 	}
 
-	if(currargsSize > 3 || currargsSize == 0)
-	{
-		PyErr_Format(PyExc_AssertionError,
-						"Proxy::streamStringToClient: args max require 3, gived %d! is script[%s].\n",
-			currargsSize, pobj->scriptName());
-		PyErr_PrintEx(0);
-		return NULL;
-	}
-
-	PyObject* pyData = NULL;
-	PyObject* pyDesc = NULL;
-	int16 id = -1;
-
-	if(currargsSize == 1)
-	{
-		if(!PyArg_ParseTuple(args, "O", &pyData))
-		{
-			PyErr_Format(PyExc_TypeError, "Proxy::streamStringToClient: args error!");
-			PyErr_PrintEx(0);
-			return NULL;
-		}
-	}
-	else if(currargsSize == 2)
-	{
-		if(!PyArg_ParseTuple(args, "O|O", &pyData, &pyDesc))
-		{
-			PyErr_Format(PyExc_TypeError, "Proxy::streamStringToClient: args error!");
-			PyErr_PrintEx(0);
-			return NULL;
-		}
-	}
-	else if(currargsSize == 3)
-	{
-		if(!PyArg_ParseTuple(args, "O|O|H", &pyData, &pyDesc, &id))
-		{
-			PyErr_Format(PyExc_TypeError, "Proxy::streamStringToClient: args error!");
-			PyErr_PrintEx(0);
-			return NULL;
-		}
-	}
-
-	const char* pDescr = NULL;
-
-	if (pyDesc)
-	{
-		pDescr = PyUnicode_AsUTF8AndSize(pyDesc, NULL);
-	}
+	PyObject* pyData;
+	const char* pDescr = nullptr;
+	uint16 rawID = static_cast<uint16>(-1);
+	if (!args.parse(script::sig::streamStringToClient, &pyData, &pDescr, &rawID))
+		return nullptr;
+	const int16 id = static_cast<int16>(rawID);
 
 	if(pDescr && strlen(pDescr) > 255)
 	{
-		PyErr_Format(PyExc_TypeError, "Proxy::streamFileToClient: the descr-size(%d > 255)!", 
+		PyErr_Format(PyExc_TypeError, "Proxy::streamStringToClient: the descr-size(%zu > 255)!",
 			strlen(pDescr));
-
-		PyErr_PrintEx(0);
-		return NULL;
+		return nullptr;
 	}
 
 	int16 rid = pobj->streamStringToClient(pyData, 
 						(pDescr == NULL ? "" : pDescr),  
 						id);
 
-	if (rid != id)
+	if (id != -1 && rid != -1 && rid != id)
 	{
-		WARNING_MSG(fmt::format("Proxy::streamFileToClient: the id({}) has been used, a new id({}) is assigned!\n", id, rid));
+		WARNING_MSG(fmt::format("Proxy::streamStringToClient: the id({}) has been used, a new id({}) is assigned!\n", id, rid));
 	}
 
 	return PyLong_FromLong(rid);
@@ -735,7 +677,7 @@ int16 Proxy::streamStringToClient(PyObjectPtr objptr,
 	DataDownload* pDataDownload = DataDownloadFactory::create(
 		DataDownloadFactory::DATA_DOWNLOAD_STREAM_STRING, objptr, descr, id);
 
-	pDataDownload->entityID(this->id());
+	pDataDownload->bindProxy(*this);
 	return dataDownloads_.pushDownload(pDataDownload);
 }
 
@@ -829,8 +771,12 @@ bool Proxy::sendToClient(bool expectData)
 void Proxy::onStreamComplete(int16 id, bool success)
 {
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS2(pyTempObj, const_cast<char*>("onStreamComplete"),
-		const_cast<char*>("hO"), id, success ? Py_True : Py_False, GETERR));
+
+	// 脚本可能在回调里用原编号立即重试，成功和失败都要先解除登记。
+	dataDownloads_.remove(id);
+	CALL_ENTITY_AND_COMPONENTS_METHOD(this,
+		SCRIPT_OBJECT_CALL_ARGS2(pyTempObj, const_cast<char*>("onStreamComplete"),
+			const_cast<char*>("hO"), id, success ? Py_True : Py_False, false));
 }
 
 //-------------------------------------------------------------------------------------

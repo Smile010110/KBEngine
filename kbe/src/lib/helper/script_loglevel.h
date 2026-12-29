@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 #ifndef KBE_LOG4CXX_SCRIPTLOGLEVEL_H
 #define KBE_LOG4CXX_SCRIPTLOGLEVEL_H
 
@@ -14,11 +32,11 @@ namespace log4cxx
    public:
         enum
         {
-            SCRIPT_INT = Level::INFO_INT + 1000,
+			SCRIPT_DBG = Level::DEBUG_INT + 1,
+			SCRIPT_INT = Level::INFO_INT + 1000,
 			SCRIPT_INFO = Level::INFO_INT + 1001,
-			SCRIPT_ERR = Level::INFO_INT + 1002,
-			SCRIPT_DBG = Level::INFO_INT + 1003,
-			SCRIPT_WAR = Level::INFO_INT + 1004,
+			SCRIPT_WAR = Level::WARN_INT + 1,
+			SCRIPT_ERR = Level::ERROR_INT + 1,
         };
 
       static LevelPtr getScriptInfo();

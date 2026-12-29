@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 /*
@@ -24,7 +42,12 @@ template <typename T>
 class Singleton
 {
 protected:
-	static T* singleton_;
+	// C++17 inline 静态成员：定义位于头文件，任何翻译单元都能看到定义，
+	// 避免 clang -Wundefined-var-template（测试单元以 -Werror 编译时尤为关键）。
+	// C++17 inline static member: the definition lives in the header so every
+	// translation unit sees it, avoiding clang -Wundefined-var-template (critical
+	// for test units compiled with -Werror).
+	inline static T* singleton_ = nullptr;
 
 public:
 	Singleton(void)
@@ -45,8 +68,10 @@ public:
 	static T* getSingletonPtr(void){ return singleton_; }
 };
 
-#define KBE_SINGLETON_INIT( TYPE )							\
-template <>	 TYPE * Singleton< TYPE >::singleton_ = 0;	\
-	
+// 历史宏保留以兼容旧源码；C++17 inline 静态成员已提供头文件内定义，无需再显式特化。
+// Legacy macro kept for source compatibility; the C++17 inline static member is
+// already defined in the header, so no explicit specialization is needed.
+#define KBE_SINGLETON_INIT( TYPE )
+
 }
 #endif // KBE_SINGLETON_H

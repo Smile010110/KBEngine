@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_TELNET_SERVER_H
 #define KBE_TELNET_SERVER_H
@@ -25,12 +43,12 @@ public:
     TelnetServer(Network::EventDispatcher* pDispatcher, Network::NetworkInterface* networkInterface);
 	virtual ~TelnetServer(void);
 	
-	typedef std::map<int, KBEShared_ptr< TelnetHandler > >	TelnetHandlers;
+	typedef std::map<KBESOCKET, KBEShared_ptr< TelnetHandler > >	TelnetHandlers;
 
 	bool start(std::string passwd, std::string deflayer, u_int16_t port = 0, u_int32_t ip = INADDR_ANY);
 	bool stop();
 
-	void onTelnetHandlerClosed(int fd, TelnetHandler* pTelnetHandler);
+	void onTelnetHandlerClosed(KBESOCKET fd, TelnetHandler* pTelnetHandler);
 
 	INLINE script::Script* pScript() const;
 	INLINE void pScript(script::Script* p);
@@ -40,12 +58,12 @@ public:
 
 	INLINE Network::NetworkInterface* pNetworkInterface() const;
 
-	void closeHandler(int fd, TelnetHandler* pTelnetHandler);
+	void closeHandler(KBESOCKET fd, TelnetHandler* pTelnetHandler);
 
 	INLINE uint32 port();
 
 private:
-	int	handleInputNotification(int fd);
+	int	handleInputNotification(KBESOCKET fd);
 
 	TelnetHandlers handlers_;
 

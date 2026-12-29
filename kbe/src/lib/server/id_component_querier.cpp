@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "id_component_querier.h"
 #include "helper/sys_info.h"
@@ -140,7 +158,7 @@ bool IDComponentQuerier::broadcast(uint16 port /*= 0*/)
 	this->finiMessage();
 	KBE_ASSERT(packets().size() == 1);
 
-	epBroadcast_.sendto(packets()[0]->data(), static_cast<int>(packets()[0]->length()), htons(port), Network::BROADCAST);
+	epBroadcast_.sendto(packets()[0]->data(), packets()[0]->length(), htons(port), Network::BROADCAST);
 	clear(true);
 	return true;
 }
@@ -156,8 +174,10 @@ bool IDComponentQuerier::receive(Network::MessageArgs* recvArgs, sockaddr_in* ps
 	fd_set fds;
 
 	int icount = 1;
-	tv.tv_sec = 0;
-	tv.tv_usec = timeout;
+	// BSD/macOS 的 select 要求 tv_usec < 1000000，超出返回 EINVAL；拆分后全平台一致。
+	// BSD/macOS select requires tv_usec < 1000000 and returns EINVAL otherwise; splitting works everywhere.
+	tv.tv_sec = timeout / 1000000;
+	tv.tv_usec = timeout % 1000000;
 
 	if (!pCurrPacket())
 		newPacket();
@@ -165,8 +185,12 @@ bool IDComponentQuerier::receive(Network::MessageArgs* recvArgs, sockaddr_in* ps
 	while (1)
 	{
 		FD_ZERO(&fds);
-		FD_SET((int)epListen_, &fds);
-		int selgot = select(static_cast<int>(epListen_ + 1), &fds, NULL, NULL, &tv);
+		FD_SET(epListen_, &fds);
+#if KBE_PLATFORM == PLATFORM_WIN32
+		int selgot = select(0, &fds, NULL, NULL, &tv);
+#else
+		int selgot = select(epListen_ + 1, &fds, NULL, NULL, &tv);
+#endif
 
 		if (selgot == 0)
 		{
@@ -360,7 +384,7 @@ void IDComponentQuerier::send(COMPONENT_TYPE componentType, int32 uid)
 	int32 pid = getProcessPID();
 
 	newMessage(MachineInterface::queryComponentID);
-	MachineInterface::queryComponentIDArgs6::staticAddToBundle(*this, componentType, 0, uid, port, macMD5, pid);
+	MachineInterface::queryComponentIDArgs6::staticAddToBundle(*this, componentType, g_componentID, uid, port, macMD5, pid);
 	broadcast();
 }
 

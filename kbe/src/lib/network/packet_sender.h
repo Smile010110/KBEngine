@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_NETWORKPACKET_SENDER_H
 #define KBE_NETWORKPACKET_SENDER_H
@@ -28,7 +46,6 @@ public:
 		UDP_PACKET_SENDER = 1
 	};
 
-public:
 	PacketSender();
 	PacketSender(EndPoint & endpoint, NetworkInterface & networkInterface);
 	virtual ~PacketSender();
@@ -51,31 +68,19 @@ public:
 		return pEndpoint_; 
 	}
 
-	NetworkInterface* pNetworkInterface() const
-	{
-		return pNetworkInterface_;
-	}
+	virtual int handleOutputNotification(KBESOCKET fd);
 
-	void pNetworkInterface(NetworkInterface* v)
-	{
-		pNetworkInterface_ = v;
-	}
-
-	virtual PACKET_SENDER_TYPE type() const
-	{
-		return TCP_PACKET_SENDER;
-	}
-
-	virtual int handleOutputNotification(int fd);
-
-	virtual Reason processPacket(Channel* pChannel, Packet * pPacket, int userarg);
-	virtual Reason processFilterPacket(Channel* pChannel, Packet * pPacket, int userarg) = 0;
+	// userarg 区分送入 KCP 可靠队列与直接发送 UDP 数据报，TCP 调用保持默认值即可。
+	// userarg distinguishes KCP reliable queuing from direct UDP datagrams; TCP callers keep the default value.
+	virtual Reason processPacket(Channel* pChannel, Packet * pPacket, int userarg = 0);
+	virtual Reason processFilterPacket(Channel* pChannel, Packet * pPacket, int userarg = 0) = 0;
 
 	static Reason checkSocketErrors(const EndPoint * pEndpoint);
 
 	virtual Channel* getChannel();
 
-	virtual bool processSend(Channel* pChannel, int userarg) = 0;
+	virtual bool processSend(Channel* pChannel, int userarg = 0) = 0;
+	virtual PACKET_SENDER_TYPE type() const { return TCP_PACKET_SENDER; }
 
 protected:
 	EndPoint* pEndpoint_;

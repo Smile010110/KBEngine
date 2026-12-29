@@ -15,4 +15,3 @@ def initExtraRootPath():
 	parent_dir = os.path.dirname( parent_dir )
 	if parent_dir not in sys.path:
 		sys.path.append( parent_dir )
-

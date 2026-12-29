@@ -309,15 +309,59 @@ struct IKCPCB
 	IUINT32 nrcv_buf, nsnd_buf;
 	IUINT32 nrcv_que, nsnd_que;
 	IUINT32 nodelay, updated;
+	/* Zero preserves upstream unlimited flush behavior. A positive limit bounds data
+	 * segments emitted per flush; ACKs and window probes remain unbounded and prioritized.
+	 * 零值保留上游无限 flush 行为；正值限制单次输出的数据段，ACK 与窗口探测不受限且保持优先。 */
+	IUINT32 flush_segment_limit, flush_limited;
 	IUINT32 ts_probe, probe_wait;
 	IUINT32 dead_link, incr;
 	struct IQUEUEHEAD snd_queue;
 	struct IQUEUEHEAD rcv_queue;
 	struct IQUEUEHEAD snd_buf;
 	struct IQUEUEHEAD rcv_buf;
+	/* Continue a fairness-limited flush where the previous pass stopped. Without
+	 * this cursor, every continuation rescans old unacknowledged segments from
+	 * the list head before it can reach new or overdue work near the tail.
+	 * 公平限流后的 flush 从上次停止处继续；否则每次续传都会从链表头重复扫描
+	 * 尚未确认的旧段，才能到达尾部新增或逾期的数据。 */
+	struct IQUEUEHEAD *flush_cursor;
 	IUINT32 *acklist;
 	IUINT32 ackcount;
 	IUINT32 ackblock;
+	/* Low-overhead cumulative diagnostics, updated only where KCP already classifies a segment.
+	 * 低开销累计诊断指标，只在 KCP 已经完成报文分类的位置更新。 */
+	IUINT64 ack_sent;
+	IUINT64 ack_received;
+	IUINT64 timeout_retransmissions;
+	IUINT64 fast_retransmissions;
+	/* Payload bytes are maintained incrementally so diagnostics never scan a
+	 * potentially million-node send backlog. Stream counters quantify avoided
+	 * segment allocations without adding work outside ikcp_send.
+	 * Payload 字节采用增量维护，诊断时无需扫描可能达到百万节点的发送积压；
+	 * stream 计数直接量化被省去的 segment 分配，不在 ikcp_send 外增加开销。 */
+	IUINT64 snd_queue_bytes;
+	IUINT64 snd_buf_bytes;
+	/* Total bytes currently owned by IKCPSEG allocations across all four queues.
+	 * 四条队列当前持有的全部 IKCPSEG 分配字节。 */
+	IUINT64 allocated_segment_bytes;
+	IUINT64 stream_coalesces;
+	IUINT64 stream_coalesced_bytes;
+	/* Flush diagnostics distinguish list traversal from useful segment and datagram output.
+	 * Flush 诊断用于区分链表遍历、有效数据段发送和数据报输出成本。 */
+	IUINT64 flush_calls;
+	IUINT64 flush_scanned_segments;
+	IUINT64 flush_data_segments;
+	IUINT64 flush_empty_data_calls;
+	IUINT64 ack_output_calls;
+	IUINT64 ack_output_bytes;
+	IUINT64 data_output_calls;
+	IUINT64 data_output_bytes;
+	/* Direct sendto timing is sampled by the C++ transport to avoid timing every datagram.
+	 * C++ 传输层仅抽样 direct sendto，避免每个数据报都读取高精度时钟。 */
+	IUINT64 sendto_sample_calls;
+	IUINT64 sendto_sample_stamps;
+	IUINT64 sendto_max_sample_stamps;
+	IUINT64 sendto_call_sequence;
 	void *user;
 	char *buffer;
 	int fastresend;
@@ -389,11 +433,19 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size);
 // flush pending data
 void ikcp_flush(ikcpcb *kcp);
 
+// flush pending ACKs without scanning or emitting data segments
+// 只刷新待发送 ACK，不扫描或输出数据段
+void ikcp_flushacks(ikcpcb *kcp);
+
 // check the size of next message in the recv queue
 int ikcp_peeksize(const ikcpcb *kcp);
 
 // change MTU size, default is 1400
 int ikcp_setmtu(ikcpcb *kcp, int mtu);
+
+// limit data segments emitted per flush, zero means unlimited
+// 限制单次 flush 输出的数据段数，零表示无限制
+int ikcp_setflushlimit(ikcpcb *kcp, int segments);
 
 // set maximum window size: sndwnd=32, rcvwnd=32 by default
 int ikcp_wndsize(ikcpcb *kcp, int sndwnd, int rcvwnd);

@@ -1,10 +1,29 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_DBMGR_H
 #define KBE_DBMGR_H
 
 #include "db_interface/db_threadpool.h"
 #include "buffered_dbtasks.h"
+#include "pending_dbid_creations.h"
 #include "server/kbemain.h"
 #include "pyscript/script.h"
 #include "pyscript/pyobject_pointer.h"
@@ -13,8 +32,8 @@
 #include "server/idallocate.h"
 #include "server/serverconfig.h"
 #include "server/globaldata_client.h"
-#include "server/globaldata_server.h"
 #include "server/callbackmgr.h"	
+#include "server/globaldata_server.h"
 #include "common/timer.h"
 #include "network/endpoint.h"
 #include "resmgr/resmgr.h"
@@ -133,12 +152,16 @@ public:
 	/** 网络接口
 		entity-baseapp下线了
 	*/
-	void onEntityOffline(Network::Channel* pChannel, DBID dbid, ENTITY_SCRIPT_UID sid, uint16 dbInterfaceIndex);
+	void onEntityOffline(Network::Channel* pChannel, DBID dbid, ENTITY_SCRIPT_UID sid,
+		COMPONENT_ID componentID, uint16 dbInterfaceIndex);
+	void onDBIDCreationResult(Network::Channel* pChannel, ENTITY_ID entityID, DBID dbid, bool created);
+	bool trackDBIDCreation(const DBIDCreation& creation);
+	void rollbackDBIDCreation(const DBIDCreation& creation);
 
 	/** 网络接口
 		执行数据库查询
 	*/
-	void executeRawDatabaseCommand(Network::Channel* pChannel, KBEngine::MemoryStream& s);
+	bool executeRawDatabaseCommand(Network::Channel* pChannel, KBEngine::MemoryStream& s);
 
 	/** 网络接口
 		某个entity存档
@@ -230,8 +253,7 @@ public:
 	/**
 		向dbmgr请求执行一个数据库命令
 	*/
-	static PyObject* __py_executeRawDatabaseCommand(PyObject* self, PyObject* args);
-	void executeRawDatabaseCommand(const char* datas, uint32 size, PyObject* pycallback, ENTITY_ID eid, const std::string& dbInterfaceName);
+	static PyObject* __py_executeRawDatabaseCommand(PyObject* self, const script::Args& args);
 	void onExecuteRawDatabaseCommandCB(KBEngine::MemoryStream& s);
 
 	PY_CALLBACKMGR& callbackMgr() { return pyCallbackMgr_; }
@@ -270,6 +292,7 @@ protected:
 	TelnetServer*										pTelnetServer_;
 
 	std::map<COMPONENT_ID, uint64>						loseBaseappts_;
+	PendingDBIDCreations								pendingDBIDCreations_;
 
 	PY_CALLBACKMGR										pyCallbackMgr_;
 };

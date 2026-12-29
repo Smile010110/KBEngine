@@ -1,5 +1,8 @@
-# ---------------- 源文件 ----------------
-set(SRCS
+# MongoDB 适配层依赖 vcpkg 提供的 mongo-c-driver 2.x 配置目标。
+# The MongoDB adapter consumes the mongo-c-driver 2.x config target provided by vcpkg.
+find_package(mongoc CONFIG REQUIRED)
+
+add_library(db_mongodb STATIC
 	common.cpp
 	db_exception.cpp
 	db_interface_mongodb.cpp
@@ -7,14 +10,13 @@ set(SRCS
 	entity_table_mongodb.cpp
 	kbe_table_mongodb.cpp
 )
-# ---------------- 创建静态库 ----------------
-add_library(db_mongodb STATIC ${SRCS})
 
-target_link_libraries(db_mongodb PUBLIC 
-	fmt::fmt
+kbe_configure_target(db_mongodb)
+target_link_libraries(db_mongodb PUBLIC
+	db_interface
+	entitydef
 	mongoc::static
-	python_interface
+	network
+	server
+	KBE::PythonRuntime
 )
-
-
-

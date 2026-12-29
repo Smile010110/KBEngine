@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 namespace KBEngine { 
 
@@ -7,7 +25,12 @@ TimersT<TIME_STAMP>::TimersT():
 	timeQueue_(),
 	pProcessingNode_( NULL ),
 	lastProcessTime_( 0 ),
-	numCancelled_( 0 )
+	numCancelled_( 0 ),
+	skippedIntervals_( 0 ),
+	budgetExhaustions_( 0 ),
+	maxLateness_( 0 ),
+	lastFired_( 0 ),
+	maxFired_( 0 )
 {
 }
 
@@ -43,7 +66,7 @@ void TimersT< TIME_STAMP >::onCancel()
 template <class TIME_STAMP>
 void TimersT< TIME_STAMP >::clear(bool shouldCallCancel)
 {
-	int maxLoopCount = static_cast<int>(timeQueue_.size());
+	int maxLoopCount = (int)timeQueue_.size();
 
 	while (!timeQueue_.empty())
 	{
@@ -70,23 +93,13 @@ void TimersT< TIME_STAMP >::clear(bool shouldCallCancel)
 	timeQueue_ = PriorityQueue();
 }
 
-template <class TIME>
-class IsNotCancelled
-{
-public:
-	bool operator()( const TIME * pTime )
-	{
-		return !pTime->isCancelled();
-	}
-};
-
 template <class TIME_STAMP>
 void TimersT< TIME_STAMP >::purgeCancelledTimes()
 {
 	typename PriorityQueue::Container & container = timeQueue_.container();
 	typename PriorityQueue::Container::iterator newEnd =
 		std::partition( container.begin(), container.end(),
-			IsNotCancelled< Time >() );
+			[](const Time* time) { return !time->canPurge(); } );
 
 	for (typename PriorityQueue::Container::iterator iter = newEnd;
 		iter != container.end();
@@ -104,21 +117,33 @@ void TimersT< TIME_STAMP >::purgeCancelledTimes()
 }
 
 template <class TIME_STAMP>
-int TimersT< TIME_STAMP >::process(TimeStamp now)
+int TimersT< TIME_STAMP >::process(TimeStamp now, size_t maxCallbacks)
 {
 	int numFired = 0;
+	lastFired_ = 0;
 
 	while ((!timeQueue_.empty()) && (
 		timeQueue_.top()->time() <= now ||
 		timeQueue_.top()->isCancelled()))
 	{
+		// 已取消节点不占用回调预算，否则取消洪峰会阻塞仍然有效的定时器。
+		// Cancelled nodes do not consume callback budget, so cancellation bursts cannot block live timers.
+		if (!timeQueue_.top()->isCancelled() && maxCallbacks > 0 &&
+			static_cast<size_t>(numFired) >= maxCallbacks)
+		{
+			++budgetExhaustions_;
+			break;
+		}
+
 		Time * pTime = pProcessingNode_ = timeQueue_.top();
 		timeQueue_.pop();
 
 		if (!pTime->isCancelled())
 		{
+			const uint64 lateness = static_cast<uint64>(now - pTime->time());
+			maxLateness_ = std::max(maxLateness_, lateness);
 			++numFired;
-			pTime->triggerTimer();
+			skippedIntervals_ += pTime->triggerTimer(now);
 		}
 
 		if (!pTime->isCancelled())
@@ -136,6 +161,8 @@ int TimersT< TIME_STAMP >::process(TimeStamp now)
 
 	pProcessingNode_ = NULL;
 	lastProcessTime_ = now;
+	lastFired_ = static_cast<uint64>(numFired);
+	maxFired_ = std::max(maxFired_, lastFired_);
 	return numFired;
 }
 
@@ -240,8 +267,10 @@ TimersT< TIME_STAMP >::Time::Time( TimersBase & owner,
 }
 
 template <class TIME_STAMP>
-void TimersT< TIME_STAMP >::Time::triggerTimer()
+uint64 TimersT< TIME_STAMP >::Time::triggerTimer(TimeStamp now)
 {
+	uint64 skippedIntervals = 0;
+
 	if (!this->isCancelled())
 	{
 		state_ = TIME_EXECUTING;
@@ -257,8 +286,22 @@ void TimersT< TIME_STAMP >::Time::triggerTimer()
 	if (!this->isCancelled())
 	{
 		time_ += interval_;
+
+		// 实时服务器不能逐次补跑已经失去时效性的周期回调。保留原相位并直接跳到未来，
+		// 避免慢 Tick 触发 Timer 洪峰并进一步拖慢网络和脚本主循环。
+		// Real-time servers must not replay stale periodic callbacks one by one. Preserve phase and
+		// jump directly into the future to prevent a slow tick from amplifying timer, network, and script backlog.
+		if (interval_ > 0 && time_ <= now)
+		{
+			const TimeStamp intervals = ((now - time_) / interval_) + 1;
+			time_ += intervals * interval_;
+			skippedIntervals = static_cast<uint64>(intervals);
+		}
+
 		state_ = TIME_PENDING;
 	}
+
+	return skippedIntervals;
 }
 
 }

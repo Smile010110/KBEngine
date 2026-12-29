@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved.
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_POSTGRESQL_ENTITY_TABLE_H
 #define KBE_POSTGRESQL_ENTITY_TABLE_H
@@ -81,7 +99,9 @@ private:
 
 /*
 	PostgreSQL实体表实现
+	PostgreSQL entity-table implementation.
 	实体属性映射不能直接复用 MySQL 方言，PostgreSQL 字段生成在这个类型里维护。
+	Entity property mapping cannot reuse MySQL syntax, so this type owns PostgreSQL column generation.
 */
 class EntityTablePostgresql : public EntityTable
 {

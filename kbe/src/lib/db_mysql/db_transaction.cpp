@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "db_interface_mysql.h"
 #include "db_transaction.h"
@@ -19,7 +37,6 @@ static std::string SQL_COMMIT = "COMMIT";
 //-------------------------------------------------------------------------------------
 DBTransaction::DBTransaction(DBInterface* pdbi, bool autostart):
 	pdbi_(pdbi),
-	active_(false),
 	committed_(false),
 	autostart_(autostart)
 {
@@ -37,24 +54,38 @@ DBTransaction::~DBTransaction()
 //-------------------------------------------------------------------------------------
 bool DBTransaction::start()
 {
-	if (active_)
-		return true;
-
 	committed_ = false;
 
+	// 事务启动失败交由 DB 工作线程分类、重试或报告；不能因不可重试错误终止整个进程。
 	if (!pdbi_->query(SQL_START_TRANSACTION, false))
 		return false;
 
 	static_cast<DBInterfaceMysql*>(pdbi_)->inTransaction(true);
-	active_ = true;
 	return true;
 }
 
 //-------------------------------------------------------------------------------------
 void DBTransaction::end()
 {
-	if (active_ && !committed_)
-		rollback();
+	if (!committed_ && !static_cast<DBInterfaceMysql*>(pdbi_)->hasLostConnection())
+	{
+		try
+		{
+			WARNING_MSG( "DBTransaction::~DBTransaction: "
+					"Rolling back\n" );
+
+			pdbi_->query(SQL_ROLLBACK, false);
+		}
+		catch (DBException & e)
+		{
+			if (e.isLostConnection())
+			{
+				static_cast<DBInterfaceMysql*>(pdbi_)->hasLostConnection(true);
+			}
+		}
+	}
+
+	static_cast<DBInterfaceMysql*>(pdbi_)->inTransaction(false);
 }
 
 //-------------------------------------------------------------------------------------
@@ -64,14 +95,24 @@ bool DBTransaction::shouldRetry() const
 }
 
 //-------------------------------------------------------------------------------------
-bool DBTransaction::commit()
+DBTransactionResult DBTransaction::commit()
 {
-	KBE_ASSERT(active_ && !committed_);
+	KBE_ASSERT(!committed_);
 
 	uint64 startTime = timestamp();
 
-	if (!pdbi_->query(SQL_COMMIT, false))
-		return false;
+	try
+	{
+		pdbi_->query(SQL_COMMIT, false);
+	}
+	catch (DBException & e)
+	{
+		// COMMIT 发送后连接丢失时服务端可能已经提交，重连只能恢复会话，不能证明原事务结果。
+		// If the connection dies after COMMIT is sent, the server may have committed; reconnecting restores only the session and cannot prove the outcome.
+		const bool lostConnection = e.isLostConnection();
+		static_cast<DBInterfaceMysql*>(pdbi_)->processException(e);
+		return lostConnection ? DB_TRANSACTION_UNKNOWN : DB_TRANSACTION_NOT_COMMITTED;
+	}
 
 	uint64 duration = timestamp() - startTime;
 	if(duration > stampsPerSecond() * 0.2f)
@@ -81,44 +122,7 @@ bool DBTransaction::commit()
 	}
 
 	committed_ = true;
-	active_ = false;
-	static_cast<DBInterfaceMysql*>(pdbi_)->inTransaction(false);
-	return true;
-}
-
-//-------------------------------------------------------------------------------------
-bool DBTransaction::rollback()
-{
-	if (!active_)
-		return true;
-
-	DBInterfaceMysql* pMysql = static_cast<DBInterfaceMysql*>(pdbi_);
-	bool success = true;
-
-	// 连接已经断开时事务由服务端释放，本地只需要清理事务状态。
-	if (!pMysql->hasLostConnection())
-	{
-		try
-		{
-			success = pdbi_->query(SQL_ROLLBACK, false);
-		}
-		catch (DBException& e)
-		{
-			if (e.isLostConnection())
-				pMysql->hasLostConnection(true);
-
-			success = false;
-		}
-		catch (...)
-		{
-			success = false;
-		}
-	}
-
-	active_ = false;
-	committed_ = false;
-	pMysql->inTransaction(false);
-	return success;
+	return DB_TRANSACTION_COMMITTED;
 }
 
 }

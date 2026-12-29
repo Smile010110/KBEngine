@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "websocket_protocol.h"
 #include "common/memorystream.h"
@@ -7,25 +25,22 @@
 #include "network/packet.h"
 #include "common/base64.h"
 #include "common/sha1.h"
-#include <limits>
 
 #if KBE_PLATFORM == PLATFORM_WIN32
+#if !defined(KBE_USE_VCPKG_OPENSSL)
 #ifdef _DEBUG
+#pragma comment(lib, "libeay32_d.lib")
+#pragma comment(lib, "ssleay32_d.lib")
 #else
+#pragma comment(lib, "libeay32.lib")
+#pragma comment(lib, "ssleay32.lib")
+#endif
 #endif
 #endif
 
 namespace KBEngine{
 namespace Network{
 namespace websocket{
-namespace
-{
-inline int toIntSize(size_t v)
-{
-	KBE_ASSERT(v <= static_cast<size_t>(std::numeric_limits<int>::max()));
-	return static_cast<int>(v);
-}
-}
 
 //-------------------------------------------------------------------------------------
 bool WebSocketProtocol::isWebSocketProtocol(MemoryStream* s)
@@ -42,10 +57,8 @@ bool WebSocketProtocol::isWebSocketProtocol(MemoryStream* s)
 
 	(*s) >> data;
 
-	KBE_ASSERT(rpos <= static_cast<size_t>(std::numeric_limits<int>::max()));
-	KBE_ASSERT(wpos <= static_cast<size_t>(std::numeric_limits<int>::max()));
-	s->rpos(static_cast<int>(rpos));
-	s->wpos(static_cast<int>(wpos));
+	s->rpos(rpos);
+	s->wpos(wpos);
 
 	size_t fi = data.find("Sec-WebSocket-Key");
 	if(fi == std::string::npos)
@@ -90,10 +103,8 @@ bool WebSocketProtocol::handshake(Network::Channel* pChannel, MemoryStream* s)
 	
 	if(header_and_data.size() != 2)
 	{
-		KBE_ASSERT(rpos <= static_cast<size_t>(std::numeric_limits<int>::max()));
-		KBE_ASSERT(wpos <= static_cast<size_t>(std::numeric_limits<int>::max()));
-		s->rpos(static_cast<int>(rpos));
-		s->wpos(static_cast<int>(wpos));
+		s->rpos(rpos);
+		s->wpos(wpos);
 		return false;
 	}
 
@@ -138,10 +149,8 @@ bool WebSocketProtocol::handshake(Network::Channel* pChannel, MemoryStream* s)
 	findIter = headers.find("Sec-WebSocket-Key");
 	if(findIter == headers.end())
 	{
-		KBE_ASSERT(rpos <= static_cast<size_t>(std::numeric_limits<int>::max()));
-		KBE_ASSERT(wpos <= static_cast<size_t>(std::numeric_limits<int>::max()));
-		s->rpos(static_cast<int>(rpos));
-		s->wpos(static_cast<int>(wpos));
+		s->rpos(rpos);
+		s->wpos(wpos);
 		return false;
 	}
 
@@ -150,10 +159,8 @@ bool WebSocketProtocol::handshake(Network::Channel* pChannel, MemoryStream* s)
 	findIter = headers.find("Host");
 	if(findIter == headers.end())
 	{
-		KBE_ASSERT(rpos <= static_cast<size_t>(std::numeric_limits<int>::max()));
-		KBE_ASSERT(wpos <= static_cast<size_t>(std::numeric_limits<int>::max()));
-		s->rpos(static_cast<int>(rpos));
-		s->wpos(static_cast<int>(wpos));
+		s->rpos(rpos);
+		s->wpos(wpos);
 		return false;
 	}
 
@@ -187,13 +194,13 @@ bool WebSocketProtocol::handshake(Network::Channel* pChannel, MemoryStream* s)
 
 	Network::Bundle* pBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
 	(*pBundle) << ackHandshake;
-	(*pBundle).pCurrPacket()->wpos(toIntSize((*pBundle).pCurrPacket()->wpos() - 1));
+	(*pBundle).pCurrPacket()->wpos((*pBundle).pCurrPacket()->wpos() - 1);
 	pChannel->send(pBundle);
 	return true;
 }
 
 //-------------------------------------------------------------------------------------
-int WebSocketProtocol::makeFrame(WebSocketProtocol::FrameType frame_type, 
+size_t WebSocketProtocol::makeFrame(WebSocketProtocol::FrameType frame_type,
 	Packet * pInPacket, Packet * pOutPacket)
 {
 	uint64 size = pInPacket->length(); 
@@ -222,8 +229,7 @@ int WebSocketProtocol::makeFrame(WebSocketProtocol::FrameType frame_type,
 		(*pOutPacket) << size;
 	}
 
-	KBE_ASSERT(pOutPacket->length() <= static_cast<size_t>(std::numeric_limits<int>::max()));
-	return static_cast<int>(pOutPacket->length());
+	return pOutPacket->length();
 }
 
 //-------------------------------------------------------------------------------------
@@ -251,13 +257,12 @@ int WebSocketProtocol::getFrame(Packet * pPacket, uint8& msg_opcode, uint8& msg_
 		+---------------------------------------------------------------+
 	*/
 
-	// 不足3字节，需要继续等待
-	KBE_ASSERT(pPacket->length() <= static_cast<size_t>(std::numeric_limits<int>::max()));
-	int remainSize = 3 - static_cast<int>(pPacket->length());
-	if(remainSize > 0) 
+	// 基础帧头只有两个字节；额外长度和 mask key 在各自分支继续做精确检查。
+	// The base frame header is two bytes; extended lengths and mask keys are checked precisely in their own branches.
+	if(pPacket->length() < 2)
 	{
 		frameType = INCOMPLETE_FRAME;
-		return remainSize;
+		return static_cast<int>(2 - pPacket->length());
 	}
 	
 	// 第一个字节, 最高位用于描述消息是否结束, 最低4位用于描述消息类型
@@ -266,6 +271,7 @@ int WebSocketProtocol::getFrame(Packet * pPacket, uint8& msg_opcode, uint8& msg_
 
 	msg_opcode = bytedata & 0x0F;
 	msg_fin = (bytedata >> 7) & 0x01;
+	const bool hasReservedBits = (bytedata & 0x70) != 0;
 
 	// 第二个字节, 消息的第二个字节主要用于描述掩码和消息长度, 最高位用0或1来描述是否有掩码处理
 	(*pPacket) >> bytedata;
@@ -285,12 +291,10 @@ int WebSocketProtocol::getFrame(Packet * pPacket, uint8& msg_opcode, uint8& msg_
 	else if(msg_length_field == 126) 
 	{ 
 		// 不足2字节，需要继续等待
-		KBE_ASSERT(pPacket->length() <= static_cast<size_t>(std::numeric_limits<int>::max()));
-		remainSize = 2 - static_cast<int>(pPacket->length());
-		if(remainSize > 0) 
+		if(pPacket->length() < 2)
 		{
 			frameType = INCOMPLETE_FRAME;
-			return remainSize;
+			return static_cast<int>(2 - pPacket->length());
 		}
 	
 		uint8 bytedata1, bytedata2;
@@ -300,12 +304,10 @@ int WebSocketProtocol::getFrame(Packet * pPacket, uint8& msg_opcode, uint8& msg_
 	else if(msg_length_field == 127) 
 	{
 		// 不足8字节，需要继续等待
-		KBE_ASSERT(pPacket->length() <= static_cast<size_t>(std::numeric_limits<int>::max()));
-		remainSize = 8 - static_cast<int>(pPacket->length());
-		if(remainSize > 0) 
+		if(pPacket->length() < 8)
 		{
 			frameType = INCOMPLETE_FRAME;
-			return remainSize;
+			return static_cast<int>(8 - pPacket->length());
 		}
 		
 		uint8 *pDatas = pPacket->data();
@@ -335,12 +337,10 @@ int WebSocketProtocol::getFrame(Packet * pPacket, uint8& msg_opcode, uint8& msg_
 	if(msg_masked) 
 	{
 		// 不足4字节，需要继续等待
-		KBE_ASSERT(pPacket->length() <= static_cast<size_t>(std::numeric_limits<int>::max()));
-		remainSize = 4 - static_cast<int>(pPacket->length());
-		if(remainSize > 0) 
+		if(pPacket->length() < 4)
 		{
 			frameType = INCOMPLETE_FRAME;
-			return remainSize;
+			return static_cast<int>(4 - pPacket->length());
 		}
 		
 		(*pPacket) >> msg_mask;
@@ -351,6 +351,15 @@ int WebSocketProtocol::getFrame(Packet * pPacket, uint8& msg_opcode, uint8& msg_
 		WARNING_MSG(fmt::format("WebSocketProtocol::getFrame: msglen exceeds the limit! msglen=({}), maxlen={}.\n", 
 			msg_payload_length, NETWORK_MESSAGE_MAX_SIZE));
 
+		frameType = ERROR_FRAME;
+		return 0;
+	}
+
+	// RFC 6455 控制帧不得分片、不得设置 RSV，且 payload 必须使用 7 位长度并限制为 125 字节。
+	// RFC 6455 control frames cannot be fragmented or set RSV bits, and their payload must use the 7-bit length capped at 125 bytes.
+	const bool isControlFrame = msg_opcode >= 0x08;
+	if (hasReservedBits || (isControlFrame && (!msg_fin || msg_length_field > 125 || msg_payload_length > 125)))
+	{
 		frameType = ERROR_FRAME;
 		return 0;
 	}
@@ -373,8 +382,7 @@ bool WebSocketProtocol::decodingDatas(Packet* pPacket, uint8 msg_masked, uint32 
 	if(msg_masked) 
 	{
 		uint8* c = pPacket->data() + pPacket->rpos();
-		KBE_ASSERT(pPacket->length() <= static_cast<size_t>(std::numeric_limits<int>::max()));
-		for(int i=0; i<static_cast<int>(pPacket->length()); i++) {
+		for(int i=0; i<(int)pPacket->length(); i++) {
 			c[i] = c[i] ^ ((uint8*)(&msg_mask))[i % 4];
 		}
 	}
@@ -424,7 +432,7 @@ std::string WebSocketProtocol::getFrameTypeName(FrameType frame_type)
 	{
 		return "PING_FRAME";
 	}
-	else if (frame_type == PONG_FRAME)
+	else if(frame_type == PONG_FRAME)
 	{
 		return "PONG_FRAME";
 	}
@@ -440,4 +448,3 @@ std::string WebSocketProtocol::getFrameTypeName(FrameType frame_type)
 }
 }
 }
-

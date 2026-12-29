@@ -7,5 +7,3 @@ class AdminConfig(AppConfig):
 
     def ready(self):
         import webconsole.signals
-
-

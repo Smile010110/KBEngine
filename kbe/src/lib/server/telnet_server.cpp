@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "telnet_server.h"
@@ -103,7 +121,7 @@ bool TelnetServer::start(std::string passwd, std::string deflayer, u_int16_t por
 }
 
 //-------------------------------------------------------------------------------------
-void TelnetServer::onTelnetHandlerClosed(int fd, TelnetHandler* pTelnetHandler)
+void TelnetServer::onTelnetHandlerClosed(KBESOCKET fd, TelnetHandler* pTelnetHandler)
 {
 	INFO_MSG(fmt::format("TelnetServer::onTelnetHandlerClosed: del handler({})!\n",
 		pTelnetHandler->pEndPoint()->c_str()));
@@ -122,7 +140,7 @@ bool TelnetServer::stop()
 }
 
 //-------------------------------------------------------------------------------------
-void TelnetServer::closeHandler(int fd, TelnetHandler* pTelnetHandler)
+void TelnetServer::closeHandler(KBESOCKET fd, TelnetHandler* pTelnetHandler)
 {
 	TelnetHandlers::iterator iter = handlers_.find(fd);
 	if(iter == handlers_.end() || iter->second.get() != pTelnetHandler)
@@ -133,16 +151,12 @@ void TelnetServer::closeHandler(int fd, TelnetHandler* pTelnetHandler)
 
 	pDispatcher_->deregisterReadFileDescriptor(fd);
 	handlers_.erase(iter);
-
-#if KBE_PLATFORM_UNIX_FAMILY
-	::close(fd);
-#else
-	::closesocket(fd);
-#endif
+	// TelnetHandler 析构会关闭并回收其 endpoint，避免这里先关闭裸 fd 后对象池再次关闭已被复用的描述符。
+	// TelnetHandler destruction closes and reclaims its endpoint, avoiding a second close on a descriptor that may already have been reused.
 }
 
 //-------------------------------------------------------------------------------------
-int	TelnetServer::handleInputNotification(int fd)
+int	TelnetServer::handleInputNotification(KBESOCKET fd)
 {
 	KBE_ASSERT(listener_ == fd);
 
@@ -151,45 +165,34 @@ int	TelnetServer::handleInputNotification(int fd)
 	while(tickcount ++ < 1024)
 	{
 		Network::EndPoint* pNewEndPoint = NULL;
-
 		Network::EventPoller* pPoller = pDispatcher_->pPoller();
-		if (pPoller != NULL && pPoller->supportsCompletion())
+		if(pPoller != NULL && pPoller->supportsCompletion())
 		{
-			// completion listener 只消费 poller completion。
-			// 没有完成的 accepted socket 时直接退出本轮，避免和同步 accept 混用。
+			// 完成后端已经执行 accept，此处只取得已完成 socket，不能再次调用同步 accept。
+			// A completion backend has already performed accept, so consume its completed socket instead of calling synchronous accept again.
 #if KBE_PLATFORM == PLATFORM_WIN32
 			KBESOCKET acceptedSocket = INVALID_SOCKET;
 #else
 			KBESOCKET acceptedSocket = -1;
 #endif
-			if (pPoller->takeAcceptedSocket(fd, acceptedSocket))
-			{
-				pNewEndPoint = Network::EndPoint::createPoolObject(OBJECTPOOL_POINT);
-				pNewEndPoint->setFileDescriptor(acceptedSocket);
-				pNewEndPoint->setnonblocking(true);
-				pNewEndPoint->setnodelay(true);
-
-				u_int16_t networkPort = 0;
-				u_int32_t networkAddr = 0;
-				if (pNewEndPoint->getremoteaddress(&networkPort, &networkAddr) == 0)
-				{
-					pNewEndPoint->addr(networkPort, networkAddr);
-				}
-				else
-				{
-#if KBE_PLATFORM == PLATFORM_WIN32
-					WARNING_MSG(fmt::format("TelnetServer::handleInputNotification: getremoteaddress({}) failed: {}\n",
-						fd, kbe_strerror(WSAGetLastError())));
-#else
-					WARNING_MSG(fmt::format("TelnetServer::handleInputNotification: getremoteaddress({}) failed: {}\n",
-						fd, kbe_strerror()));
-#endif
-				}
-			}
-
-			if (pNewEndPoint == NULL)
-			{
+			if(!pPoller->takeAcceptedSocket(fd, acceptedSocket))
 				break;
+
+			pNewEndPoint = Network::EndPoint::createPoolObject(OBJECTPOOL_POINT);
+			pNewEndPoint->setFileDescriptor(acceptedSocket);
+			pNewEndPoint->setnonblocking(true);
+			pNewEndPoint->setnodelay(true);
+
+			u_int16_t networkPort = 0;
+			u_int32_t networkAddr = 0;
+			if(pNewEndPoint->getremoteaddress(&networkPort, &networkAddr) == 0)
+			{
+				pNewEndPoint->addr(networkPort, networkAddr);
+			}
+			else
+			{
+				WARNING_MSG(fmt::format("TelnetServer::handleInputNotification: getremoteaddress({}) failed: {}\n",
+					fd, kbe_strerror()));
 			}
 		}
 		else
@@ -198,19 +201,6 @@ int	TelnetServer::handleInputNotification(int fd)
 		}
 
 		if(pNewEndPoint == NULL){
-#if KBE_PLATFORM == PLATFORM_WIN32
-			int err = WSAGetLastError();
-			if (err == WSAEWOULDBLOCK || err == WSAEINTR)
-			{
-				break;
-			}
-#else
-			int err = kbe_lasterror();
-			if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR)
-			{
-				break;
-			}
-#endif
 
 			if(tickcount == 1)
 			{
@@ -237,7 +227,7 @@ int	TelnetServer::handleInputNotification(int fd)
 			INFO_MSG(fmt::format("TelnetServer::handleInputNotification: new handler({})!\n",
 				pNewEndPoint->c_str()));
 
-			handlers_[static_cast<int>((*pNewEndPoint))].reset(pTelnetHandler);
+			handlers_[(*pNewEndPoint)].reset(pTelnetHandler);
 
 			std::string s;
 
@@ -250,7 +240,7 @@ int	TelnetServer::handleInputNotification(int fd)
 				s = pTelnetHandler->getWelcome();
 			}
 
-			pNewEndPoint->send(s.c_str(), static_cast<int>(s.size()));
+			pNewEndPoint->send(s.c_str(), (int)s.size());
 		}
 	}
 
@@ -259,3 +249,4 @@ int	TelnetServer::handleInputNotification(int fd)
 
 //-------------------------------------------------------------------------------------
 }
+

@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "fixedarray.h"
 #include "datatypes.h"
@@ -8,14 +26,14 @@ namespace KBEngine{
 
 SCRIPT_METHOD_DECLARE_BEGIN(FixedArray)
 SCRIPT_METHOD_DECLARE("__reduce_ex__",				reduce_ex__,			METH_VARARGS, 0)
-SCRIPT_METHOD_DECLARE("append",						append,					METH_VARARGS, 0)
-SCRIPT_METHOD_DECLARE("count",						count,					METH_VARARGS, 0)
-SCRIPT_METHOD_DECLARE("extend",						extend,					METH_VARARGS, 0)
-SCRIPT_METHOD_DECLARE("index",						index,					METH_VARARGS, 0)
-SCRIPT_METHOD_DECLARE("insert",						insert,					METH_VARARGS, 0)
-SCRIPT_METHOD_DECLARE("pop",						pop,					METH_VARARGS, 0)
-SCRIPT_METHOD_DECLARE("remove",						remove,					METH_VARARGS, 0)
-SCRIPT_METHOD_DECLARE("clear",						clear,					METH_VARARGS, 0)
+SCRIPT_FAST_METHOD("append", __py_append)
+SCRIPT_FAST_METHOD("count", __py_count)
+SCRIPT_FAST_METHOD("extend", __py_extend)
+SCRIPT_FAST_METHOD("index", __py_index)
+SCRIPT_FAST_METHOD("insert", __py_insert)
+SCRIPT_FAST_METHOD("pop", __py_pop)
+SCRIPT_FAST_METHOD("remove", __py_remove)
+SCRIPT_METHOD_DECLARE("clear", clear, METH_NOARGS, 0)
 SCRIPT_METHOD_DECLARE_END()
 
 
@@ -73,14 +91,14 @@ void FixedArray::initialize(std::string strInitData)
 		if (pyVal == NULL)
 		{
 			SCRIPT_ERROR_CHECK();
-			ERROR_MSG(fmt::format("FixedArray({}) initialize({}) error!\n", 
+			ERROR_MSG(fmt::format("FixedArray({}) initialize({}) error!\n",
 				_dataType->aliasName(), strInitData));
 		}
 		else
 		{
 			if (!isSameType(pyVal))
 			{
-				ERROR_MSG(fmt::format("FixedArray({}) initialize({}) error! is not same type\n", 
+				ERROR_MSG(fmt::format("FixedArray({}) initialize({}) error! is not same type\n",
 					_dataType->aliasName(), strInitData));
 				Py_DECREF(pyVal);
 				pyVal = NULL;
@@ -216,39 +234,55 @@ PyObject* FixedArray::createNewItemFromObj(PyObject* pyItem)
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* FixedArray::__py_append(PyObject* self, PyObject* args, PyObject* kwargs)
+PyObject* FixedArray::__py_append(PyObject* self, const script::Args& args)
 {
 	FixedArray* ary = static_cast<FixedArray*>(self);
 	uint32 seq_size = ary->length();
-	return PyBool_FromLong(seq_ass_slice(self, seq_size, seq_size, &*args) == 0);	
+	PyObject* value;
+	if (!args.parse(script::sig::append, &value))
+		return nullptr;
+	PyObject* items = PyTuple_Pack(1, value);
+	if (!items)
+		return nullptr;
+	const int status = seq_ass_slice(self, seq_size, seq_size, items);
+	Py_DECREF(items);
+	if (status != 0 && PyErr_Occurred())
+		return nullptr;
+	return PyBool_FromLong(status == 0);
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* FixedArray::__py_count(PyObject* self, PyObject* args, PyObject* kwargs)
+PyObject* FixedArray::__py_count(PyObject* self, const script::Args& args)
 {
 	FixedArray* ary = static_cast<FixedArray*>(self);
-	PyObject* pyItem = PyTuple_GetItem(args, 0);
+	PyObject* pyItem;
+	if (!args.parse(script::sig::count, &pyItem))
+		return nullptr;
 	int count = 0, cur;
-	for (uint32 i = 0; (cur = ary->findFrom(i, &*pyItem)) >= 0; i = cur + 1)
+	for (uint32 i = 0; (cur = ary->findFrom(i, pyItem)) >= 0; i = cur + 1)
 		++count;
 	return PyLong_FromLong(count);	
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* FixedArray::__py_extend(PyObject* self, PyObject* args, PyObject* kwargs)
+PyObject* FixedArray::__py_extend(PyObject* self, const script::Args& args)
 {
 	FixedArray* ary = static_cast<FixedArray*>(self);
 	uint32 seq_size = ary->length();
-	PyObject* pyItem = PyTuple_GetItem(args, 0);
-	return PyBool_FromLong(seq_ass_slice(self, seq_size, seq_size, &*pyItem) == 0);	
+	PyObject* pyItem;
+	if (!args.parse(script::sig::extend, &pyItem))
+		return nullptr;
+	return PyBool_FromLong(seq_ass_slice(self, seq_size, seq_size, pyItem) == 0);
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* FixedArray::__py_index(PyObject* self, PyObject* args, PyObject* kwargs)
+PyObject* FixedArray::__py_index(PyObject* self, const script::Args& args)
 {
 	FixedArray* ary = static_cast<FixedArray*>(self);
-	PyObject* pyItem = PyTuple_GetItem(args, 0);
-	int index = ary->findFrom(0, &*pyItem);
+	PyObject* pyItem;
+	if (!args.parse(script::sig::index, &pyItem))
+		return nullptr;
+	int index = ary->findFrom(0, pyItem);
 	if (index == -1)
 	{
 		PyErr_SetString(PyExc_ValueError, "FixedArray::index: value not found");
@@ -259,33 +293,28 @@ PyObject* FixedArray::__py_index(PyObject* self, PyObject* args, PyObject* kwarg
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* FixedArray::__py_insert(PyObject* self, PyObject* args, PyObject* kwargs)
+PyObject* FixedArray::__py_insert(PyObject* self, const script::Args& args)
 {
-	const int argsize = (int)PyTuple_Size(args);
-	if (argsize != 2)
-	{
-		PyErr_SetString(PyExc_ValueError, "FixedArray::insert(): takes exactly 2 arguments (array.insert(i, x))");
+	Py_ssize_t before;
+	PyObject* pyobj;
+	if (!args.parse(script::sig::insert, &before, &pyobj))
 		return NULL;
-	}
-
-	int before = PyLong_AsLong(PyTuple_GetItem(args, 0));
-	PyObject* pyobj = PyTuple_GetItem(args, 1);
-	
-	//FixedArray* ary = static_cast<FixedArray*>(self);
-	PyObject* pyTuple = PyTuple_New(1);
-
-	Py_INCREF(pyobj);
-	PyTuple_SET_ITEM(&*pyTuple, 0, pyobj);
-	
-	PyObject* ret = PyBool_FromLong(seq_ass_slice(self, before, before, &*pyTuple) == 0);
+	PyObject* pyTuple = PyTuple_Pack(1, pyobj);
+	if (!pyTuple)
+		return NULL;
+	const int result = seq_ass_slice(self, before, before, pyTuple);
 	Py_DECREF(pyTuple);
-
-	return ret;
+	if (result != 0 && PyErr_Occurred())
+		return NULL;
+	return PyBool_FromLong(result == 0);
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* FixedArray::__py_pop(PyObject* self, PyObject* args, PyObject* kwargs)
+PyObject* FixedArray::__py_pop(PyObject* self, const script::Args& args)
 {
+	Py_ssize_t index = -1;
+	if (!args.parse(script::sig::pop, &index))
+		return NULL;
 	FixedArray* ary = static_cast<FixedArray*>(self);
 	std::vector<PyObject*>& values = ary->getValues();
 	
@@ -295,25 +324,8 @@ PyObject* FixedArray::__py_pop(PyObject* self, PyObject* args, PyObject* kwargs)
 		return NULL;
 	}
 
-	int index = -1;
-
-	if (PyTuple_Size(args) > 0)
-	{
-		PyObject* pyItem = PyTuple_GetItem(args, 0);
-
-		if (pyItem)
-		{
-			index = PyLong_AsLong(pyItem);
-		}
-		else
-		{
-			SCRIPT_ERROR_CHECK();
-			return NULL;
-		}
-	}
-
-	if (index < 0) index += (int)values.size();
-	if (uint32(index) >= values.size())
+	if (index < 0) index += static_cast<Py_ssize_t>(values.size());
+	if (index < 0 || static_cast<size_t>(index) >= values.size())
 	{
 		PyErr_SetString(PyExc_IndexError, "FixedArray.pop: index out of range");
 		return NULL;
@@ -324,9 +336,10 @@ PyObject* FixedArray::__py_pop(PyObject* self, PyObject* args, PyObject* kwargs)
 
 	PyObject* pyTuple = PyTuple_New(0);
 
-	if (seq_ass_slice(self, index, index + 1, &*pyTuple) != 0)
+	if (!pyTuple || seq_ass_slice(self, index, index + 1, pyTuple) != 0)
 	{
-		Py_DECREF(pyTuple);
+		Py_XDECREF(pyTuple);
+		Py_DECREF(pyValue);
 		return NULL;
 	}
 
@@ -335,25 +348,33 @@ PyObject* FixedArray::__py_pop(PyObject* self, PyObject* args, PyObject* kwargs)
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* FixedArray::__py_remove(PyObject* self, PyObject* args, PyObject* kwargs)
+PyObject* FixedArray::__py_remove(PyObject* self, const script::Args& args)
 {
+	PyObject* pyItem = NULL;
+	if (!args.parse(script::sig::remove, &pyItem))
+		return NULL;
+
 	FixedArray* ary = static_cast<FixedArray*>(self);
-	PyObject* pyItem = PyTuple_GetItem(args, 0);
-	int index = ary->findFrom(0, &*pyItem);
+	int index = ary->findFrom(0, pyItem);
 	if (index == -1)
 	{
-		PyErr_SetString(PyExc_ValueError, "FixedArray.remove: value not found");
-		return PyLong_FromLong(-1);
+		if (!PyErr_Occurred())
+			PyErr_SetString(PyExc_ValueError, "FixedArray.remove: value not found");
+		return NULL;
 	}
 
 	PyObject* pyTuple = PyTuple_New(0);
-	PyObject* ret = PyBool_FromLong(seq_ass_slice(self, index, index + 1, &*pyTuple) == 0);
+	if (!pyTuple)
+		return NULL;
+	const int ret = seq_ass_slice(self, index, index + 1, pyTuple);
 	Py_DECREF(pyTuple);
-	return ret;
+	if (ret != 0)
+		return NULL;
+	Py_RETURN_TRUE;
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* FixedArray::__py_clear(PyObject* self, PyObject* args, PyObject* kwargs)
+PyObject* FixedArray::__py_clear(PyObject* self, PyObject* args)
 {
 	FixedArray* ary = static_cast<FixedArray*>(self);
 

@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 namespace KBEngine { 
@@ -19,9 +37,14 @@ INLINE int Bundle::packetsSize() const
 	return (int)i;
 }
 
-INLINE void Bundle::currMsgLength(MessageLength1 v)
+INLINE void Bundle::currMsgLength(size_t v)
 {
-	currMsgLength_ = v;
+	// 当前消息长度最终写入固定宽度协议头，统一在setter拒绝越界，避免各调用点重复不安全窄化。
+	// The current message length is eventually written to a fixed-width protocol header; reject overflow in one setter instead of narrowing unsafely at every caller.
+	if(v > static_cast<size_t>(std::numeric_limits<MessageLength1>::max()))
+		throw std::length_error("Bundle message exceeds MessageLength1");
+
+	currMsgLength_ = static_cast<MessageLength1>(v);
 }
 
 INLINE MessageLength1 Bundle::currMsgLength() const 

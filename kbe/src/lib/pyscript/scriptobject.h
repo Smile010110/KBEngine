@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_SCRIPTOBJECT_H
 #define KBE_SCRIPTOBJECT_H
@@ -8,7 +26,6 @@
 #include "py_macros.h" 
 #include "helper/debug_helper.h"
 #include "common/common.h"
-#include <structmember.h>
 #include <assert.h>
 
 namespace KBEngine{ namespace script{
@@ -304,10 +321,9 @@ public:																						\
 																							\
 		if(mod)																				\
 		{																					\
-			Py_INCREF(&_scriptType);														\
-			if(PyModule_AddObject(mod, name, (PyObject *)&_scriptType) < 0)					\
+			if(PyModule_AddObjectRef(mod, name, (PyObject *)&_scriptType) < 0)				\
 			{																				\
-				ERROR_MSG(fmt::format("registerScript(): PyModule_AddObject({}) error!", name));\
+				ERROR_MSG(fmt::format("registerScript(): PyModule_AddObjectRef({}) error!", name));\
 			}																				\
 		}																					\
 																							\
@@ -483,7 +499,7 @@ public:
 	void incRef() const				{ Py_INCREF((PyObject*)this); }
 	void decRef() const				{ Py_DECREF((PyObject*)this); }
 
-	int refCount() const			{ return int(((PyObject*)this)->ob_refcnt); }
+	int refCount() const			{ return int(Py_REFCNT(this)); }
 	
 	/** 
 		获得对象的描述 

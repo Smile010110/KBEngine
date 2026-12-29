@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #ifndef KBE_PY_MEMORYSTREAM_H
@@ -42,7 +60,7 @@ public:
 	*/
 	static void onInstallScript(PyObject* mod);
 
-	static PyObject* py_new();
+	static PyObject* py_new(PyObject*, PyObject*);
 
 	/**
 	初始化固定字典
@@ -67,18 +85,18 @@ public:
 	PyObject* tp_repr();
 	PyObject* tp_str();
 
-	static PyObject* __py_append(PyObject* self, PyObject* args, PyObject* kwargs);	
-	static PyObject* __py_pop(PyObject* self, PyObject* args, PyObject* kwargs);	
+	static PyObject* __py_append(PyObject* self, const script::Args& args);
+	static PyObject* __py_pop(PyObject* self, const script::Args& args);
 	
 	static Py_ssize_t seq_length(PyObject* self);
 	INLINE int length(void) const;
 
-	static PyObject* __py_bytes(PyObject* self, PyObject* args, PyObject* kwargs);	
+	static PyObject* __py_bytes(PyObject* self, PyObject* args);
 	
-	static PyObject* __py_rpos(PyObject* self, PyObject* args, PyObject* kwargs);
-	static PyObject* __py_wpos(PyObject* self, PyObject* args, PyObject* kwargs);
+	static PyObject* __py_rpos(PyObject* self, const script::Args& args);
+	static PyObject* __py_wpos(PyObject* self, const script::Args& args);
 
-	static PyObject* __py_fill(PyObject* self, PyObject* args, PyObject* kwargs);
+	static PyObject* __py_fill(PyObject* self, const script::Args& args);
 
 protected:
 	MemoryStream stream_;

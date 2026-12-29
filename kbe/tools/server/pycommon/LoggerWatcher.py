@@ -56,6 +56,20 @@ class LoggerWatcher:
 		self.socket = None
 		self.msgBuffer = "".encode()
 
+	@staticmethod
+	def writeString(stream, value):
+		"""
+		写入KBE协议字符串，末尾包含空终止符。
+		Write a KBE protocol string with the trailing null terminator.
+		"""
+		if value is None:
+			value = ""
+		if isinstance(value, bytes):
+			encoded = value
+		else:
+			encoded = str(value).encode("utf-8")
+		stream.write(struct.pack("=%ss" % (len(encoded) + 1), encoded))
+
 	def connect( self, ip, port ):
 		"""
 		连接到logger
@@ -70,53 +84,60 @@ class LoggerWatcher:
 	def close( self ):
 		"""
 		"""
+		self.msgBuffer = b''
 		if self.socket is not None:
 			self.socket.close()
 			self.socket = None
 
-	def registerToLogger( self, uid):
+	def registerToLogger( self, uid, adminToken = None):
 		"""
 		向logger注册
 		"""
 
 		msg = Define.BytesIO()
 		msg.write( struct.pack("=H", Logger_registerLogWatcher ) ) # command
-		msg.write( struct.pack("=H", struct.calcsize("=iIiiccB" + "i" * Define.COMPONENT_END_TYPE + "BB") ) ) # package len	
+		adminToken = "" if adminToken is None else str(adminToken).strip()
+		msg.write( struct.pack("=H", struct.calcsize("=iIiiccB" + "i" * Define.COMPONENT_END_TYPE + "BB") + len(adminToken.encode("utf-8")) + 1) ) # package len
 		msg.write( struct.pack("=i", uid ) )
 		msg.write( struct.pack("=I",0xffffffff) ) # logtypes filter
 		# msg.write( struct.pack("=I",KBELOG_WARNING ) ) # logtypes filter
 		msg.write( struct.pack("=iicc", 0, 0, '\0'.encode(), '\0'.encode())) # globalOrder, groupOrder, date, keyStr
-		msg.write( struct.pack("=B" ,Define.COMPONENT_END_TYPE) ) # component type filter count 
+		msg.write( struct.pack("=B" ,Define.COMPONENT_END_TYPE) ) # component type filter count
 		msg.write( struct.pack("="+"i" * Define.COMPONENT_END_TYPE, *list(range(Define.COMPONENT_END_TYPE)))) # component type filter
 		msg.write( struct.pack("=BB", 0, 1 ) ) # isfind, first
+		self.writeString(msg, adminToken)
 		self.socket.sendall( msg.getvalue() )
 
-	def registerToLoggerForWeb( self, uid, components_check, logtype, globalOrder, groupOrder, searchDate, keystr ):
+	def registerToLoggerForWeb( self, uid, components_check, logtype, globalOrder, groupOrder, searchDate, keystr, adminToken = None ):
 		"""
 		向logger注册
 		"""
 
 		msg = Define.BytesIO()
+		adminToken = "" if adminToken is None else str(adminToken).strip()
 		d1 = str(len(searchDate.encode()))
 		d2 = str(len(keystr.encode()))
 		msg.write( struct.pack("=H", Logger_registerLogWatcher ) ) # command
-		msg.write( struct.pack("=H", struct.calcsize("=iIiiccB" + "i" * Define.COMPONENT_END_TYPE + "BB") + len(searchDate.encode()) + len(keystr.encode())) ) # package len
+		msg.write( struct.pack("=H", struct.calcsize("=iIiiccB" + "i" * Define.COMPONENT_END_TYPE + "BB") + len(searchDate.encode()) + len(keystr.encode()) + len(adminToken.encode("utf-8")) + 1) ) # package len
 		msg.write( struct.pack("=i", uid ) )
 		msg.write( struct.pack("=I",logtype) ) # logtypes filter
 		# msg.write( struct.pack("=I",KBELOG_WARNING ) ) # logtypes filter
 		msg.write( struct.pack("=ii" + d1 + "sc" + d2 + "sc", globalOrder, groupOrder, searchDate.encode() ,'\0'.encode() , keystr.encode(), '\0'.encode() )) # globalOrder, groupOrder, date, keyStr
-		msg.write( struct.pack("=B" ,Define.COMPONENT_END_TYPE) ) # component type filter count 
+		msg.write( struct.pack("=B" ,Define.COMPONENT_END_TYPE) ) # component type filter count
 		msg.write( struct.pack("="+"i" * Define.COMPONENT_END_TYPE, *list(list(components_check)))) # component type filter
 		msg.write( struct.pack("=BB", 0, 1 ) ) # isfind, first
+		self.writeString(msg, adminToken)
 		self.socket.sendall( msg.getvalue() )
 
-	def deregisterFromLogger( self ):
+	def deregisterFromLogger( self, adminToken = None ):
 		"""
 		从logger取消注册
 		"""
 		msg = Define.BytesIO()
+		adminToken = "" if adminToken is None else str(adminToken).strip()
 		msg.write( struct.pack("=H", Logger_deregisterLogWatcher ) ) # command
-		msg.write( struct.pack("=H", 0) ) # package len
+		msg.write( struct.pack("=H", len(adminToken.encode("utf-8")) + 1) ) # package len
+		self.writeString(msg, adminToken)
 		self.socket.sendall( msg.getvalue() )
 
 	def sendActiveTick( self ):
@@ -135,15 +156,15 @@ class LoggerWatcher:
 		if type not in logName2type:
 			print( "invalid log type '%s'" % type )
 			return
-			
+
 		if not isinstance(logStr, bytes):
 			logStr = logStr.encode( "utf-8" )
-		
-		if logStr[-1] != '\n'.encode():
-			logStr += '\n'.encode()
-				
+
+		if not logStr.endswith(b'\n'):
+			logStr += b'\n'
+
 		logSize = len( logStr )
-		
+
 		msg = Define.BytesIO()
 		msg.write( struct.pack("=H", Logger_writeLog ) ) # command
 		msg.write( struct.pack("=H", struct.calcsize("=iIiQiiqII") + logSize ) ) # package len
@@ -154,14 +175,14 @@ class LoggerWatcher:
 		msg.write( struct.pack("=qI", int(time.time()), 0) ) # time, kbetime
 		msg.write( struct.pack("=I", logSize) ) # log size
 		msg.write( logStr )
-		
+
 		#print(struct.calcsize("=iIiQiiqII") + logSize, len(msg.getvalue()))
 		self.socket.sendall( msg.getvalue() )
 
 	def parseLog( self, stream ):
 		"""
 		从数据流中分解日志
-		
+
 		@return: array of bytes
 		"""
 		self.msgBuffer += stream
@@ -169,23 +190,20 @@ class LoggerWatcher:
 		pos = 0
 		result = []
 		while buffLen >= pos + 4:
-			cmdID, dataLen = struct.unpack("=HH", self.msgBuffer[pos:pos + 4])
-			pos += 4
-			if buffLen < pos + dataLen:
-				self.msgBuffer = self.msgBuffer[pos - 4:]
-				return result 
-			
+			cmdID, dataLen = struct.unpack_from("=HH", self.msgBuffer, pos)
+			end = pos + 4 + dataLen
+			if end > buffLen:
+				break
 			if cmdID != CONSOLE_LOG_MSGID:
 				print( "Unknown command.(id = %s)" % cmdID )
-				pos += dataLen
-				continue
+			elif dataLen >= 4:
+				msgLen, = struct.unpack_from("=I", self.msgBuffer, pos + 4)
+				if msgLen <= dataLen - 4:
+					result.append(self.msgBuffer[pos + 8:pos + 8 + msgLen])
+			pos = end
 
-			msgLen, = struct.unpack("=I", self.msgBuffer[pos:pos + 4])
-			pos += 4 
-		
-			result.append( self.msgBuffer[pos:pos + msgLen] )
-			pos += msgLen
-		
+		# 只保留最后一条未收齐的消息，包括不足四字节的消息头。
+		self.msgBuffer = self.msgBuffer[pos:]
 		return result
 
 	def receiveLog( self, callbackFunc, loop = False ):
@@ -200,12 +218,12 @@ class LoggerWatcher:
 				if len( msg ) == 0:
 					print( "Receive 0 bytes, over! fileno '%s'" % self.socket.fileno() )
 					return
-			
+
 				ms = self.parseLog( msg )
 				if ms:
 					callbackFunc( ms )
 				continue
-			
+
 			if not loop:
 				break
 

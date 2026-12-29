@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "pickler.h"
@@ -44,50 +62,32 @@ bool Pickler::initialize(void)
 	}
 	else
 	{
-		ERROR_MSG("PyGC::initialize: can't import pickle!\n");
+		ERROR_MSG("Pickler::initialize: can't import pickle!\n");
 		SCRIPT_ERROR_CHECK();
 		finalise();
 		return false;
 	}
 
-	isInit = picklerMethod_ && unPicklerMethod_;
-
-	if (isInit)
+	// 自定义类从 sys.modules 查找反序列化函数，注册时必须使用同一个模块。
+	pyPickleFuncTableModule_ = PyImport_AddModuleRef("_upf");
+	if (!pyPickleFuncTableModule_)
 	{
-		// 初始化一个unpickle函数表模块， 所有自定义类的unpickle函数都需要在此注册
-		pyPickleFuncTableModule_ = PyImport_AddModule("_upf");
-
-		static struct PyModuleDef moduleDesc =
-		{
-			 PyModuleDef_HEAD_INIT,
-			 "_upf",
-			 "This module is created by KBEngine!",
-			 -1,
-			 NULL
-		};
-
-		PyObject* m = PyModule_Create(&moduleDesc);
-		if (m == NULL)
-		{
-			isInit = false;
-			SCRIPT_ERROR_CHECK();
-			finalise();
-			return false;
-		}
+		SCRIPT_ERROR_CHECK();
+		finalise();
+		return false;
 	}
 
-	return isInit;
+	isInit = true;
+	return true;
 }
 
 //-------------------------------------------------------------------------------------
 void Pickler::finalise(void)
 {
-	Py_XDECREF(picklerMethod_);
-	Py_XDECREF(unPicklerMethod_);
-	
-	picklerMethod_ = NULL;
-	unPicklerMethod_ = NULL;	
-	pyPickleFuncTableModule_ = NULL;
+	isInit = false;
+	Py_CLEAR(picklerMethod_);
+	Py_CLEAR(unPicklerMethod_);
+	Py_CLEAR(pyPickleFuncTableModule_);
 }
 
 //-------------------------------------------------------------------------------------
@@ -107,41 +107,41 @@ std::string Pickler::pickle(PyObject* pyobj)
 {
 	AUTO_SCOPED_PROFILE("pickle");
 
-	PyObject* pyRet = PyObject_CallFunction(picklerMethod_, 
-		const_cast<char*>("(O)"), pyobj);
-	
-	SCRIPT_ERROR_CHECK();
-	
-	if(pyRet)
-	{
-		std::string str;
-		str.assign(PyBytes_AsString(pyRet), PyBytes_Size(pyRet));
-		S_RELEASE(pyRet);
-		return str;
-	}
-	
-	return "";
+	// Python 3.14 起默认协议为 5，存档和跨进程消息继续沿用 3.12 的协议 4。
+	return pickleWithProtocol(pyobj, 4);
 }
 
 //-------------------------------------------------------------------------------------
 std::string Pickler::pickle(PyObject* pyobj, int8 protocol)
 {
 	AUTO_SCOPED_PROFILE("pickleEx");
+	return pickleWithProtocol(pyobj, protocol);
+}
 
-	PyObject* pyRet = PyObject_CallFunction(picklerMethod_, 
-		const_cast<char*>("(Oi)"), pyobj, protocol);
-	
-	SCRIPT_ERROR_CHECK();
-	
-	if(pyRet)
+//-------------------------------------------------------------------------------------
+std::string Pickler::pickleWithProtocol(PyObject* pyobj, int8 protocol)
+{
+	std::string result;
+	if (!tryPickle(pyobj, result, protocol))
+		SCRIPT_ERROR_CHECK();
+	return result;
+}
+
+bool Pickler::tryPickle(PyObject* pyobj, std::string& out, int8 protocol)
+{
+	PyObject* pyRet = PyObject_CallFunction(picklerMethod_, "Oi", pyobj, protocol);
+	if (!pyRet)
+		return false;
+	char* data;
+	Py_ssize_t size;
+	if (PyBytes_AsStringAndSize(pyRet, &data, &size) < 0)
 	{
-		std::string str;
-		str.assign(PyBytes_AsString(pyRet), PyBytes_Size(pyRet));
-		S_RELEASE(pyRet);
-		return str;
+		Py_DECREF(pyRet);
+		return false;
 	}
-	
-	return "";
+	out.assign(data, size);
+	Py_DECREF(pyRet);
+	return true;
 }
 
 //-------------------------------------------------------------------------------------
@@ -149,8 +149,8 @@ PyObject* Pickler::unpickle(const std::string& str)
 {
 	AUTO_SCOPED_PROFILE("unpickle");
 
-	PyObject* pyRet = PyObject_CallFunction(unPicklerMethod_, 
-			const_cast<char*>("(y#)"), str.data(), str.length());
+	PyObject* pyRet = PyObject_CallFunction(unPicklerMethod_,
+		"y#", str.data(), static_cast<Py_ssize_t>(str.size()));
 	
 	if (!pyRet)
 	{

@@ -1,3 +1,23 @@
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
 #include "db_interface_mongodb.h"
 #include "entity_table_mongodb.h"
 #include "kbe_table_mongodb.h"
@@ -11,32 +31,23 @@ namespace KBEngine {
 
 	static KBEngine::thread::ThreadMutex _g_logMutex;
 	static KBEUnordered_map< std::string, uint32 > g_querystatistics;
-	static bool _g_installedWatcher = false;
+	static std::once_flag _g_watcherInitFlag;
 	static bool _g_debug = false;
-	bool   KBEngine::DBInterfaceMongodb::s_mongocInited_ = false;
+	std::once_flag KBEngine::DBInterfaceMongodb::s_mongocInitFlag_;
 
 	static void querystatistics(const char* strCommand)
 	{
 		std::string op(strCommand);
-		
+
 		if (op.empty())
 			return;
 
-		std::transform(op.begin(), op.end(), op.begin(), toupper);
+		// 公共转换函数按无符号字节处理输入，避免 UTF-8 高位字节触发 MSVC ctype 断言。
+		// The shared converter treats input as unsigned bytes and prevents MSVC ctype assertions on UTF-8 high bytes.
+		op = strutil::toUpper(op);
 
-		_g_logMutex.lockMutex();
-
-		KBEUnordered_map< std::string, uint32 >::iterator iter = g_querystatistics.find(op);
-		if (iter == g_querystatistics.end())
-		{
-			g_querystatistics[op] = 1;
-		}
-		else
-		{
-			iter->second += 1;
-		}
-
-		_g_logMutex.unlockMutex();
+		KBEngine::thread::ThreadGuard tg(&_g_logMutex);
+		g_querystatistics[op] += 1;
 	}
 
 	static uint32 watcher_query(std::string cmd)
@@ -99,10 +110,6 @@ namespace KBEngine {
 
 	static void initializeWatcher()
 	{
-		if (_g_installedWatcher)
-			return;
-
-		_g_installedWatcher = true;
 		_g_debug = g_kbeSrvConfig.getDBMgr().debugDBMgr;
 
 		WATCH_OBJECT("db_mongo_querys/select", &KBEngine::watcher_select);
@@ -119,16 +126,21 @@ namespace KBEngine {
 		DBInterface(name),
 		_pMongoClient(NULL),
 		database(NULL),
+		session_(NULL),
 		hasLostConnection_(false),
 		inTransaction_(false),
+		transactionSupported_(false),
+		transactionWarningLogged_(false),
 		lock_(this, false),
-		strError(NULL)
+		lastError_(),
+		lastErrorDomain_(0),
+		lastErrorCode_(0)
 	{
 	}
 
 	DBInterfaceMongodb::~DBInterfaceMongodb()
 	{
-
+		detach();
 	}
 
 	bool DBInterfaceMongodb::initInterface(DBInterface* pdbi)
@@ -144,103 +156,145 @@ namespace KBEngine {
 
 	bool DBInterfaceMongodb::attach(const char* databaseName)
 	{
-		if (!_g_installedWatcher)
-		{
-			initializeWatcher();
-		}
+		std::call_once(_g_watcherInitFlag, initializeWatcher);
 
-
-		// 27017：主服务端口
-		// 27018：分片 / 备份 / 测试常用
-		// 27019：配置服务器常用
+		// MongoDB 默认监听 27017；配置为零时保持驱动和官方部署的共同默认值。
+		// MongoDB listens on 27017 by default; a zero configuration keeps the driver and standard deployment default aligned.
 		if (db_port_ == 0)
 			db_port_ = 27017;
 
-
-		if (databaseName != NULL)
+		if (databaseName != NULL && databaseName[0] != '\0')
 			kbe_snprintf(db_name_, MAX_BUF, "%s", databaseName);
-		else
+		else if (db_name_[0] == '\0')
 			kbe_snprintf(db_name_, MAX_BUF, "%s", "kbenginelab");
 
 		hasLostConnection_ = false;
+		transactionSupported_ = false;
+		transactionWarningLogged_ = false;
+		lastError_.clear();
+		lastErrorDomain_ = 0;
+		lastErrorCode_ = 0;
 
-		if (!s_mongocInited_)
+		// libmongoc 的全局初始化必须在所有客户端之前且全进程仅执行一次。
+		// libmongoc global initialization must run once per process before any client is created.
+		std::call_once(s_mongocInitFlag_, []()
 		{
-			DEBUG_MSG("DBInterfaceMongodb::initInterface: mongoc_init\n");
+			DEBUG_MSG("DBInterfaceMongodb::attach: mongoc_init\n");
 			mongoc_init();
-			s_mongocInited_ = true;
-		} 
+		});
 
-		char uri_string[1024];
-		// kbe_snprintf(uri_string, sizeof(uri_string), "mongodb://%s:%i", db_ip_, db_port_);
-
-		// 构造 MongoDB URI
-			// mongodb://user:password@ip:port/dbname?authSource=admin
-		// char uriStr[512] = { 0 };
-
-		if (strlen(db_username_) > 0)
+		if (db_port_ > 65535)
 		{
-			kbe_snprintf(uri_string, sizeof(uri_string),
-				"mongodb://%s:%s@%s:%d/%s?authSource=%s&maxPoolSize=32",
-				db_username_,
-				db_password_,
-				db_ip_,
-				db_port_,
-				databaseName,
-				databaseName);
-		}
-		else
-		{
-			kbe_snprintf(uri_string, sizeof(uri_string),
-				"mongodb://%s:%d/%s?maxPoolSize=32",
-				db_ip_,
-				db_port_,
-				databaseName);
-		}
-
-		// mongoc_uri_t* uri = mongoc_uri_new(uriStr);
-		// if (!uri)
-		// {
-		// 	ERROR_MSG("DBInterfaceMongodb::attach: invalid mongodb uri\n");
-		// 	return false;
-		// }
-
-
-		_pMongoClient = mongoc_client_new(uri_string);
-		if (!_pMongoClient) {
-			fprintf(stderr, "Invalid hostname or port: %u\n", db_port_);
+			setLastError("MongoDB port is outside the valid range");
 			return false;
 		}
+
+		// 通过结构化 URI API 设置凭据，用户名或密码中的保留字符不会再破坏 URI 解析。
+		// Configure credentials through the structured URI API so reserved characters in usernames or passwords cannot corrupt URI parsing.
+		mongoc_uri_t* uri = mongoc_uri_new_for_host_port(db_ip_, static_cast<uint16_t>(db_port_));
+		if (!uri)
+		{
+			setLastError("Failed to create MongoDB URI");
+			return false;
+		}
+
+		bool uriOK = mongoc_uri_set_database(uri, db_name_) && mongoc_uri_set_appname(uri, "KBEngine-dbmgr");
+		if (db_replicaSet_[0] != '\0')
+		{
+			// 显式副本集名称把 host:port 变为种子地址，使驱动能够发现其他成员并跟随 PRIMARY 切换。
+			// An explicit replica-set name turns host:port into a seed address so the driver can discover members and follow PRIMARY changes.
+			uriOK = uriOK && mongoc_uri_set_option_as_utf8(uri, MONGOC_URI_REPLICASET, db_replicaSet_);
+		}
+
+		if (db_username_[0] != '\0')
+		{
+			// 显式认证数据库适配集中管理的 root@admin；空值继续认证业务库，兼容原有部署。
+			// An explicit authentication database supports centrally managed root@admin users; an empty value preserves application-database authentication.
+			const char* authSource = db_authSource_[0] != '\0' ? db_authSource_ : db_name_;
+			uriOK = uriOK && mongoc_uri_set_username(uri, db_username_) &&
+				mongoc_uri_set_password(uri, db_password_) && mongoc_uri_set_auth_source(uri, authSource);
+		}
+
+		if (!uriOK)
+		{
+			mongoc_uri_destroy(uri);
+			setLastError("Failed to configure MongoDB URI");
+			return false;
+		}
+
+		bson_error_t error = {};
+		_pMongoClient = mongoc_client_new_from_uri_with_error(uri, &error);
+		mongoc_uri_destroy(uri);
+		if (!_pMongoClient)
+		{
+			setLastError(error);
+			return false;
+		}
+
+		mongoc_client_set_error_api(_pMongoClient, MONGOC_ERROR_API_VERSION_2);
 
 		database = mongoc_client_get_database(_pMongoClient, db_name_);
-
-		bson_t* command = BCON_NEW("ping", BCON_INT32(1));
-
-		bson_t reply;
-		bson_error_t error;
-		bool retval = mongoc_client_command_simple(_pMongoClient, "admin", command, NULL, &reply, &error);
-
-		if (!retval) {
-			bson_destroy(command);
-			ERROR_MSG(fmt::format("{}\n", error.message));
+		if (!database)
+		{
+			setLastError("Failed to create MongoDB database handle");
+			detach();
 			return false;
 		}
 
+		bson_t* command = BCON_NEW("hello", BCON_INT32(1));
+		bson_t reply;
+		bool retval = mongoc_client_command_simple(_pMongoClient, "admin", command, NULL, &reply, &error);
 		bson_destroy(command);
+
+		if (!retval)
+		{
+			setLastError(error);
+			bson_destroy(&reply);
+			detach();
+			return false;
+		}
+
+		detectTransactionSupport(&reply);
 		bson_destroy(&reply);
 
-		return retval;
+		return true;
+	}
+
+	bool DBInterfaceMongodb::ping(mongoc_client_t* pMongoClient)
+	{
+		mongoc_client_t* client = pMongoClient ? pMongoClient : _pMongoClient;
+		if (!client)
+		{
+			setLastError("MongoDB client is not attached");
+			return false;
+		}
+
+		bson_t* command = BCON_NEW("ping", BCON_INT32(1));
+		bson_t reply;
+		bson_error_t error = {};
+		bool result = mongoc_client_command_simple(client, "admin", command, NULL, &reply, &error);
+		bson_destroy(command);
+		bson_destroy(&reply);
+		if (!result)
+		{
+			setLastError(error);
+			ERROR_MSG(fmt::format("DBInterfaceMongodb::ping: {}\n", error.message));
+		}
+
+		return result;
 	}
 
 	bool DBInterfaceMongodb::checkEnvironment()
 	{
-		return true;
+		// 环境检查执行真实往返，防止已创建客户端但服务器不可达时继续同步集合。
+		// Perform a real round trip so collection synchronization cannot continue with an unreachable server.
+		return ping();
 	}
 
 	bool DBInterfaceMongodb::createDatabaseIfNotExist()
 	{
-		std::string querycmd = fmt::format("create database {}", db_name_);
-		query(querycmd.c_str(), static_cast<KBEngine::uint32>(querycmd.size()), false);
+		// MongoDB 在首次创建集合或写入文档时惰性创建数据库，无需发送 SQL 风格的建库命令。
+		// MongoDB creates a database lazily on the first collection creation or document write, so no SQL-style command is required.
 		return true;
 	}
 
@@ -269,17 +323,146 @@ namespace KBEngine {
 
 	bool DBInterfaceMongodb::detach()
 	{
-		if (mongo())
+		if (session_)
+		{
+			abortTransaction();
+		}
+
+		if (database)
 		{
 			mongoc_database_destroy(database);
-			mongoc_client_destroy(_pMongoClient);
-			// mongoc_cleanup();
-			// _pMongoClient = NULL;
-			_pMongoClient = NULL;
 			database = NULL;
 		}
 
+		if (_pMongoClient)
+		{
+			mongoc_client_destroy(_pMongoClient);
+			_pMongoClient = NULL;
+		}
+
+		inTransaction_ = false;
+		transactionSupported_ = false;
+
 		return true;
+	}
+
+	void DBInterfaceMongodb::detectTransactionSupport(const bson_t* helloReply)
+	{
+		bson_iter_t iter;
+		int32 maxWireVersion = 0;
+		bool isReplicaSet = false;
+		bool isSharded = false;
+
+		if (bson_iter_init_find(&iter, helloReply, "maxWireVersion") && BSON_ITER_HOLDS_NUMBER(&iter))
+			maxWireVersion = static_cast<int32>(bson_iter_as_int64(&iter));
+
+		if (bson_iter_init_find(&iter, helloReply, "setName") && BSON_ITER_HOLDS_UTF8(&iter))
+			isReplicaSet = bson_iter_utf8(&iter, NULL)[0] != '\0';
+
+		if (bson_iter_init_find(&iter, helloReply, "msg") && BSON_ITER_HOLDS_UTF8(&iter))
+			isSharded = strcmp(bson_iter_utf8(&iter, NULL), "isdbgrid") == 0;
+
+		// 多文档事务要求 MongoDB 4.0+ 副本集或分片集群；独立实例继续依赖单文档原子性。
+		// Multi-document transactions require MongoDB 4.0+ on a replica set or sharded cluster; standalone servers retain single-document atomicity.
+		transactionSupported_ = maxWireVersion >= 7 && (isReplicaSet || isSharded);
+	}
+
+	bool DBInterfaceMongodb::appendSession(bson_t* options)
+	{
+		if (!session_ || !inTransaction_)
+			return true;
+
+		bson_error_t error = {};
+		if (mongoc_client_session_append(session_, options, &error))
+			return true;
+
+		setLastError(error);
+		return false;
+	}
+
+	bool DBInterfaceMongodb::beginTransaction()
+	{
+		if (!transactionSupported_)
+		{
+			if (!transactionWarningLogged_)
+			{
+				// 独立 MongoDB 不支持多文档事务，只记录一次降级信息以免每个 DB 任务刷屏。
+				// Standalone MongoDB does not support multi-document transactions, so log the atomicity fallback only once per connection.
+				WARNING_MSG("DBInterfaceMongodb::beginTransaction: server topology does not support multi-document transactions; using single-document atomicity.\n");
+				transactionWarningLogged_ = true;
+			}
+			return true;
+		}
+
+		KBE_ASSERT(session_ == NULL && !inTransaction_);
+		bson_error_t error = {};
+		session_ = mongoc_client_start_session(_pMongoClient, NULL, &error);
+		if (!session_)
+		{
+			setLastError(error);
+			return false;
+		}
+
+		if (!mongoc_client_session_start_transaction(session_, NULL, &error))
+		{
+			setLastError(error);
+			mongoc_client_session_destroy(session_);
+			session_ = NULL;
+			return false;
+		}
+
+		inTransaction(true);
+		return true;
+	}
+
+	DBTransactionResult DBInterfaceMongodb::commitTransaction()
+	{
+		if (!session_)
+			return DB_TRANSACTION_COMMITTED;
+
+		bson_t reply;
+		bson_error_t error = {};
+		if (!mongoc_client_session_commit_transaction(session_, &reply, &error))
+		{
+			setLastError(error);
+			// 官方驱动通过 error label 标记无法确定的提交；网络错误也必须保守归类为 UNKNOWN。
+			// The official driver marks indeterminate commits with an error label; network failures are also conservatively UNKNOWN.
+			const bool unknown = mongoc_error_has_label(&reply, "UnknownTransactionCommitResult") ||
+				mongodb::DBException(this).isLostConnection();
+			bson_destroy(&reply);
+			// commitTransaction 一旦返回，驱动不允许再对同一事务调用 abort；这里只丢弃本地会话且绝不重放结果不确定的提交。
+			// Once commitTransaction returns, the driver forbids aborting that transaction; discard only the local session and never replay an indeterminate commit.
+			mongoc_client_session_destroy(session_);
+			session_ = NULL;
+			inTransaction(false);
+			return unknown ? DB_TRANSACTION_UNKNOWN : DB_TRANSACTION_NOT_COMMITTED;
+		}
+
+		bson_destroy(&reply);
+		mongoc_client_session_destroy(session_);
+		session_ = NULL;
+		inTransaction(false);
+		return DB_TRANSACTION_COMMITTED;
+	}
+
+	bool DBInterfaceMongodb::abortTransaction()
+	{
+		if (!session_)
+			return true;
+
+		bson_error_t error = {};
+		bool result = mongoc_client_session_abort_transaction(session_, &error);
+		if (!result)
+		{
+			setLastError(error);
+			WARNING_MSG(fmt::format("DBInterfaceMongodb::abortTransaction: {}\n", error.message));
+		}
+
+		mongoc_client_session_destroy(session_);
+		session_ = NULL;
+		if (inTransaction_)
+			inTransaction(false);
+		return result;
 	}
 
 	EntityTable* DBInterfaceMongodb::createEntityTable(EntityTables* pEntityTables)
@@ -291,106 +474,141 @@ namespace KBEngine {
 	{
 		KBE_ASSERT(tableName != NULL);
 
-		// DEBUG_MSG(fmt::format("DBInterfaceMongodb::dropEntityTableFromDB: {}.\n", tableName));
+		mongoc_collection_t* collection = mongoc_database_get_collection(database, tableName);
+		bson_t options;
+		bson_init(&options);
+		bson_error_t error = {};
+		bool result = appendSession(&options) && mongoc_collection_drop_with_opts(collection, &options, &error);
+		if (!result && error.message[0] != '\0')
+		{
+			setLastError(error);
+			ERROR_MSG(fmt::format("DBInterfaceMongodb::dropEntityTableFromDB({}): {}\n", tableName, error.message));
+		}
 
-		return true; 
-		// char sql_str[MAX_BUF];
-		// kbe_snprintf(sql_str, MAX_BUF, "Drop table if exists %s;", tableName);
-		// return query(sql_str, strlen(sql_str));
+		bson_destroy(&options);
+		mongoc_collection_destroy(collection);
+		return result;
 	}
 
 	bool DBInterfaceMongodb::dropEntityTableItemFromDB(const char* tableName, const char* tableItemName)
 	{
 		KBE_ASSERT(tableName != NULL && tableItemName != NULL);
 
-		// DEBUG_MSG(fmt::format("DBInterfaceMongodb::dropEntityTableItemFromDB: {} {}.\n",
-		// 	tableName, tableItemName));
+		// MongoDB 没有集合级字段定义，用一次多文档 $unset 删除旧属性以完成实体定义收敛。
+		// MongoDB has no collection-level field schema, so a multi-document $unset converges stored entities after a property is removed.
+		bson_t selector;
+		bson_t unsetFields;
+		bson_t update;
+		bson_init(&selector);
+		bson_init(&unsetFields);
+		bson_init(&update);
+		BSON_APPEND_UTF8(&unsetFields, tableItemName, "");
+		BSON_APPEND_DOCUMENT(&update, "$unset", &unsetFields);
 
-		return true;
-		// char sql_str[MAX_BUF];
-		// kbe_snprintf(sql_str, MAX_BUF, "alter table %s drop column %s;", tableName, tableItemName);
-		// return query(sql_str, strlen(sql_str));
+		bool result = updateCollection(tableName, MONGOC_UPDATE_MULTI_UPDATE, &selector, &update, NULL);
+		bson_destroy(&update);
+		bson_destroy(&unsetFields);
+		bson_destroy(&selector);
+		return result;
 	}
 
-	bool DBInterfaceMongodb::query(const char* cmd, uint32 size, bool printlog, MemoryStream* result)
+	bool DBInterfaceMongodb::query(const char* cmd, size_t size, bool printlog, MemoryStream* result)
 	{
+		if (!cmd || size == 0)
+		{
+			setLastError("MongoDB query command is empty");
+			return false;
+		}
+
+		lastquery_.assign(cmd, size);
 		if (_pMongoClient == NULL)
 		{
 			if (printlog)
 			{
-				ERROR_MSG(fmt::format("DBInterfaceMongodb::query: has no attach(db).sql:({})\n", lastquery_));
+				ERROR_MSG(fmt::format("DBInterfaceMongodb::query: client is not attached, command=({})\n", lastquery_));
 			}
 
 			if (result)
-				write_query_result(result);
+			{
+				uint32 nfields = 0;
+				uint64 affectedRows = 0;
+				uint64 lastInsertID = 0;
+				(*result) << nfields << affectedRows << lastInsertID;
+			}
 
 			return false;
 		}
-
-		/*querystatistics(cmd, size);
-
-		lastquery_.assign(cmd, size);*/
 
 		if (_g_debug)
 		{
 			DEBUG_MSG(fmt::format("DBInterfaceMongodb::query({:p}): {}\n", (void*)this, lastquery_));
 		}
 
-		return result == NULL || write_query_result(result, cmd);
+		// 无回调的原始命令仍必须执行，临时流只用于消费 DBInterface 统一结果格式。
+		// Raw commands without a callback must still execute; a scratch stream only consumes the common DBInterface result format.
+		MemoryStream scratch;
+		return write_query_result(result ? result : &scratch, lastquery_.c_str());
 	}
 
 	bool DBInterfaceMongodb::write_query_result(MemoryStream* result, const char* cmd)
 	{
-		if (result == NULL)
+		if (result == NULL || cmd == NULL)
 		{
-			return true;
+			setLastError("MongoDB query result or command is null");
+			return false;
 		}
 
 		std::string strCommand(cmd);
-
-		std::size_t index = strCommand.find_first_of(".");
-		std::string str_tableName = strCommand.substr(0, index);
-
-		std::string strQuerCommand = strCommand.substr(index + 1, strCommand.length());
-
-		std::size_t k = strQuerCommand.find_first_of("(");
-		std::string str_operationType = strQuerCommand.substr(0, k);
-
-		std::size_t h = strQuerCommand.length();
-
-		std::string t_command = strQuerCommand.substr(k + 1, h - k - 2);
-
-		std::vector<std::string> strArrayCmd = splitParameter(t_command);
-
-		bool isFindOp = false; //判断是否是查询操作
+		bool returnsRows = false;
 		bool resultFlag = false;
 
-		if (str_operationType == "find")
+		if (!strCommand.empty() && strCommand[0] == '{')
 		{
-			isFindOp = true;
-			resultFlag = executeFindCommand(result, strArrayCmd, str_tableName.c_str());
-		}
-		else if (str_operationType == "update")
-		{
-			resultFlag = executeUpdateCommand(strArrayCmd, str_tableName.c_str());
-		}
-		else if (str_operationType == "remove")
-		{
-			resultFlag = executeRemoveCommand(strArrayCmd, str_tableName.c_str());
-		}
-		else if (str_operationType == "insert")
-		{
-			
-			resultFlag = executeInsertCommand(strArrayCmd, str_tableName.c_str());
+			returnsRows = true;
+			resultFlag = executeFunctionCommand(result, strCommand);
 		}
 		else
 		{
-			strArrayCmd.clear();
-			resultFlag = executeFunctionCommand(result, strCommand);
+			std::size_t index = strCommand.find('.');
+			std::size_t open = strCommand.find('(', index == std::string::npos ? 0 : index + 1);
+			if (index == std::string::npos || open == std::string::npos || strCommand.back() != ')')
+			{
+				setLastError("Invalid MongoDB command syntax");
+			}
+			else
+			{
+				std::string tableName = strCommand.substr(0, index);
+				std::string operation = strCommand.substr(index + 1, open - index - 1);
+				std::string arguments = strCommand.substr(open + 1, strCommand.size() - open - 2);
+				std::vector<std::string> commandArguments = splitParameter(arguments);
+
+				if (operation == "find")
+				{
+					returnsRows = true;
+					resultFlag = executeFindCommand(result, commandArguments, tableName.c_str());
+				}
+				else if (operation == "update")
+				{
+					resultFlag = executeUpdateCommand(commandArguments, tableName.c_str());
+				}
+				else if (operation == "remove")
+				{
+					resultFlag = executeRemoveCommand(commandArguments, tableName.c_str());
+				}
+				else if (operation == "insert")
+				{
+					resultFlag = executeInsertCommand(commandArguments, tableName.c_str());
+				}
+				else
+				{
+					setLastError("Unsupported MongoDB collection operation");
+				}
+			}
 		}
 
-		//除了查询操作，其它操作都没有结果集，所以要压入默认值，查询失败的时候也要压入默认值
-		if (!isFindOp || (isFindOp && !resultFlag))
+		// 写操作和失败的读操作使用 DBInterface 约定的空结果头，保持脚本回调解码一致。
+		// Writes and failed reads use the empty DBInterface result header so script callbacks decode a consistent payload.
+		if (!returnsRows || !resultFlag)
 		{
 			uint32 nfields = 0;
 			uint64 affectedRows = 0;
@@ -408,17 +626,78 @@ namespace KBEngine {
 	{
 		if (_pMongoClient == NULL)
 		{
-			ERROR_MSG("DBInterfaceMysql::query: has no attach(db).\n");
+			setLastError("MongoDB client is not attached");
+			ERROR_MSG("DBInterfaceMongodb::getTableNames: client is not attached.\n");
 			return false;
 		}
 
 		tableNames.clear();
+		bson_t options;
+		bson_init(&options);
+		bson_error_t error = {};
+		if (!appendSession(&options))
+		{
+			bson_destroy(&options);
+			return false;
+		}
+
+		char** names = mongoc_database_get_collection_names_with_opts(database, &options, &error);
+		bson_destroy(&options);
+		if (!names)
+		{
+			setLastError(error);
+			ERROR_MSG(fmt::format("DBInterfaceMongodb::getTableNames: {}\n", error.message));
+			return false;
+		}
+
+		// 当前同步调用传入空模式；非空模式按名称子串过滤，保持接口可用于诊断工具。
+		// Synchronization currently passes an empty pattern; non-empty patterns use name substring filtering for diagnostic callers.
+		const std::string filter = pattern ? pattern : "";
+		for (char** name = names; *name != NULL; ++name)
+		{
+			if (filter.empty() || std::string(*name).find(filter) != std::string::npos)
+				tableNames.push_back(*name);
+		}
+
+		bson_strfreev(names);
 
 		return true;
 	}
 
 	bool DBInterfaceMongodb::getTableItemNames(const char* tableName, std::vector<std::string>& itemNames)
 	{
+		KBE_ASSERT(tableName != NULL);
+		itemNames.clear();
+
+		bson_t query;
+		bson_init(&query);
+		std::unique_ptr<MongoCursorGuard> guard = collectionFind(tableName, MONGOC_QUERY_NONE, 0, 1, 0,
+			&query, NULL, NULL);
+		bson_destroy(&query);
+		if (!guard || !guard->cursor())
+			return false;
+
+		const bson_t* document = NULL;
+		if (!mongoc_cursor_next(guard->cursor(), &document))
+		{
+			bson_error_t error = {};
+			if (mongoc_cursor_error(guard->cursor(), &error))
+			{
+				setLastError(error);
+				return false;
+			}
+			return true;
+		}
+
+		// 文档模型没有固定列定义，返回首个文档的顶层键供通用数据库检查逻辑使用。
+		// The document model has no fixed columns, so expose top-level keys from the first document to generic database inspection code.
+		bson_iter_t iter;
+		if (bson_iter_init(&iter, document))
+		{
+			while (bson_iter_next(&iter))
+				itemNames.push_back(bson_iter_key(&iter));
+		}
+
 		return true;
 	}
 
@@ -433,28 +712,51 @@ namespace KBEngine {
 
 	const char* DBInterfaceMongodb::getstrerror()
 	{
-		if (_pMongoClient == NULL)
-			return "_pMongoClient is NULL";
+		if (!lastError_.empty())
+			return lastError_.c_str();
 
-		return strError;
+		return _pMongoClient == NULL ? "MongoDB client is not attached" : "";
 	}
 
 	int DBInterfaceMongodb::getlasterror()
 	{
-		return 0;
+		return static_cast<int>(lastErrorCode_);
+	}
+
+	void DBInterfaceMongodb::setLastError(const bson_error_t& error)
+	{
+		setLastError(error.message, error.domain, error.code);
+	}
+
+	void DBInterfaceMongodb::setLastError(const char* error, uint32 domain, uint32 code)
+	{
+		// 错误文本由接口拥有，避免保存驱动栈上 bson_error_t.message 的悬空指针。
+		// The interface owns the error text so no pointer can outlive a stack-local bson_error_t.message buffer.
+		lastError_ = error ? error : "Unknown MongoDB error";
+		lastErrorDomain_ = domain;
+		lastErrorCode_ = code;
 	}
 
 	bool DBInterfaceMongodb::lock()
 	{
-		//lock_.start();
-		return true;
+		return lock_.start();
 	}
 
 	//-------------------------------------------------------------------------------------
-	bool DBInterfaceMongodb::unlock()
+	DBTransactionResult DBInterfaceMongodb::unlock()
 	{
-		//lock_.commit();
-		//lock_.end();
+		if (!lock_.active())
+			return DB_TRANSACTION_NOT_COMMITTED;
+
+		DBTransactionResult result = lock_.commit();
+		lock_.end();
+		return result;
+	}
+
+	//-------------------------------------------------------------------------------------
+	bool DBInterfaceMongodb::rollback()
+	{
+		lock_.end();
 		return true;
 	}
 
@@ -473,8 +775,8 @@ namespace KBEngine {
 
 	bool DBInterfaceMongodb::isLostConnection(std::exception& e)
 	{
-		mongodb::DBException& dbe = static_cast<mongodb::DBException&>(e);
-		return dbe.isLostConnection();
+		mongodb::DBException* dbe = dynamic_cast<mongodb::DBException*>(&e);
+		return dbe && dbe->isLostConnection();
 	}
 
 	bool DBInterfaceMongodb::processException(std::exception& e)
@@ -482,7 +784,7 @@ namespace KBEngine {
 		mongodb::DBException* dbe = dynamic_cast<mongodb::DBException*>(&e);
 		if (!dbe)
 		{
-			ERROR_MSG(fmt::format("DBInterfaceMongodb::processException: unsupported exception: {}\n", e.what()));
+			ERROR_MSG(fmt::format("DBInterfaceMongodb::processException: unexpected exception type: {}\n", e.what()));
 			return false;
 		}
 
@@ -496,28 +798,19 @@ namespace KBEngine {
 				(void*)this,
 				dbe->what()));
 
-			int attempts = 1;
-
-			while (!this->reattach())
+			// 单次重连失败时把控制权交还线程池，避免数据库不可用期间永久占住一个工作线程。
+			// Return control to the thread pool after one failed reconnect so an unavailable database cannot trap a worker indefinitely.
+			retry = this->reattach();
+			if (retry)
 			{
-				ERROR_MSG(fmt::format("DBInterfaceMongodb::processException: "
-					"Thread {:p} reconnect({}) attempt {} failed({}).\n",
-					(void*)this,
-					db_name_,
-					attempts,
-					getstrerror()));
-
-				KBEngine::sleep(30);
-				++attempts;
+				INFO_MSG(fmt::format("DBInterfaceMongodb::processException: Thread {:p} reconnected({}).\n",
+					(void*)this, db_name_));
 			}
-
-			INFO_MSG(fmt::format("DBInterfaceMongodb::processException: "
-				"Thread {:p} reconnected({}). Attempts = {}\n",
-				(void*)this,
-				db_name_,
-				attempts));
-
-			retry = true;
+			else
+			{
+				ERROR_MSG(fmt::format("DBInterfaceMongodb::processException: Thread {:p} reconnect({}) failed({}).\n",
+					(void*)this, db_name_, getstrerror()));
+			}
 		}
 		else if (dbe->shouldRetry())
 		{
@@ -541,37 +834,63 @@ namespace KBEngine {
 		querystatistics("CREATE");
 
 		bson_t options;
-		bson_error_t  error;
+		bson_error_t error = {};
 
-		//如果存在则离开返回
+		// 集合创建是幂等操作，已存在也返回成功，使调用方可在每次启动时安全校验索引。
+		// Collection creation is idempotent; an existing collection is also success so callers can verify indexes on every startup.
 		if (mongoc_database_has_collection(database, tableName, &error))
-			return false;
+			return true;
 
-		//不存在则创建
 		bson_init(&options);
+		if (!appendSession(&options))
+		{
+			bson_destroy(&options);
+			return false;
+		}
+
 		mongoc_collection_t* collection = mongoc_database_create_collection(database, tableName, &options, &error);
-
 		bson_destroy(&options);
-		mongoc_collection_destroy(collection);
 
+		if (!collection)
+		{
+			setLastError(error);
+			ERROR_MSG(fmt::format("DBInterfaceMongodb::createCollection({}): {}\n", tableName, error.message));
+			return false;
+		}
+
+		mongoc_collection_destroy(collection);
 		return true;
 	}
 
 	bool DBInterfaceMongodb::insertCollection(const char* tableName, mongoc_insert_flags_t flags, const bson_t* document, const mongoc_write_concern_t* write_concern)
 	{
 		querystatistics("INSERT");
-		bson_error_t  error;
+		bson_error_t error = {};
 		mongoc_collection_t* collection = mongoc_database_get_collection(database, tableName);
-		bool r = mongoc_collection_insert(collection, flags, document, write_concern, &error);
+		bson_t options;
+		bson_init(&options);
+
+		if ((flags & MONGOC_INSERT_NO_VALIDATE) != 0)
+			BSON_APPEND_BOOL(&options, "bypassDocumentValidation", true);
+		if (write_concern)
+			mongoc_write_concern_append(const_cast<mongoc_write_concern_t*>(write_concern), &options);
+
+		bool r = appendSession(&options) &&
+			mongoc_collection_insert_one(collection, document, &options, NULL, &error);
 		if (!r)
 		{
-			strError = error.message;
+			if (error.message[0] != '\0')
+				setLastError(error);
 			ERROR_MSG(fmt::format("{}\n", error.message));
 		}
 
+		bson_destroy(&options);
 		mongoc_collection_destroy(collection);
 
-		return r;
+		if (!r)
+			throwError();
+
+		return true;
 	}
 
 	std::unique_ptr<MongoCursorGuard> DBInterfaceMongodb::collectionFind(const char* tableName, mongoc_query_flags_t flags, uint32_t skip, uint32_t limit, uint32_t  batch_size, const bson_t* query, const bson_t* fields, const mongoc_read_prefs_t* read_prefs)
@@ -584,6 +903,17 @@ namespace KBEngine {
 		bson_t opts;
 		bson_init(&opts);
 
+		// 旧查询标志映射到 find 命令选项；SECONDARY_OK 仍由调用方传入的 read preference 控制。
+		// Map legacy query flags to find command options; SECONDARY_OK remains controlled by the caller's read preference.
+		if ((flags & MONGOC_QUERY_TAILABLE_CURSOR) != 0)
+			BSON_APPEND_BOOL(&opts, "tailable", true);
+		if ((flags & MONGOC_QUERY_NO_CURSOR_TIMEOUT) != 0)
+			BSON_APPEND_BOOL(&opts, "noCursorTimeout", true);
+		if ((flags & MONGOC_QUERY_AWAIT_DATA) != 0)
+			BSON_APPEND_BOOL(&opts, "awaitData", true);
+		if ((flags & MONGOC_QUERY_PARTIAL) != 0)
+			BSON_APPEND_BOOL(&opts, "allowPartialResults", true);
+
 		if (skip > 0)
 			BSON_APPEND_INT64(&opts, "skip", skip);
 
@@ -595,6 +925,13 @@ namespace KBEngine {
 
 		if (fields)
 			BSON_APPEND_DOCUMENT(&opts, "projection", fields);
+
+		if (!appendSession(&opts))
+		{
+			bson_destroy(&opts);
+			mongoc_collection_destroy(collection);
+			throwError();
+		}
 
 		mongoc_cursor_t* cursor =
 			mongoc_collection_find_with_opts(
@@ -611,33 +948,68 @@ namespace KBEngine {
 	bool DBInterfaceMongodb::updateCollection(const char* tableName, mongoc_update_flags_t uflags, const bson_t* selector, const bson_t* update, const mongoc_write_concern_t* write_concern)
 	{
 		querystatistics("UPDATE");
-		bson_error_t  error;
+		bson_error_t error = {};
 		mongoc_collection_t* collection = mongoc_database_get_collection(database, tableName);
-		bool r = mongoc_collection_update(collection, uflags, selector, update, write_concern, &error);
+		bson_t options;
+		bson_init(&options);
+
+		if ((uflags & MONGOC_UPDATE_UPSERT) != 0)
+			BSON_APPEND_BOOL(&options, "upsert", true);
+		if ((uflags & MONGOC_UPDATE_NO_VALIDATE) != 0)
+			BSON_APPEND_BOOL(&options, "bypassDocumentValidation", true);
+		if (write_concern)
+			mongoc_write_concern_append(const_cast<mongoc_write_concern_t*>(write_concern), &options);
+
+		bool r = appendSession(&options);
+		if (r && (uflags & MONGOC_UPDATE_MULTI_UPDATE) != 0)
+			r = mongoc_collection_update_many(collection, selector, update, &options, NULL, &error);
+		else if (r)
+			r = mongoc_collection_update_one(collection, selector, update, &options, NULL, &error);
+
 		if (!r)
 		{
-			strError = error.message;
+			if (error.message[0] != '\0')
+				setLastError(error);
 			ERROR_MSG(fmt::format("{}\n", error.message));
 		}
 
+		bson_destroy(&options);
 		mongoc_collection_destroy(collection);
-		return r;
+		if (!r)
+			throwError();
+
+		return true;
 	}
 
 	bool DBInterfaceMongodb::collectionRemove(const char* tableName, mongoc_remove_flags_t flags, const bson_t* selector, const mongoc_write_concern_t* write_concern)
 	{
 		querystatistics("DELETE");
-		bson_error_t  error;
+		bson_error_t error = {};
 		mongoc_collection_t* collection = mongoc_database_get_collection(database, tableName);
-		bool r = mongoc_collection_remove(collection, flags, selector, write_concern, &error);
+		bson_t options;
+		bson_init(&options);
+		if (write_concern)
+			mongoc_write_concern_append(const_cast<mongoc_write_concern_t*>(write_concern), &options);
+
+		bool r = appendSession(&options);
+		if (r && (flags & MONGOC_REMOVE_SINGLE_REMOVE) != 0)
+			r = mongoc_collection_delete_one(collection, selector, &options, NULL, &error);
+		else if (r)
+			r = mongoc_collection_delete_many(collection, selector, &options, NULL, &error);
+
 		if (!r)
 		{
-			strError = error.message;
+			if (error.message[0] != '\0')
+				setLastError(error);
 			ERROR_MSG(fmt::format("{}\n", error.message));
 		}
 
+		bson_destroy(&options);
 		mongoc_collection_destroy(collection);
-		return r;
+		if (!r)
+			throwError();
+
+		return true;
 	}
 
 	std::unique_ptr<MongoCursorGuard> DBInterfaceMongodb::collectionFindIndexes(const char* tableName)
@@ -648,7 +1020,13 @@ namespace KBEngine {
 			mongoc_database_get_collection(database, tableName);
 
 		bson_t opts;
-		bson_init(&opts);   // 一般可以为空
+		bson_init(&opts);
+		if (!appendSession(&opts))
+		{
+			bson_destroy(&opts);
+			mongoc_collection_destroy(collection);
+			throwError();
+		}
 
 		mongoc_cursor_t* cursor =
 			mongoc_collection_find_indexes_with_opts(
@@ -667,10 +1045,11 @@ namespace KBEngine {
 		mongoc_collection_t* collection =
 			mongoc_database_get_collection(database, tableName);
 
-		bson_error_t error;
+		bson_error_t error = {};
 		bool result = false;
 
-		// 创建 index model
+		// 索引模型拥有键和索引级选项的只读引用，并在命令结束后立即释放。
+		// The index model borrows key and index-option documents and is released immediately after the command.
 		mongoc_index_model_t* model =
 			mongoc_index_model_new(keys, opt);
 
@@ -682,20 +1061,20 @@ namespace KBEngine {
 		}
 
 		mongoc_index_model_t* models[] = { model };
+		bson_t commandOptions;
+		bson_init(&commandOptions);
 
-		result = mongoc_collection_create_indexes_with_opts(
-			collection,
-			models,
-			1,
-			NULL,   // createIndexes 命令级 opts
-			NULL,   // reply
-			&error);
+		result = appendSession(&commandOptions) &&
+			mongoc_collection_create_indexes_with_opts(collection, models, 1, &commandOptions, NULL, &error);
 
 		if (!result)
 		{
+			if (error.message[0] != '\0')
+				setLastError(error);
 			ERROR_MSG(fmt::format("{}\n", error.message));
 		}
 
+		bson_destroy(&commandOptions);
 		mongoc_index_model_destroy(model);
 		mongoc_collection_destroy(collection);
 
@@ -707,13 +1086,19 @@ namespace KBEngine {
 		querystatistics("DROP_INDEX");
 		mongoc_collection_t* collection = mongoc_database_get_collection(database, tableName);
 
-		bson_error_t  error;
-		bool r = mongoc_collection_drop_index(collection, index_name, &error);
+		bson_error_t error = {};
+		bson_t options;
+		bson_init(&options);
+		bool r = appendSession(&options) &&
+			mongoc_collection_drop_index_with_opts(collection, index_name, &options, &error);
 		if (!r)
 		{
+			if (error.message[0] != '\0')
+				setLastError(error);
 			ERROR_MSG(fmt::format("{}\n", error.message));
 		}
 
+		bson_destroy(&options);
 		mongoc_collection_destroy(collection);
 
 		return r;
@@ -735,19 +1120,36 @@ namespace KBEngine {
 	bool DBInterfaceMongodb::extuteFunction(const bson_t* command, const mongoc_read_prefs_t* read_prefs, bson_t* reply)
 	{
 		querystatistics("JSON_FUNCTION");
-		bson_error_t  error;
-		bool r = mongoc_database_command_simple(database, command, read_prefs, reply, &error);
+		bson_error_t error = {};
+		bson_t options;
+		bson_init(&options);
+		if (!appendSession(&options))
+		{
+			bson_destroy(&options);
+			bson_init(reply);
+			return false;
+		}
+
+		bool r = mongoc_database_command_with_opts(database, command, read_prefs, &options, reply, &error);
 		if (!r)
 		{
-			strError = error.message;
+			if (error.message[0] != '\0')
+				setLastError(error);
 			ERROR_MSG(fmt::format("{}\n", error.message));
 		}
 
+		bson_destroy(&options);
 		return r;
 	}
 
 	bool DBInterfaceMongodb::executeFindCommand(MemoryStream* result, std::vector<std::string> strcmd, const char* tableName)
 	{
+		if (!result || strcmd.empty())
+		{
+			setLastError("MongoDB find command requires a result stream and query document");
+			return false;
+		}
+
 		bool flag = true;
 		std::string query = "";
 		std::string field = "";
@@ -783,11 +1185,11 @@ namespace KBEngine {
 			options = atoi(strcmd[5].c_str());
 		}
 
-		bson_error_t  error;
-		bson_t* q = bson_new_from_json((const uint8_t*)query.c_str(), query.length(), &error);
+		bson_error_t error = {};
+		bson_t* q = bson_new_from_json(reinterpret_cast<const uint8_t*>(query.c_str()), static_cast<ssize_t>(query.length()), &error);
 		if (!q)
 		{
-			strError = error.message;
+			setLastError(error);
 			ERROR_MSG(fmt::format(" DBInterfaceMongodb::executeFindCommand:query error: {}\n", error.message));
 			return false;
 		}
@@ -795,11 +1197,12 @@ namespace KBEngine {
 		bson_t* f = NULL;
 		if (field != "")
 		{
-			f = bson_new_from_json((const uint8_t*)field.c_str(), field.length(), &error);
+			f = bson_new_from_json(reinterpret_cast<const uint8_t*>(field.c_str()), static_cast<ssize_t>(field.length()), &error);
 			if (!f)
 			{
-				strError = error.message;
+				setLastError(error);
 				ERROR_MSG(fmt::format(" DBInterfaceMongodb::executeFindCommand:field error: {}\n", error.message));
+				bson_destroy(q);
 				return false;
 			}
 		}
@@ -807,8 +1210,13 @@ namespace KBEngine {
 		mongoc_query_flags_t queryOptions = (mongoc_query_flags_t)options;
 		const bson_t* doc;
 		std::unique_ptr<MongoCursorGuard> guard = collectionFind(tableName, queryOptions, skip, limit, batchSize, q, f, NULL);
-
-		// mongoc_cursor_t* cursor = collectionFind(tableName, queryOptions, skip, limit, batchSize, q, f, NULL);
+		if (!guard || !guard->cursor())
+		{
+			bson_destroy(q);
+			if (f)
+				bson_destroy(f);
+			return false;
+		}
 
 		uint32 nrows = 0;
 		uint32 nfields = 1;
@@ -832,7 +1240,7 @@ namespace KBEngine {
 
 		if (mongoc_cursor_error(guard->cursor(), &error))
 		{
-			strError = error.message;
+			setLastError(error);
 			ERROR_MSG(fmt::format("An error occurred: {}\n", error.message));
 			flag = false;
 		}
@@ -842,12 +1250,17 @@ namespace KBEngine {
 		{
 			bson_destroy(f);
 		}
-		// mongoc_cursor_destroy(cursor);
 		return flag;
 	}
 
 	bool DBInterfaceMongodb::executeUpdateCommand(std::vector<std::string> strcmd, const char* tableName)
 	{
+		if (strcmd.size() < 2)
+		{
+			setLastError("MongoDB update command requires selector and update documents");
+			return false;
+		}
+
 		bool successFlag = false;
 		std::string query = "";
 		std::string update = "";
@@ -872,33 +1285,30 @@ namespace KBEngine {
 			std::istringstream(strcmd[3]) >> std::boolalpha >> multi;
 		}
 
-		bson_error_t  error;
-		bson_t* q = bson_new_from_json((const uint8_t*)query.c_str(), query.length(), &error);
+		bson_error_t error = {};
+		bson_t* q = bson_new_from_json(reinterpret_cast<const uint8_t*>(query.c_str()), static_cast<ssize_t>(query.length()), &error);
 		if (!q)
 		{
-			strError = error.message;
+			setLastError(error);
 			ERROR_MSG(fmt::format("{}\n", error.message));
 			return false;
 		}
 
-		bson_t* u = bson_new_from_json((const uint8_t*)update.c_str(), update.length(), &error);
+		bson_t* u = bson_new_from_json(reinterpret_cast<const uint8_t*>(update.c_str()), static_cast<ssize_t>(update.length()), &error);
 		if (!u)
 		{
-			strError = error.message;
+			setLastError(error);
 			ERROR_MSG(fmt::format("{}\n", error.message));
+			bson_destroy(q);
 			return false;
 		}
 
 
 		mongoc_update_flags_t uflags = MONGOC_UPDATE_NONE;
-		if (upsert && !multi)
-		{
-			uflags = MONGOC_UPDATE_UPSERT;
-		}
-		else if (!upsert && multi)
-		{
-			uflags = MONGOC_UPDATE_MULTI_UPDATE;
-		}
+		if (upsert)
+			uflags = static_cast<mongoc_update_flags_t>(uflags | MONGOC_UPDATE_UPSERT);
+		if (multi)
+			uflags = static_cast<mongoc_update_flags_t>(uflags | MONGOC_UPDATE_MULTI_UPDATE);
 
 		successFlag = updateCollection(tableName, uflags, q, u, NULL);
 
@@ -909,6 +1319,12 @@ namespace KBEngine {
 
 	bool DBInterfaceMongodb::executeRemoveCommand(std::vector<std::string> strcmd, const char* tableName)
 	{
+		if (strcmd.empty())
+		{
+			setLastError("MongoDB remove command requires a selector document");
+			return false;
+		}
+
 		bool successFlag = false;
 		std::string query = "";
 		bool justOne = false;
@@ -920,11 +1336,11 @@ namespace KBEngine {
 			std::istringstream(strcmd[1]) >> std::boolalpha >> justOne;
 		}
 
-		bson_error_t  error;
-		bson_t* q = bson_new_from_json((const uint8_t*)query.c_str(), query.length(), &error);
+		bson_error_t error = {};
+		bson_t* q = bson_new_from_json(reinterpret_cast<const uint8_t*>(query.c_str()), static_cast<ssize_t>(query.length()), &error);
 		if (!q)
 		{
-			strError = error.message;
+			setLastError(error);
 			ERROR_MSG(fmt::format("{}\n", error.message));
 			return false;
 		}
@@ -947,6 +1363,12 @@ namespace KBEngine {
 
 	bool DBInterfaceMongodb::executeInsertCommand(std::vector<std::string> strcmd, const char* tableName)
 	{
+		if (strcmd.empty())
+		{
+			setLastError("MongoDB insert command requires a document");
+			return false;
+		}
+
 		bool successFlag = false;
 		std::string query = "";
 		bool ordered = true;
@@ -961,11 +1383,11 @@ namespace KBEngine {
 			}
 		}
 
-		bson_error_t  error;
-		bson_t* q = bson_new_from_json((const uint8_t*)query.c_str(), query.length(), &error);
+		bson_error_t error = {};
+		bson_t* q = bson_new_from_json(reinterpret_cast<const uint8_t*>(query.c_str()), static_cast<ssize_t>(query.length()), &error);
 		if (!q)
 		{
-			strError = error.message;
+			setLastError(error);
 			ERROR_MSG(fmt::format("{}\n", error.message));
 			return false;
 		}
@@ -986,16 +1408,21 @@ namespace KBEngine {
 		return successFlag;
 	}
 
-	//用于mongodb执行js函数
+	// 执行 MongoDB 原生命令并把扩展 JSON 响应写入 KBEngine 查询结果流。
+	// Execute a native MongoDB command and write its extended-JSON response into the KBEngine query result stream.
 	bool DBInterfaceMongodb::executeFunctionCommand(MemoryStream* result, std::string strcmd)
 	{
-		bson_error_t  error;
+		if (!result)
+		{
+			setLastError("MongoDB command requires a result stream");
+			return false;
+		}
 
-
-		bson_t* q = bson_new_from_json((const uint8_t*)strcmd.c_str(), strcmd.length(), &error);
+		bson_error_t error = {};
+		bson_t* q = bson_new_from_json(reinterpret_cast<const uint8_t*>(strcmd.c_str()), static_cast<ssize_t>(strcmd.length()), &error);
 		if (!q)
 		{
-			strError = error.message;
+			setLastError(error);
 			ERROR_MSG(fmt::format("{}\n", error.message));
 			return false;
 		}
@@ -1005,160 +1432,89 @@ namespace KBEngine {
 		if (!getTopLevelKey(q, topKey))
 		{
 			bson_destroy(q);
-			strError = "invalid mongo command";
+			setLastError("Invalid MongoDB command");
 			return false;
 		}
 
 
 		bson_t reply;
-		bson_init(&reply);
-
-		uint32 nrows = 1;
-		uint32 nfields = 1;
-
-		(*result) << nfields << nrows;
 
 		bool r = extuteFunction(q, NULL, &reply);
 		if (r)
 		{
+			uint32 nrows = 1;
+			uint32 nfields = 1;
+			(*result) << nfields << nrows;
+
 			char* str = bson_as_relaxed_extended_json(&reply, NULL);
 			result->appendBlob(str, static_cast<KBEngine::ArraySize>(strlen(str)));
 			bson_free(str);
 		}
 
-		bson_free(q);
+		bson_destroy(q);
 		bson_destroy(&reply);
 
 		return r;
 	}
 
-	//字符串分割
-	// std::vector<std::string> DBInterfaceMongodb::splitParameter(std::string value)
-	// {
-	// 	std::vector<std::string> result;
-	// 	char* queue = new char[512];
-	//
-	// 	std::size_t index = value.length();
-	// 	int whole = 0; //为0就等待下一个'，'号
-	// 	int wpos = 0; //写入的位置
-	// 	for (int i = 0; i < index; i++)
-	// 	{
-	// 		switch (value[i])
-	// 		{
-	// 		case '{':
-	// 		{
-	// 			queue[wpos] = value[i];
-	// 			wpos++;
-	// 			whole++;
-	// 			break;
-	// 		}
-	// 		case '}':
-	// 		{
-	// 			queue[wpos] = value[i];
-	// 			wpos++;
-	// 			whole--;
-	// 			break;
-	// 		}
-	// 		case '[':
-	// 		{
-	// 			queue[wpos] = value[i];
-	// 			wpos++;
-	// 			whole++;
-	// 			break;
-	// 		}
-	// 		case ']':
-	// 		{
-	// 			queue[wpos] = value[i];
-	// 			wpos++;
-	// 			whole--;
-	// 			break;
-	// 		}
-	// 		case ',':
-	// 		{
-	// 			if (whole == 0)
-	// 			{
-	// 				std::string part(queue, wpos);
-	// 				wpos = 0; //重置
-	//
-	// 				result.push_back(part);
-	// 			}
-	// 			else
-	// 			{
-	// 				queue[wpos] = value[i];
-	// 				wpos++;
-	// 			}
-	// 			break;
-	// 		}
-	// 		case ' ':
-	// 			break;
-	// 		default:
-	// 		{
-	// 			queue[wpos] = value[i];
-	// 			wpos++;
-	// 			break;
-	// 		}
-	// 		}
-	//
-	// 	}
-	//
-	// 	//最后一个存储
-	// 	if (whole == 0)
-	// 	{
-	// 		std::string part(queue, wpos);
-	// 		wpos = 0; //重置
-	//
-	// 		result.push_back(part);
-	// 	}
-	//
-	// 	delete[] queue;
-	//
-	// 	return result;
-	// }
 	std::vector<std::string> DBInterfaceMongodb::splitParameter(std::string value)
 	{
 		std::vector<std::string> result;
-		std::string temp;
-		int whole = 0; // { 或 [ 的嵌套计数
+		std::string current;
+		int depth = 0;
+		bool inString = false;
+		bool escaped = false;
 
-		for (size_t i = 0; i < value.length(); i++)
+		// 只在 JSON 文档之外切分逗号；字符串内的逗号、括号和转义引号必须原样保留。
+		// Split commas only outside JSON documents; commas, brackets, and escaped quotes inside strings remain untouched.
+		for (std::string::const_iterator iter = value.begin(); iter != value.end(); ++iter)
 		{
-			char ch = value[i];
-			switch (ch)
+			const char ch = *iter;
+			if (inString)
 			{
-			case '{':
-			case '[':
-				temp += ch;
-				whole++;
-				break;
-			case '}':
-			case ']':
-				temp += ch;
-				whole--;
-				break;
-			case ',':
-				if (whole == 0)
-				{
-					if (!temp.empty())
-						result.push_back(temp);
-					temp.clear();
-				}
-				else
-				{
-					temp += ch;
-				}
-				break;
-			case ' ':
-				// 可选择保留空格，或者跳过
-				temp += ch;
-				break;
-			default:
-				temp += ch;
-				break;
+				current += ch;
+				if (escaped)
+					escaped = false;
+				else if (ch == '\\')
+					escaped = true;
+				else if (ch == '"')
+					inString = false;
+				continue;
+			}
+
+			if (ch == '"')
+			{
+				inString = true;
+				current += ch;
+			}
+			else if (ch == '{' || ch == '[')
+			{
+				++depth;
+				current += ch;
+			}
+			else if (ch == '}' || ch == ']')
+			{
+				--depth;
+				current += ch;
+			}
+			else if (ch == ',' && depth == 0)
+			{
+				const std::string::size_type first = current.find_first_not_of(" \t\r\n");
+				const std::string::size_type last = current.find_last_not_of(" \t\r\n");
+				if (first != std::string::npos)
+					result.push_back(current.substr(first, last - first + 1));
+				current.clear();
+			}
+			else
+			{
+				current += ch;
 			}
 		}
 
-		if (!temp.empty())
-			result.push_back(temp);
+		const std::string::size_type first = current.find_first_not_of(" \t\r\n");
+		const std::string::size_type last = current.find_last_not_of(" \t\r\n");
+		if (first != std::string::npos)
+			result.push_back(current.substr(first, last - first + 1));
 
 		return result;
 	}

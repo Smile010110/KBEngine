@@ -1,6 +1,25 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "sys_info.h"
+#include <cstdio>
 
 extern "C"
 {
@@ -13,14 +32,16 @@ extern "C"
 #endif
 
 #if KBE_PLATFORM == PLATFORM_WIN32
-#include <Iphlpapi.h>
+#include "common/windows_adapters.h"
 #pragma comment (lib,"iphlpapi.lib") 
 #else
 #include <net/if.h>
 #include <sys/ioctl.h>
 #include <arpa/inet.h>
-#if KBE_PLATFORM == PLATFORM_APPLE
 #include <ifaddrs.h>
+#if defined(__APPLE__)
+// sockaddr_dl/LLADDR 用于 macOS 下通过 AF_LINK 读取 MAC 地址。
+// sockaddr_dl/LLADDR are used to read MAC addresses over AF_LINK on macOS.
 #include <net/if_dl.h>
 #endif
 #endif
@@ -426,45 +447,52 @@ std::vector< std::string > SystemInfo::getMacAddresses()
 	std::vector< std::string > mac_addresses;
 
 #if KBE_PLATFORM == PLATFORM_WIN32
-	PIP_ADAPTER_INFO pIpAdapterInfo = new IP_ADAPTER_INFO();
-	unsigned long size = sizeof(IP_ADAPTER_INFO);
-
-	int ret_info = ::GetAdaptersInfo(pIpAdapterInfo, &size);
-
-	if (ERROR_BUFFER_OVERFLOW == ret_info)
+	const auto adapters = getWindowsAdapters();
+	for (auto* adapter = adapters.get(); adapter; adapter = adapter->Next)
 	{
-		delete pIpAdapterInfo;
-		pIpAdapterInfo = (PIP_ADAPTER_INFO)new unsigned char[size];
-		ret_info = ::GetAdaptersInfo(pIpAdapterInfo, &size);
-	}
+		char MAC_BUF[256];
+		std::string MAC;
 
-	if (ERROR_SUCCESS == ret_info)
-	{
-		PIP_ADAPTER_INFO _pIpAdapterInfo = pIpAdapterInfo;
-		while (_pIpAdapterInfo)
+		for (UINT i = 0; i < adapter->AddressLength; i++)
 		{
-			char MAC_BUF[256];
-			std::string MAC;
-
-			for (UINT i = 0; i < _pIpAdapterInfo->AddressLength; i++)
-			{
-				sprintf(MAC_BUF, "%02x", _pIpAdapterInfo->Address[i]);
-				MAC += MAC_BUF;
-			}
-
-			std::transform(MAC.begin(), MAC.end(), MAC.begin(), tolower);
-			mac_addresses.push_back(MAC);
-			_pIpAdapterInfo = _pIpAdapterInfo->Next;
+			std::snprintf(MAC_BUF, sizeof(MAC_BUF), "%02x", adapter->Address[i]);
+			MAC += MAC_BUF;
 		}
+
+		mac_addresses.push_back(MAC);
 	}
 
-	if (pIpAdapterInfo)
+#else
+
+#if defined(__APPLE__)
+	// macOS 没有 SIOCGIFHWADDR/ifr_hwaddr，改用 getifaddrs + AF_LINK 枚举 MAC 地址。
+	// macOS lacks SIOCGIFHWADDR/ifr_hwaddr; enumerate MAC addresses via getifaddrs + AF_LINK instead.
+	struct ifaddrs * ifaddr = NULL;
+	if (getifaddrs(&ifaddr) == 0)
 	{
-		delete pIpAdapterInfo;
+		for (struct ifaddrs * ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next)
+		{
+			if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_LINK)
+				continue;
+
+			struct sockaddr_dl * sdl = (struct sockaddr_dl*)ifa->ifa_addr;
+			if (sdl->sdl_alen != 6)
+				continue;
+
+			unsigned char * macBytes = (unsigned char*)LLADDR(sdl);
+			char MAC[19];
+			memset(&MAC[0], 0, sizeof(MAC));
+
+			std::snprintf(MAC, sizeof(MAC), "%02x:%02x:%02x:%02x:%02x:%02x",
+				macBytes[0], macBytes[1], macBytes[2],
+				macBytes[3], macBytes[4], macBytes[5]);
+
+			mac_addresses.push_back(MAC);
+		}
+
+		freeifaddrs(ifaddr);
 	}
-
-#elif KBE_PLATFORM == PLATFORM_UNIX
-
+#else
 	int fd;
 	int interfaceNum = 0;
 	struct ifreq buf[16];
@@ -489,7 +517,7 @@ std::vector< std::string > SystemInfo::getMacAddresses()
 				char MAC[19];
 				memset(&MAC[0], 0, sizeof(MAC));
 
-				sprintf(MAC, "%02x:%02x:%02x:%02x:%02x:%02x",
+				std::snprintf(MAC, sizeof(MAC), "%02x:%02x:%02x:%02x:%02x:%02x",
 					(unsigned char)buf[interfaceNum].ifr_hwaddr.sa_data[0],
 					(unsigned char)buf[interfaceNum].ifr_hwaddr.sa_data[1],
 					(unsigned char)buf[interfaceNum].ifr_hwaddr.sa_data[2],
@@ -507,39 +535,12 @@ std::vector< std::string > SystemInfo::getMacAddresses()
 	}
 
 	::close(fd);
-
-#elif KBE_PLATFORM == PLATFORM_APPLE
-	struct ifaddrs* ifaddr = nullptr;
-	if (getifaddrs(&ifaddr) == 0 && ifaddr != nullptr)
-	{
-		for (struct ifaddrs* ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next)
-		{
-			if (ifa->ifa_addr == nullptr || ifa->ifa_addr->sa_family != AF_LINK)
-			{
-				continue;
-			}
-
-			struct sockaddr_dl* sdl = (struct sockaddr_dl*)ifa->ifa_addr;
-			if (sdl->sdl_alen == 6)
-			{
-				unsigned char* base = (unsigned char*)LLADDR(sdl);
-				char MAC[19];
-				memset(&MAC[0], 0, sizeof(MAC));
-				sprintf(MAC, "%02x:%02x:%02x:%02x:%02x:%02x",
-					base[0], base[1], base[2], base[3], base[4], base[5]);
-				mac_addresses.push_back(MAC);
-			}
-		}
-
-		freeifaddrs(ifaddr);
-	}
+#endif // defined(__APPLE__)
 
 #endif
 
 	return mac_addresses;
 }
 
-
 //-------------------------------------------------------------------------------------
 } 
-

@@ -1,34 +1,26 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 namespace KBEngine { 
 namespace Network
 {
-#if KBE_PLATFORM == PLATFORM_WIN32
-INLINE bool EventDispatcher::registerReadFileDescriptor(KBESOCKET fd, InputNotificationHandler * handler)
-{
-	KBE_ASSERT(fd <= static_cast<KBESOCKET>(std::numeric_limits<int>::max()));
-	return registerReadFileDescriptor(static_cast<int>(fd), handler);
-}
-
-INLINE bool EventDispatcher::deregisterReadFileDescriptor(KBESOCKET fd)
-{
-	KBE_ASSERT(fd <= static_cast<KBESOCKET>(std::numeric_limits<int>::max()));
-	return deregisterReadFileDescriptor(static_cast<int>(fd));
-}
-
-INLINE bool EventDispatcher::registerWriteFileDescriptor(KBESOCKET fd, OutputNotificationHandler * handler)
-{
-	KBE_ASSERT(fd <= static_cast<KBESOCKET>(std::numeric_limits<int>::max()));
-	return registerWriteFileDescriptor(static_cast<int>(fd), handler);
-}
-
-INLINE bool EventDispatcher::deregisterWriteFileDescriptor(KBESOCKET fd)
-{
-	KBE_ASSERT(fd <= static_cast<KBESOCKET>(std::numeric_limits<int>::max()));
-	return deregisterWriteFileDescriptor(static_cast<int>(fd));
-}
-#endif
-
 INLINE TimerHandle EventDispatcher::addTimer(int64 microseconds,
 	TimerHandler * handler, void * arg)
 {

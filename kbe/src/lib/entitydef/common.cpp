@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "common.h"
@@ -116,19 +134,20 @@ std::pair<std::wstring, std::wstring> getComponentPythonPaths(COMPONENT_TYPE com
 		break;
 	};
 
-	if (!PluginManager::instance().initialize())
-		return pathPair;
-
-	// 插件路径只由 resmgr/plugins 计算，当前函数仍按 KBE 原流程负责安装 Python path。
-	std::vector<std::string> pluginPaths = PluginManager::instance().getComponentPythonPaths(componentType);
-	for (std::vector<std::string>::iterator iter = pluginPaths.begin(); iter != pluginPaths.end(); ++iter)
+	// 插件路径追加在用户脚本路径之后，保持宿主 assets 的导入优先级并允许插件提供独立模块。
+	// Plugin paths are appended after host asset paths, preserving host import precedence while exposing plugin modules.
+	if (PluginManager::instance().initialize())
 	{
-		wchar_t* wpluginPath = KBEngine::strutil::char2wchar(const_cast<char*>(iter->c_str()));
-		if (wpluginPath)
+		std::vector<std::string> pluginPaths = PluginManager::instance().getComponentPythonPaths(componentType);
+		for (std::vector<std::string>::const_iterator iter = pluginPaths.begin(); iter != pluginPaths.end(); ++iter)
 		{
-			pyPaths += wpluginPath;
-			pyPaths += L";";
-			free(wpluginPath);
+			wchar_t* pluginPath = KBEngine::strutil::char2wchar(const_cast<char*>(iter->c_str()));
+			if (pluginPath != NULL)
+			{
+				pyPaths += pluginPath;
+				pyPaths += L";";
+				free(pluginPath);
+			}
 		}
 	}
 

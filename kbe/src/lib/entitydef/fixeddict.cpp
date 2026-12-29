@@ -1,9 +1,26 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "fixeddict.h"
 #include "datatypes.h"
 #include "pyscript/py_gc.h"
-#include <limits>
 
 namespace KBEngine{ 
 
@@ -33,10 +50,10 @@ PySequenceMethods FixedDict::mappingSequenceMethods =
 
 SCRIPT_METHOD_DECLARE_BEGIN(FixedDict)
 SCRIPT_METHOD_DECLARE("__reduce_ex__",				reduce_ex__,			METH_VARARGS,		0)
-SCRIPT_METHOD_DECLARE("has_key",					has_key,				METH_VARARGS,		0)
-SCRIPT_METHOD_DECLARE("keys",						keys,					METH_VARARGS,		0)
-SCRIPT_METHOD_DECLARE("values",						values,					METH_VARARGS,		0)
-SCRIPT_METHOD_DECLARE("items",						items,					METH_VARARGS,		0)
+SCRIPT_FAST_METHOD("has_key", __py_has_key)
+SCRIPT_METHOD_DECLARE("keys", keys, METH_NOARGS, 0)
+SCRIPT_METHOD_DECLARE("values", values, METH_NOARGS, 0)
+SCRIPT_METHOD_DECLARE("items", items, METH_NOARGS, 0)
 SCRIPT_METHOD_DECLARE_END()
 
 
@@ -264,20 +281,9 @@ void FixedDict::onInstallScript(PyObject* mod)
 }
 
 //-------------------------------------------------------------------------------------
-int FixedDict::mp_length(PyObject* self)
+Py_ssize_t FixedDict::mp_length(PyObject* self)
 {
-	Py_ssize_t size = PyDict_Size(static_cast<FixedDict*>(self)->pyDict_);
-	if (size < 0)
-	{
-		return 0;
-	}
-
-	if (size > static_cast<Py_ssize_t>(std::numeric_limits<int>::max()))
-	{
-		return std::numeric_limits<int>::max();
-	}
-
-	return static_cast<int>(size);
+	return PyDict_Size(static_cast<FixedDict*>(self)->pyDict_);
 }
 
 //-------------------------------------------------------------------------------------
@@ -286,11 +292,7 @@ int FixedDict::mp_ass_subscript(PyObject* self, PyObject* key, PyObject* value)
 	const char* dictKeyName = PyUnicode_AsUTF8AndSize(key, NULL);
 	if (dictKeyName == NULL)
 	{
-		char err[255];
-		kbe_snprintf(err, 255, "FixedDict::mp_ass_subscript: key not is string!\n");
-		PyErr_SetString(PyExc_TypeError, err);
-		PyErr_PrintEx(0);
-		return 0;
+		return -1;
 	}
 
 	FixedDict* fixedDict = static_cast<FixedDict*>(self);
@@ -298,7 +300,7 @@ int FixedDict::mp_ass_subscript(PyObject* self, PyObject* key, PyObject* value)
 	{
 		if(!fixedDict->checkDataChanged(dictKeyName, value, true))
 		{
-			return 0;
+			return -1;
 		}
 
 		return PyDict_DelItem(fixedDict->pyDict_, key);
@@ -306,11 +308,15 @@ int FixedDict::mp_ass_subscript(PyObject* self, PyObject* key, PyObject* value)
 	
 	if(!fixedDict->checkDataChanged(dictKeyName, value))
 	{
-		return 0;
+		if (!PyErr_Occurred())
+			PyErr_Format(PyExc_TypeError, "Invalid value for FIXED_DICT key '%s'", dictKeyName);
+		return -1;
 	}
 
 	PyObject* val1 = 
 		static_cast<FixedDictType*>(fixedDict->getDataType())->createNewItemFromObj(dictKeyName, value);
+	if (!val1)
+		return -1;
 
 	int ret = PyDict_SetItem(fixedDict->pyDict_, key, val1);
 	
@@ -335,7 +341,6 @@ bool FixedDict::checkDataChanged(const char* keyName, PyObject* value, bool isDe
 				char err[255];
 				kbe_snprintf(err, 255, "can't delete from FIXED_DICT key[%s].\n", keyName);
 				PyErr_SetString(PyExc_TypeError, err);
-				PyErr_PrintEx(0);
 				return false;
 			}
 			else
@@ -350,10 +355,7 @@ bool FixedDict::checkDataChanged(const char* keyName, PyObject* value, bool isDe
 		}
 	}
 
-	char err[255];
-	kbe_snprintf(err, 255, "set FIXED_DICT to a unknown key[%s].\n", keyName);
-	PyErr_SetString(PyExc_TypeError, err);
-	PyErr_PrintEx(0);
+	PyErr_Format(PyExc_TypeError, "Unknown FIXED_DICT key '%s'", keyName);
 	return false;
 }
 	

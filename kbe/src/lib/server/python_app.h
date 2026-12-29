@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_PYTHON_APP_H
 #define KBE_PYTHON_APP_H
@@ -31,16 +49,12 @@ namespace KBEngine{
 
 /**
 	脚本热更时刷新 Timer 回调的统计信息。
-	Timer 本身仍然保留原来的 handle、触发时间和 userArg，只替换它保存的 Python 回调对象；
-	refreshed 表示已经成功指向新脚本对象的回调数量，keptOld 表示无法安全解析新对象、继续沿用旧回调的数量。
+	Timer handle、剩余触发时间和 ID 均保持不变，只替换可安全重新定位的 Python 回调。
+	Timer handles, remaining delays, and IDs stay intact; only safely resolvable Python callbacks are replaced.
 */
 struct ReloadScriptTimerStats
 {
-	ReloadScriptTimerStats() :
-		refreshed(0),
-		keptOld(0)
-	{
-	}
+	ReloadScriptTimerStats() : refreshed(0), keptOld(0) {}
 
 	uint32 refreshed;
 	uint32 keptOld;
@@ -76,10 +90,6 @@ public:
 	virtual void onInstallPyModules() {};
 	virtual bool uninstallPyModules();
 	bool uninstallPyScript();
-	bool installPluginModules();
-	void uninstallPluginModules();
-	void dispatchPluginEvent(const std::string& eventName);
-	void dispatchPluginEvent(const std::string& eventName, bool arg);
 
 	virtual void finalise();
 	virtual bool inInitialize();
@@ -105,62 +115,52 @@ public:
 	static PyObject* __py_getAppPublish(PyObject* self, PyObject* args);
 
 	/**
-		获取自定义配置参数。
-		脚本调用格式:
-		KBEngine.getCustomCfg("battle.maxPlayers")
-		KBEngine.getCustomCfg("battle.maxPlayers", 100)
-		配置存在时按XML中<param type="...">声明的类型返回Python对象；配置不存在时返回default或None。
-		该接口只读，不提供任何脚本层写入配置的能力。
+		读取脚本层自定义配置。配置存在时按 XML type 转换；不存在时返回 default 或 None。
+		Reads script configuration using the XML type, returning the optional default or None when absent.
 	*/
-	static PyObject* __py_getCustomCfg(PyObject* self, PyObject* args);
+	static PyObject* __py_getCustomCfg(PyObject* self, const script::Args& args);
 
 	/**
 		设置脚本输出类型前缀
 	*/
-	static PyObject* __py_setScriptLogType(PyObject* self, PyObject* args);
+	static PyObject* __py_setScriptLogType(PyObject* self, const script::Args& args);
 
 	/**
 		重新导入所有的脚本
 	*/
 	virtual void reloadScript(bool fullReload);
 	virtual void onReloadScript(bool fullReload);
-
-	/**
-		刷新当前进程内所有脚本 Timer 保存的 Python 回调。
-		该接口只处理脚本函数/绑定方法对象，不重新创建 Timer，因此不会改变剩余触发时间；
-		当回调无法解析到新对象时会保留旧对象并计入 keptOld，避免热更导致 Timer 丢失。
-	*/
 	static ReloadScriptTimerStats reloadScriptTimers();
 
 	/**
 		通过相对路径获取资源的全路径
 	*/
-	static PyObject* __py_getResFullPath(PyObject* self, PyObject* args);
+	static PyObject* __py_getResFullPath(PyObject* self, const script::Args& args);
 
 	/**
 		通过相对路径判断资源是否存在
 	*/
-	static PyObject* __py_hasRes(PyObject* self, PyObject* args);
+	static PyObject* __py_hasRes(PyObject* self, const script::Args& args);
 
 	/**
 		open文件
 	*/
-	static PyObject* __py_kbeOpen(PyObject* self, PyObject* args);
+	static PyObject* __py_kbeOpen(PyObject* self, const script::Args& args);
 
 	/**
 		列出目录下所有文件
 	*/
-	static PyObject* __py_listPathRes(PyObject* self, PyObject* args);
+	static PyObject* __py_listPathRes(PyObject* self, const script::Args& args);
 
 	/**
 		匹配相对路径获得全路径 
 	*/
-	static PyObject* __py_matchPath(PyObject* self, PyObject* args);
+	static PyObject* __py_matchPath(PyObject* self, const script::Args& args);
 
 	/** Timer操作
 	*/
-	static PyObject* __py_addTimer(PyObject* self, PyObject* args);
-	static PyObject* __py_delTimer(PyObject* self, PyObject* args);
+	static PyObject* __py_addTimer(PyObject* self, const script::Args& args);
+	static PyObject* __py_delTimer(PyObject* self, const script::Args& args);
 
 	static ScriptTimers &scriptTimers() { return scriptTimers_; }
 
@@ -173,7 +173,6 @@ protected:
 	KBEngine::script::Script								script_;
 
 	PyObjectPtr												entryScript_;
-	std::vector<PyObject*>									pluginEntryScripts_;
 
 };
 

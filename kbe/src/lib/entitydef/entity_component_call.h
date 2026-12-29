@@ -1,4 +1,7 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+实体组件运行时负责承载组件脚本对象、属性编解码和生命周期关联。
+The entity-component runtime owns component script objects, property serialization, and lifecycle binding.
+*/
 
 
 #ifndef KBE_ENTITY_COMPONENT_CELL_BASE_CLIENT__CALL_H
@@ -38,10 +41,6 @@ public:
 
 	~EntityComponentCall();
 
-	virtual ENTITYCALL_CLASS entitycallClass() const {
-		return ENTITYCALL_CLASS_ENTITY_COMPONENT;
-	}
-
 	/**
 		脚本请求获取属性或者方法
 	*/
@@ -63,13 +62,19 @@ public:
 	virtual RemoteEntityMethod* createRemoteMethod(MethodDescription* pMethodDescription);
 
 	/**
+		组件调用代理不拥有独立连接，始终复用父 EntityCall 的通道与转发语义。
+		A component-call proxy owns no separate connection and always reuses its parent EntityCall channel and forwarding semantics.
+	*/
+	Network::Channel* getChannel(void) override;
+
+	/**
 		unpickle方法
 	*/
 	static PyObject* __unpickle__(PyObject* self, PyObject* args);
 
 	ScriptDefModule* pComponentScriptDefModule();
 
-	virtual void newCall(Network::Bundle& bundle);
+	virtual void newCall(Network::Bundle& bundle) override;
 
 	static std::vector<EntityComponentCall*> getComponents(const std::string& name, EntityCall* pEntity, ScriptDefModule* pEntityScriptDescrs);
 

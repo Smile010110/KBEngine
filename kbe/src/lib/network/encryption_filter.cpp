@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "helper/profile.h"
 #include "encryption_filter.h"
@@ -9,19 +27,10 @@
 #include "network/network_interface.h"
 #include "network/packet_receiver.h"
 #include "network/packet_sender.h"
-#include <limits>
 
 namespace KBEngine { 
 namespace Network
 {
-namespace
-{
-inline int toIntSize(size_t v)
-{
-	KBE_ASSERT(v <= static_cast<size_t>(std::numeric_limits<int>::max()));
-	return static_cast<int>(v);
-}
-}
 
 //-------------------------------------------------------------------------------------
 BlowfishFilter::BlowfishFilter(const Key & key):
@@ -147,16 +156,34 @@ Reason BlowfishFilter::recv(Channel * pChannel, PacketReceiver & receiver, Packe
 			// 如果满足一个最小包则尝试解包, 否则缓存这个包待与下一个包合并然后解包
 			if(pPacket->length() >= (PACKET_LENGTH_SIZE + 1 + BLOCK_SIZE))
 			{
-				(*pPacket) >> packetLen_;
+				PacketLength encodedPacketLen = 0;
+				(*pPacket) >> encodedPacketLen;
 				(*pPacket) >> padSize_;
-				
-				packetLen_ -= 1;
+
+				const PacketLength encryptedPayloadLen = encodedPacketLen > 0
+					? static_cast<PacketLength>(encodedPacketLen - 1) : 0;
+				if (encryptedPayloadLen == 0 || encryptedPayloadLen % BLOCK_SIZE != 0 ||
+					padSize_ >= BLOCK_SIZE || padSize_ > encryptedPayloadLen)
+				{
+					ERROR_MSG(fmt::format(
+						"BlowfishFilter::recv: invalid encrypted frame, encodedLen={}, payloadLen={}, "
+						"padSize={}, channel={}\n",
+						encodedPacketLen, encryptedPayloadLen, static_cast<uint32>(padSize_),
+						pChannel->c_str()));
+					if (pPacket_ == pPacket)
+						pPacket_ = NULL;
+					packetLen_ = 0;
+					padSize_ = 0;
+					return REASON_CORRUPTED_PACKET;
+				}
+
+				packetLen_ = encryptedPayloadLen;
 
 				// 如果包是完整的下面流程会解密， 如果有多余的内容需要将其剪裁出来待与下一个包合并
 				if(pPacket->length() > packetLen_)
 				{
 					MALLOC_PACKET(pPacket_, pPacket->isTCPPacket());
-					int currLen = toIntSize(pPacket->rpos() + packetLen_);
+					size_t currLen = pPacket->rpos() + packetLen_;
 					pPacket_->append(pPacket->data() + currLen, pPacket->wpos() - currLen);
 					pPacket->wpos(currLen);
 				}
@@ -188,7 +215,7 @@ Reason BlowfishFilter::recv(Channel * pChannel, PacketReceiver & receiver, Packe
 			if(pPacket->length() > packetLen_)
 			{
 				MALLOC_PACKET(pPacket_, pPacket->isTCPPacket());
-				int currLen = toIntSize(pPacket->rpos() + packetLen_);
+				size_t currLen = pPacket->rpos() + packetLen_;
 				pPacket_->append(pPacket->data() + currLen, pPacket->wpos() - currLen);
 				pPacket->wpos(currLen);
 			}

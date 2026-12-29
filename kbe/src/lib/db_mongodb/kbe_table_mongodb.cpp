@@ -1,3 +1,23 @@
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
 #include "entity_table_mongodb.h"
 #include "kbe_table_mongodb.h"
 #include "db_exception.h"
@@ -16,6 +36,38 @@ namespace KBEngine {
 		DBInterfaceMongodb* mongoDBI(DBInterface* pdbi)
 		{
 			return static_cast<DBInterfaceMongodb*>(pdbi);
+		}
+
+		// 统一创建单字段索引并保证 BSON 生命周期在驱动调用完成后结束。
+		// Create a single-field index consistently and keep BSON ownership bounded to the synchronous driver call.
+		bool ensure_index(DBInterface* pdbi, const char* collection, const char* field, bool unique)
+		{
+			bson_t keys;
+			bson_t options;
+			bson_init(&keys);
+			bson_init(&options);
+			BSON_APPEND_INT32(&keys, field, 1);
+			if (unique)
+				BSON_APPEND_BOOL(&options, "unique", true);
+
+			bool result = mongoDBI(pdbi)->collectionCreateIndex(collection, &keys, &options);
+			bson_destroy(&options);
+			bson_destroy(&keys);
+			return result;
+		}
+
+		// 游标耗尽后统一提取延迟报告的网络或服务端错误，并写回数据库接口诊断状态。
+		// Extract deferred network or server errors after cursor exhaustion and persist them in the database interface diagnostics.
+		bool cursor_succeeded(DBInterface* pdbi, mongoc_cursor_t* cursor, const char* operation)
+		{
+			bson_error_t error = {};
+			if (!mongoc_cursor_error(cursor, &error))
+				return true;
+
+			mongoDBI(pdbi)->setLastError(error);
+			ERROR_MSG(fmt::format("{}: {}\n", operation, error.message));
+			mongoDBI(pdbi)->throwError();
+			return false;
 		}
 
 		bool append_int64_in_query(bson_t* query, const char* field, const std::vector<COMPONENT_ID>& values, bool skipSelf)
@@ -149,9 +201,13 @@ namespace KBEngine {
 			guard = mongoDBI(pdbi)->collectionFind(collection, MONGOC_QUERY_NONE, 0, 1, 0, query, NULL, NULL);
 			if (!mongoc_cursor_next(guard->cursor(), doc))
 			{
-				bson_error_t error;
+				bson_error_t error = {};
 				if (mongoc_cursor_error(guard->cursor(), &error))
+				{
+					mongoDBI(pdbi)->setLastError(error);
 					ERROR_MSG(fmt::format("find_one({}): {}\n", collection, error.message));
+					mongoDBI(pdbi)->throwError();
+				}
 
 				return false;
 			}
@@ -213,12 +269,15 @@ namespace KBEngine {
 		{
 			bson_t empty;
 			bson_init(&empty);
-			mongoDBI(pdbi)->collectionRemove("kbe_entitylog", MONGOC_REMOVE_NONE, &empty, NULL);
+			bool cleared = mongoDBI(pdbi)->collectionRemove("kbe_entitylog", MONGOC_REMOVE_NONE, &empty, NULL);
 			bson_destroy(&empty);
+			if (!cleared)
+				return false;
 		}
 
 		DBInterfaceMongodb* pdbiMongodb = mongoDBI(pdbi);
-		pdbiMongodb->createCollection("kbe_entitylog");
+		if (!pdbiMongodb->createCollection("kbe_entitylog"))
+			return false;
 
 		bson_t keys;
 		bson_t opts;
@@ -227,16 +286,14 @@ namespace KBEngine {
 		BSON_APPEND_INT32(&keys, "entityDBID", 1);
 		BSON_APPEND_INT32(&keys, "entityType", 1);
 		BSON_APPEND_BOOL(&opts, "unique", true);
-		pdbiMongodb->collectionCreateIndex("kbe_entitylog", &keys, &opts);
+		bool entityKeyReady = pdbiMongodb->collectionCreateIndex("kbe_entitylog", &keys, &opts);
 		bson_destroy(&opts);
 		bson_destroy(&keys);
+		if (!entityKeyReady)
+			return false;
 
-		bson_init(&keys);
-		bson_init(&opts);
-		BSON_APPEND_INT32(&keys, "serverGroupID", 1);
-		pdbiMongodb->collectionCreateIndex("kbe_entitylog", &keys, &opts);
-		bson_destroy(&opts);
-		bson_destroy(&keys);
+		if (!ensure_index(pdbi, "kbe_entitylog", "serverGroupID", false))
+			return false;
 
 		std::vector<COMPONENT_ID> cids = serverLogTable.queryTimeOutServers(pdbi);
 		if (!serverLogTable.clearServers(pdbi, cids))
@@ -248,7 +305,13 @@ namespace KBEngine {
 			bson_t query;
 			bson_init(&query);
 			if (append_int64_in_query(&query, "serverGroupID", cids, false))
-				pdbiMongodb->collectionRemove("kbe_entitylog", MONGOC_REMOVE_NONE, &query, NULL);
+			{
+				if (!pdbiMongodb->collectionRemove("kbe_entitylog", MONGOC_REMOVE_NONE, &query, NULL))
+				{
+					bson_destroy(&query);
+					return false;
+				}
+			}
 			bson_destroy(&query);
 		}
 
@@ -269,6 +332,11 @@ namespace KBEngine {
 				erases.push_back(serverGroupID);
 			}
 		}
+		if (!cursor_succeeded(pdbi, guard->cursor(), "KBEEntityLogTableMongodb::syncToDB"))
+		{
+			bson_destroy(&query);
+			return false;
+		}
 
 		bson_destroy(&query);
 
@@ -276,7 +344,13 @@ namespace KBEngine {
 		{
 			bson_init(&query);
 			if (append_int64_in_query(&query, "serverGroupID", erases, false))
-				pdbiMongodb->collectionRemove("kbe_entitylog", MONGOC_REMOVE_NONE, &query, NULL);
+			{
+				if (!pdbiMongodb->collectionRemove("kbe_entitylog", MONGOC_REMOVE_NONE, &query, NULL))
+				{
+					bson_destroy(&query);
+					return false;
+				}
+			}
 			bson_destroy(&query);
 		}
 
@@ -312,9 +386,6 @@ namespace KBEngine {
 		BSON_APPEND_INT32(&query, "entityType", entityType);
 
 		DBInterfaceMongodb* pdbiMongodb = static_cast<DBInterfaceMongodb*>(pdbi);
-		//const std::list<const bson_t *> value = pdbiMongodb->collectionFind("kbe_entitylog", &query);
-
-		// mongoc_cursor_t* cursor = pdbiMongodb->collectionFind("kbe_entitylog", MONGOC_QUERY_NONE, 0, 0, 0, &query, NULL, NULL);
 		std::unique_ptr<MongoCursorGuard> guard = pdbiMongodb->collectionFind("kbe_entitylog", MONGOC_QUERY_NONE, 0, 0, 0, &query, NULL, NULL);
 
 		entitylog.dbid = dbid;
@@ -326,18 +397,18 @@ namespace KBEngine {
 
 
 		const bson_t* doc = NULL;
-		bson_error_t  error;
 		while (mongoc_cursor_more(guard->cursor()) && mongoc_cursor_next(guard->cursor(), &doc)) {
 			break;
 		}
 
-		if (mongoc_cursor_error(guard->cursor(), &error)) {
-			ERROR_MSG(fmt::format("An error occurred: {}\n", error.message));
+		if (!cursor_succeeded(pdbi, guard->cursor(), "KBEEntityLogTableMongodb::queryEntity"))
+		{
+			bson_destroy(&query);
+			return false;
 		}
 
 		if (doc == NULL)
 		{
-			// mongoc_cursor_destroy(cursor);
 			bson_destroy(&query);
 			return false;
 		}
@@ -365,14 +436,20 @@ namespace KBEngine {
 		return entitylog.componentID > 0;
 	}
 
-	bool KBEEntityLogTableMongodb::eraseEntityLog(DBInterface* pdbi, DBID dbid, ENTITY_SCRIPT_UID entityType)
+	bool KBEEntityLogTableMongodb::eraseEntityLog(DBInterface* pdbi, DBID dbid, ENTITY_SCRIPT_UID entityType,
+		const Owner* expected)
 	{
 		bool r = true;
 		bson_t doc;
 		bson_init(&doc);
 		BSON_APPEND_INT64(&doc, "entityDBID", dbid);
 		BSON_APPEND_INT32(&doc, "entityType", entityType);
-
+		if (expected)
+		{
+			BSON_APPEND_INT64(&doc, "componentID", expected->componentID);
+			BSON_APPEND_INT32(&doc, "entityID", expected->entityID);
+			BSON_APPEND_INT64(&doc, "serverGroupID", uint64(getUserUID()));
+		}
 
 		DBInterfaceMongodb* pdbiMongodb = static_cast<DBInterfaceMongodb*>(pdbi);
 		r = pdbiMongodb->collectionRemove("kbe_entitylog", MONGOC_REMOVE_SINGLE_REMOVE, &doc, NULL);
@@ -402,17 +479,9 @@ namespace KBEngine {
 	bool KBEServerLogTableMongodb::syncToDB(DBInterface* pdbi)
 	{
 		DBInterfaceMongodb* pdbiMongodb = mongoDBI(pdbi);
-		pdbiMongodb->createCollection("kbe_serverlog");
-
-		bson_t keys;
-		bson_t opts;
-		bson_init(&keys);
-		bson_init(&opts);
-		BSON_APPEND_INT32(&keys, "serverGroupID", 1);
-		BSON_APPEND_BOOL(&opts, "unique", true);
-		pdbiMongodb->collectionCreateIndex("kbe_serverlog", &keys, &opts);
-		bson_destroy(&opts);
-		bson_destroy(&keys);
+		if (!pdbiMongodb->createCollection("kbe_serverlog") ||
+			!ensure_index(pdbi, "kbe_serverlog", "serverGroupID", true))
+			return false;
 
 		return updateServer(pdbi);
 	}
@@ -493,6 +562,7 @@ namespace KBEngine {
 			if (get_int64_field(doc, "serverGroupID", serverGroupID))
 				cids.push_back(serverGroupID);
 		}
+		cursor_succeeded(pdbi, guard->cursor(), "KBEServerLogTableMongodb::queryServers");
 
 		bson_destroy(&query);
 		return cids;
@@ -521,6 +591,7 @@ namespace KBEngine {
 			if ((uint64)time(NULL) > heartbeatTime + KBEServerLogTable::TIMEOUT * 2)
 				cids.push_back(serverGroupID);
 		}
+		cursor_succeeded(pdbi, guard->cursor(), "KBEServerLogTableMongodb::queryTimeOutServers");
 
 		bson_destroy(&query);
 		return cids;
@@ -567,6 +638,7 @@ namespace KBEngine {
 
 			cidMap.insert(std::make_pair(serverGroupID, isShareDB));
 		}
+		cursor_succeeded(pdbi, guard->cursor(), "KBEServerLogTableMongodb::queryAllServerShareDBState");
 
 		bson_destroy(&query);
 		return cidMap;
@@ -612,20 +684,14 @@ namespace KBEngine {
 	bool KBEAccountTableMongodb::syncToDB(DBInterface* pdbi)
 	{
 		DBInterfaceMongodb* pdbiMongodb = mongoDBI(pdbi);
-		pdbiMongodb->createCollection("kbe_accountinfos");
+		if (!pdbiMongodb->createCollection("kbe_accountinfos"))
+			return false;
 
 		const char* uniqueFields[] = { "accountName", "email", "entityDBID" };
 		for (size_t i = 0; i < sizeof(uniqueFields) / sizeof(uniqueFields[0]); ++i)
 		{
-			bson_t keys;
-			bson_t opts;
-			bson_init(&keys);
-			bson_init(&opts);
-			BSON_APPEND_INT32(&keys, uniqueFields[i], 1);
-			BSON_APPEND_BOOL(&opts, "unique", true);
-			pdbiMongodb->collectionCreateIndex("kbe_accountinfos", &keys, &opts);
-			bson_destroy(&opts);
-			bson_destroy(&keys);
+			if (!ensure_index(pdbi, "kbe_accountinfos", uniqueFields[i], true))
+				return false;
 		}
 
 		return true;
@@ -813,17 +879,9 @@ namespace KBEngine {
 	bool KBEEmailVerificationTableMongodb::syncToDB(DBInterface* pdbi)
 	{
 		DBInterfaceMongodb* pdbiMongodb = mongoDBI(pdbi);
-		pdbiMongodb->createCollection("kbe_email_verification");
-
-		bson_t keys;
-		bson_t opts;
-		bson_init(&keys);
-		bson_init(&opts);
-		BSON_APPEND_INT32(&keys, "code", 1);
-		BSON_APPEND_BOOL(&opts, "unique", true);
-		pdbiMongodb->collectionCreateIndex("kbe_email_verification", &keys, &opts);
-		bson_destroy(&opts);
-		bson_destroy(&keys);
+		if (!pdbiMongodb->createCollection("kbe_email_verification") ||
+			!ensure_index(pdbi, "kbe_email_verification", "code", true))
+			return false;
 
 		struct ExpireRule
 		{
@@ -846,8 +904,10 @@ namespace KBEngine {
 			bson_append_document_begin(&query, "logtime", -1, &logtime);
 			BSON_APPEND_INT64(&logtime, "$lt", time(NULL) - rules[i].deadline);
 			bson_append_document_end(&query, &logtime);
-			pdbiMongodb->collectionRemove("kbe_email_verification", MONGOC_REMOVE_NONE, &query, NULL);
+			bool removed = pdbiMongodb->collectionRemove("kbe_email_verification", MONGOC_REMOVE_NONE, &query, NULL);
 			bson_destroy(&query);
+			if (!removed)
+				return false;
 		}
 
 		return true;
@@ -910,7 +970,7 @@ namespace KBEngine {
 		uint64 logtime = 1;
 		if (!find_email_verification(pdbi, (int8)KBEEmailVerificationTable::V_TYPE_CREATEACCOUNT, "code", code, info.name, datas, logtime))
 		{
-			ERROR_MSG(fmt::format("KBEEmailVerificationTableMongodb::activateAccount({}): code is invalid.\n", code));
+			ERROR_MSG("KBEEmailVerificationTableMongodb::activateAccount: verification code is invalid.\n");
 			return false;
 		}
 
@@ -918,14 +978,14 @@ namespace KBEngine {
 
 		if (logtime > 0 && time(NULL) - logtime > g_kbeSrvConfig.emailAtivationInfo_.deadline)
 		{
-			ERROR_MSG(fmt::format("KBEEmailVerificationTableMongodb::activateAccount({}): is expired! {} > {}.\n",
-				code, (time(NULL) - logtime), g_kbeSrvConfig.emailAtivationInfo_.deadline));
+			ERROR_MSG(fmt::format("KBEEmailVerificationTableMongodb::activateAccount: verification expired! {} > {}.\n",
+				(time(NULL) - logtime), g_kbeSrvConfig.emailAtivationInfo_.deadline));
 			return false;
 		}
 
 		if (info.name.empty())
 		{
-			ERROR_MSG(fmt::format("KBEEmailVerificationTableMongodb::activateAccount({}): name is NULL.\n", code));
+			ERROR_MSG("KBEEmailVerificationTableMongodb::activateAccount: name is NULL.\n");
 			return false;
 		}
 
@@ -940,7 +1000,7 @@ namespace KBEngine {
 
 		if ((info.flags & ACCOUNT_FLAG_NOT_ACTIVATED) <= 0)
 		{
-			ERROR_MSG(fmt::format("KBEEmailVerificationTableMongodb::activateAccount({}): Has been activated, flags={}.\n", code, info.flags));
+			ERROR_MSG(fmt::format("KBEEmailVerificationTableMongodb::activateAccount: account has been activated, flags={}.\n", info.flags));
 			return false;
 		}
 
@@ -1004,8 +1064,8 @@ namespace KBEngine {
 
 		if (logtime > 0 && time(NULL) - logtime > g_kbeSrvConfig.emailBindInfo_.deadline)
 		{
-			ERROR_MSG(fmt::format("KBEEmailVerificationTableMongodb::bindEMail({}): is expired! {} > {}.\n",
-				code, (time(NULL) - logtime), g_kbeSrvConfig.emailBindInfo_.deadline));
+			ERROR_MSG(fmt::format("KBEEmailVerificationTableMongodb::bindEMail: verification expired! {} > {}.\n",
+				(time(NULL) - logtime), g_kbeSrvConfig.emailBindInfo_.deadline));
 			return false;
 		}
 
@@ -1014,8 +1074,8 @@ namespace KBEngine {
 
 		if (qemail != name)
 		{
-			WARNING_MSG(fmt::format("KBEEmailVerificationTableMongodb::bindEMail: code({}) username({}:{}, {}) not match.\n",
-				code, name, qname, qemail));
+			WARNING_MSG(fmt::format("KBEEmailVerificationTableMongodb::bindEMail: username({}:{}, {}) not match.\n",
+				name, qname, qemail));
 			return false;
 		}
 
@@ -1061,8 +1121,8 @@ namespace KBEngine {
 
 		if (logtime > 0 && time(NULL) - logtime > g_kbeSrvConfig.emailResetPasswordInfo_.deadline)
 		{
-			ERROR_MSG(fmt::format("KBEEmailVerificationTableMongodb::resetpassword({}): is expired! {} > {}.\n",
-				code, (time(NULL) - logtime), g_kbeSrvConfig.emailResetPasswordInfo_.deadline));
+			ERROR_MSG(fmt::format("KBEEmailVerificationTableMongodb::resetpassword: verification expired! {} > {}.\n",
+				(time(NULL) - logtime), g_kbeSrvConfig.emailResetPasswordInfo_.deadline));
 			return false;
 		}
 
@@ -1071,15 +1131,15 @@ namespace KBEngine {
 
 		if (qname != name)
 		{
-			WARNING_MSG(fmt::format("KBEEmailVerificationTableMongodb::resetpassword: code({}) username({} != {}) not match.\n",
-				code, name, qname));
+			WARNING_MSG(fmt::format("KBEEmailVerificationTableMongodb::resetpassword: username({} != {}) not match.\n",
+				name, qname));
 			return false;
 		}
 
 		KBEAccountTable* pTable = static_cast<KBEAccountTable*>(EntityTables::findByInterfaceName(pdbi->name()).findKBETable(KBE_TABLE_PERFIX "_accountinfos"));
 		KBE_ASSERT(pTable);
 
-		if (!pTable->updatePassword(pdbi, qname, KBE_MD5::getDigest(password.data(), password.length())))
+		if (!pTable->updatePassword(pdbi, qname, KBE_MD5::getDigest(password.data(), static_cast<int>(password.length()))))
 			return false;
 
 		try

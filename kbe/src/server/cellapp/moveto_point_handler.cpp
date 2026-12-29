@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "cellapp.h"
 #include "entity.h"
@@ -43,8 +61,6 @@ layer_(0),
 isDestroyed_(false)
 {
 	updatableName = "MoveToPointHandler";
-
-	Cellapp::getSingleton().addUpdatable(this);
 }
 
 //-------------------------------------------------------------------------------------
@@ -70,15 +86,26 @@ void MoveToPointHandler::addToStream(KBEngine::MemoryStream& s)
 }
 
 //-------------------------------------------------------------------------------------
-void MoveToPointHandler::createFromStream(KBEngine::MemoryStream& s)
+void MoveToPointHandler::createFromStream(KBEngine::MemoryStream& s, std::string* deferredUserArg)
 {
 	s >> /*utype <<*/ destPos_.x >> destPos_.y >> destPos_.z >> velocity_ >> faceMovement_ >> moveVertically_ >>
 		distance_ >> layer_;
 
-	std::string val = "";
-	s.readBlob(val);
+	if (deferredUserArg)
+		*deferredUserArg = s.readBlobChecked();
+	else
+	{
+		std::string val;
+		s.readBlob(val);
+		restoreUserArg(val);
+	}
+}
 
-	pyuserarg_ = script::Pickler::unpickle(val);
+void MoveToPointHandler::restoreUserArg(const std::string& data)
+{
+	// 参数可选；反序列化已记录错误，回调仍需要一个有效的 Python 对象。
+	auto* value = script::Pickler::unpickle(data);
+	Py_XSETREF(pyuserarg_, value ? value : Py_NewRef(Py_None));
 }
 
 //-------------------------------------------------------------------------------------
@@ -97,17 +124,18 @@ bool MoveToPointHandler::requestMoveOver(const Position3D& oldPos)
 }
 
 //-------------------------------------------------------------------------------------
-bool MoveToPointHandler::stepMoveOnceWithoutDelete() {
+bool MoveToPointHandler::update()
+{
 	if (isDestroyed_)
 	{
+		delete this;
 		return false;
 	}
-
+	
 	Entity* pEntity = pController_->pEntity();
 	Py_INCREF(pEntity);
-	
 	pEntity->isOnNavigate(false);
-
+	
 	const Position3D& dstPos = destPos();
 	Position3D currpos = pEntity->position();
 	Position3D currpos_backup = currpos;
@@ -115,7 +143,7 @@ bool MoveToPointHandler::stepMoveOnceWithoutDelete() {
 
 	Vector3 movement = dstPos - currpos;
 	if (!moveVertically_) movement.y = 0.f;
-
+	
 	bool ret = true;
 	float dist_len = KBEVec3Length(&movement);
 
@@ -125,11 +153,11 @@ bool MoveToPointHandler::stepMoveOnceWithoutDelete() {
 
 		if (distance_ > 0.0f)
 		{
-			// 单位化向量
-			KBEVec3Normalize(&movement, &movement);
-
-			if (dist_len > distance_)
+			if(dist_len > distance_)
 			{
+				// dist_len 已在上方计算，复用其倒数，避免 Normalize 再做一次平方根。
+				// Reuse the distance already computed above so Normalize does not take a second square root.
+				movement *= 1.f / dist_len;
 				movement *= distance_;
 				currpos = dstPos - movement;
 			}
@@ -146,12 +174,21 @@ bool MoveToPointHandler::stepMoveOnceWithoutDelete() {
 	}
 	else
 	{
-		// 单位化向量
-		KBEVec3Normalize(&movement, &movement);
+		// 该分支仅在目标距离大于步长时进入，因此 dist_len 正常情况下非零。
+		// Guard zero-speed/zero-distance inputs as well, avoiding undefined normalization.
+		if (dist_len > 0.f)
+			movement *= 1.f / dist_len;
 
 		// 移动位置
 		movement *= velocity_;
 		currpos += movement;
+	}
+	
+	const bool stepAdjusted = adjustNavigationStep(*pEntity, currpos_backup, currpos);
+	if (stepAdjusted)
+	{
+		ret = true;
+		movement = currpos - currpos_backup;
 	}
 
 	// 是否需要改变面向
@@ -163,40 +200,29 @@ bool MoveToPointHandler::stepMoveOnceWithoutDelete() {
 		if (movement.y != 0.f)
 			direction.pitch(movement.pitch());
 	}
-
+	
 	// 设置entity的新位置和面向
-	if (!isDestroyed_)
-		pEntity->setPositionAndDirection(currpos, direction);
+	if(!isDestroyed_)
+		pEntity->setPositionAndDirection(currpos, direction, stepAdjusted);
 
 	// 非navigate都不能确定其在地面上
-	if (!isDestroyed_)
+	if(!isDestroyed_)
 		pEntity->isOnGround(isOnGround());
 
 	// 通知脚本
-	if (!isDestroyed_)
+	if(!isDestroyed_)
 		pEntity->onMove(pController_->id(), layer_, currpos_backup, pyuserarg_);
 
 	// 如果在onMove过程中被停止，又或者达到目的地了，则直接销毁并返回false
-	if (isDestroyed_ ||
+	if (isDestroyed_ || 
 		(!ret && requestMoveOver(currpos_backup)))
 	{
 		Py_DECREF(pEntity);
-		return false;
-	}
-
-	Py_DECREF(pEntity);
-	return true;
-}
-
-//-------------------------------------------------------------------------------------
-bool MoveToPointHandler::update()
-{
-	if (!stepMoveOnceWithoutDelete())
-	{
 		delete this;
 		return false;
 	}
 
+	Py_DECREF(pEntity);
 	return true;
 }
 

@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #ifndef KBE_THREADPOOL_H
@@ -8,6 +26,8 @@
 #include "common/tasks.h"
 #include "helper/debug_helper.h"
 #include "thread/threadtask.h"
+#include <atomic>
+#include <cstdio>
 // windows include	
 #if KBE_PLATFORM == PLATFORM_WIN32
 #include <windows.h>          // for HANDLE
@@ -25,6 +45,8 @@
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <fcntl.h>
+// epoll 为 Linux 专有；macOS/BSD 线程池使用 pthread 条件变量，无需此头文件。
+// epoll is Linux-only; the macOS/BSD thread pool uses pthread condition variables and does not need it.
 #if defined(__linux__)
 #include <sys/epoll.h>
 #endif
@@ -77,6 +99,8 @@ public:
 	}
 	
 	virtual void onStart(){}
+	// 需要在线程内初始化资源的工作线程，在进入可分配列表前向创建者报告结果。
+	virtual bool waitForStartup(){ return true; }
 	virtual void onEnd(){}
 
 	virtual void onProcessTaskStart(TPTask* pTask) {}
@@ -127,7 +151,7 @@ public:
 	/**
 		发送条件信号
 	*/
-	int sendCondSignal(void)
+	int sendCondSignal(bool waitForPending = true)
 	{
 #if KBE_PLATFORM == PLATFORM_WIN32
 		return THREAD_SINGNAL_SET(cond_);
@@ -136,7 +160,7 @@ REATTEMPT:
 
 		lock();
 
-		if (state_ == THREAD_STATE_PENDING)
+		if (waitForPending && state_ == THREAD_STATE_PENDING)
 		{       
 			unlock();
 			goto REATTEMPT;
@@ -191,7 +215,7 @@ REATTEMPT:
 	{
 		char buf[128];
 		lock();
-		sprintf(buf, "%p,%u", currTask_, done_tasks_);
+		std::snprintf(buf, sizeof(buf), "%p,%u", static_cast<void*>(currTask_), done_tasks_);
 		unlock();
 		return buf;
 	}
@@ -209,7 +233,7 @@ protected:
 	TPTask * currTask_;				// 该线程的当前执行的任务
 	THREAD_ID tidp_;				// 本线程的ID
 	ThreadPool* threadPool_;		// 线程池指针
-	THREAD_STATE state_;			// 线程状态: -1还未启动, 0睡眠, 1繁忙中
+	std::atomic<THREAD_STATE> state_;
 	uint32 done_tasks_;				// 线程启动一次在未改变到闲置状态下连续执行的任务计数
 };
 
@@ -368,9 +392,15 @@ protected:
 	uint32 currentThreadCount_;										// 当前线程数
 	uint32 currentFreeThreadCount_;									// 当前闲置的线程数
 	uint32 normalThreadCount_;										// 标准状态下的线程总数 即：默认情况下一启动服务器就开启这么多线程
-																	// 如果线程不足够，则会新创建一些线程， 最大能够到maxThreadNum.
+																			// 如果线程不足够，则会新创建一些线程， 最大能够到maxThreadNum.
 
-	bool isDestroyed_;
+	// 积压告警状态与任务队列共用互斥锁，避免高并发下逐任务日志反过来放大线程池拥塞。
+	// Backlog warning state shares the task-queue mutex so per-task logging cannot amplify contention under load.
+	uint64 lastBacklogWarningTime_;
+	uint64 suppressedBacklogWarnings_;
+	size_t peakBufferedTaskCount_;
+
+	std::atomic<bool> isDestroyed_;
 };
 
 }

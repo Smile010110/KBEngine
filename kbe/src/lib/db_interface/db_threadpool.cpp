@@ -1,10 +1,29 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 #include "db_threadpool.h"
 #include "db_tasks.h"
 #include "thread/threadtask.h"
 #include "db_interface/db_interface.h"
 #include "thread/threadpool.h"
 #include "thread/threadguard.h"
+#include <future>
 
 namespace KBEngine{
 
@@ -18,16 +37,28 @@ public:
 	{
 	}
 
-	virtual void onStart()
+	void onStart() override
 	{
-		DBUtil::initThread(dbinterfaceName_);
-		_pDBInterface = DBUtil::createInterface(dbinterfaceName_.c_str(), false);
-		if(_pDBInterface == NULL)
+		try
 		{
-			ERROR_MSG("DBThread:: can't create dbinterface!\n");
+			threadInitialized_ = DBUtil::initThread(dbinterfaceName_);
+			if (threadInitialized_)
+				_pDBInterface = DBUtil::createInterface(dbinterfaceName_, false);
+		}
+		catch (const std::exception& e)
+		{
+			ERROR_MSG(fmt::format("DBThread::onStart: interface({}) failed: {}\n", dbinterfaceName_, e.what()));
 		}
 
-		DEBUG_MSG(fmt::format("DBThread::onStart(): {0:p}!\n", (void*)this));
+		// 建连与释放必须在同一线程内完成，主线程只等待结果，不接管连接。
+		startup_.set_value(_pDBInterface != nullptr);
+		if (_pDBInterface)
+			DEBUG_MSG(fmt::format("DBThread::onStart(): {0:p}!\n", (void*)this));
+	}
+
+	bool waitForStartup() override
+	{
+		return startup_.get_future().get();
 	}
 
 	virtual void onEnd()
@@ -36,8 +67,9 @@ public:
 		{
 			_pDBInterface->detach();
 			SAFE_RELEASE(_pDBInterface);
-			DBUtil::finiThread(dbinterfaceName_);
 		}
+		if (threadInitialized_)
+			DBUtil::finiThread(dbinterfaceName_);
 
 		DEBUG_MSG(fmt::format("DBThread::onEnd(): {0:p}!\n", (void*)this));
 	}
@@ -63,131 +95,123 @@ public:
 	virtual void onProcessTaskStart(thread::TPTask* pTask)
 	{
 		static_cast<DBTaskBase*>(pTask)->pdbi(_pDBInterface);
+		static_cast<DBTaskBase*>(pTask)->transactionResult(DB_TRANSACTION_NOT_COMMITTED);
 	}
 
 	virtual void processTask(thread::TPTask* pTask)
 	{
 		DBTaskBase* pDBTask = static_cast<DBTaskBase*>(pTask);
-		if (!_pDBInterface)
+		// 有限重放可覆盖短暂断线和主节点切换，同时防止永久故障占住数据库工作线程。
+		// Bounded replay covers brief disconnects and primary transitions without trapping a DB worker on a permanent failure.
+		const uint32 maxRetries = 6;
+		uint32 retryCount = 0;
+		auto waitBeforeRetry = [](uint32 count)
 		{
-			const std::string error = "database interface is null";
-			ERROR_MSG(fmt::format("DBThread::processTask: {}, task={}.\n", error, pDBTask->name()));
-			pDBTask->onDatabaseFailure(error);
-			return;
-		}
-
-		enum ProcessPhase
-		{
-			PROCESS_PHASE_START,
-			PROCESS_PHASE_EXECUTE,
-			PROCESS_PHASE_COMMIT
+			const uint32 exponentialDelay = 250U << (count - 1);
+			KBEngine::sleep(exponentialDelay > 4000U ? 4000U : exponentialDelay);
 		};
-
-		const uint32 maxRetryCount = 3;
-		const uint32 retryDelays[] = { 10, 30, 100 };
-
-		for (uint32 retryCount = 0; ; ++retryCount)
+		// MongoDB 禁止在多文档事务内执行 listIndexes 等结构命令，其他任务仍使用完整事务边界。
+		// MongoDB forbids schema commands such as listIndexes in multi-document transactions; all other tasks keep full transaction boundaries.
+		const bool useTransaction = !pDBTask->isSchemaSynchronization() ||
+			_pDBInterface->supportsTransactionalSchemaSynchronization();
+		while (true)
 		{
-			if (retryCount > 0)
-				KBEngine::sleep(retryDelays[std::min<uint32>(retryCount - 1, 2)]);
-
-			ProcessPhase phase = PROCESS_PHASE_START;
-			bool transactionStarted = false;
-
-			try
+			bool transactionStarted = !useTransaction;
+			if (useTransaction)
 			{
-				if (!_pDBInterface->lock())
-				{
-					const std::string error = _pDBInterface->getstrerror();
-					ERROR_MSG(fmt::format("DBThread::processTask: start transaction failed, task={}, db={}, error={}.\n",
-						pDBTask->name(), dbinterfaceName_, error));
-					pDBTask->onDatabaseFailure(error);
-					return;
-				}
-
-				transactionStarted = true;
-				phase = PROCESS_PHASE_EXECUTE;
-
-				// 事务开始后再恢复任务，避免 BEGIN 失败时丢失上一轮的回调信息。
-				if (retryCount > 0)
-					pDBTask->resetForRetry();
-
-				thread::TPThread::processTask(pTask);
-
-				phase = PROCESS_PHASE_COMMIT;
-				if (!_pDBInterface->unlock())
-				{
-					const std::string commitError = _pDBInterface->getstrerror();
-					_pDBInterface->rollback();
-					ERROR_MSG(fmt::format("DBThread::processTask: commit failed, result is unknown, task={}, db={}, error={}.\n",
-						pDBTask->name(), dbinterfaceName_, commitError));
-					pDBTask->onDatabaseFailure(commitError);
-					return;
-				}
-
-				return;
-			}
-			catch (std::exception& e)
-			{
-				if (transactionStarted)
-					_pDBInterface->rollback();
-
-				bool retry = false;
 				try
 				{
-					retry = _pDBInterface->processException(e);
+					transactionStarted = _pDBInterface->lock();
 				}
-				catch (std::exception& processException)
+				catch (std::exception& e)
 				{
-					ERROR_MSG(fmt::format("DBThread::processTask: process exception failed, task={}, error={}.\n",
-						pDBTask->name(), processException.what()));
+					// BEGIN 之前没有用户数据，连接恢复后可以安全地重新建立事务而不重复写入。
+					// No user data exists before BEGIN, so reconnecting and opening a new transaction cannot duplicate writes.
+					if (_pDBInterface->processException(e) && retryCount < maxRetries)
+					{
+						++retryCount;
+						// 递增退避覆盖 MongoDB 默认选举窗口，同时把最长单次等待限制为四秒。
+						// Incremental backoff covers MongoDB's default election window while capping each wait at four seconds.
+						waitBeforeRetry(retryCount);
+						continue;
+					}
 				}
-				catch (...)
-				{
-					ERROR_MSG(fmt::format("DBThread::processTask: process exception failed with unknown error, task={}.\n",
-						pDBTask->name()));
-				}
-
-				// 提交阶段失败时无法确定服务端是否已经提交，不能自动重放写任务。
-				if (phase == PROCESS_PHASE_COMMIT)
-				{
-					ERROR_MSG(fmt::format("DBThread::processTask: commit exception, result is unknown, task={}, db={}, error={}.\n",
-						pDBTask->name(), dbinterfaceName_, e.what()));
-					pDBTask->onDatabaseFailure(e.what());
-					return;
-				}
-
-				if (!retry || retryCount >= maxRetryCount)
-				{
-					ERROR_MSG(fmt::format("DBThread::processTask: task failed, task={}, db={}, retries={}, error={}.\n",
-						pDBTask->name(), dbinterfaceName_, retryCount, e.what()));
-					pDBTask->onDatabaseFailure(e.what());
-					return;
-				}
-
-				WARNING_MSG(fmt::format("DBThread::processTask: retry task, task={}, db={}, retry={}.\n",
-					pDBTask->name(), dbinterfaceName_, retryCount + 1));
 			}
-			catch (...)
-			{
-				if (transactionStarted)
-					_pDBInterface->rollback();
 
-				ERROR_MSG(fmt::format("DBThread::processTask: task failed with unknown exception, task={}, db={}.\n",
-					pDBTask->name(), dbinterfaceName_));
-				pDBTask->onDatabaseFailure("unknown database task exception");
+			if (!transactionStarted)
+			{
+				ERROR_MSG(fmt::format("DBThread::processTask: failed to begin transaction, task={:p}, error={}.\n",
+					(void*)pTask, _pDBInterface->getstrerror()));
+				pDBTask->transactionResult(DB_TRANSACTION_NOT_COMMITTED);
 				return;
 			}
+
+			bool retry = false;
+			bool failed = false;
+			try
+			{
+				// 历史 DBTask 的布尔返回语义并不统一，保持线程池原行为，仅由异常分类决定是否重试。
+				// Legacy DBTask boolean results are not semantically uniform, so preserve pool behavior and let exception classification alone request retries.
+				thread::TPThread::processTask(pTask);
+				failed = pDBTask->rollbackRequested();
+			}
+			catch (std::exception & e)
+			{
+				retry = _pDBInterface->processException(e);
+				failed = !retry;
+			}
+
+			if (retry)
+			{
+				// 死锁或连接恢复会使当前事务失效，重放任务前必须建立全新的事务边界。
+				// A deadlock or reconnect invalidates the current transaction, so task replay requires a fresh transaction boundary.
+				if (useTransaction)
+					_pDBInterface->rollback();
+
+				if (retryCount >= maxRetries)
+				{
+					ERROR_MSG(fmt::format("DBThread::processTask: retry budget exhausted, task={:p}, retries={}.\n",
+						(void*)pTask, retryCount));
+					pDBTask->transactionResult(DB_TRANSACTION_NOT_COMMITTED);
+					return;
+				}
+
+				++retryCount;
+				// 瞬态错误立即重放只会命中同一份过期拓扑，有限退避比扩大重试次数更可控。
+				// Immediate replay of a transient error only sees the same stale topology; bounded backoff is safer than expanding the retry count.
+				waitBeforeRetry(retryCount);
+				continue;
+			}
+
+			if (failed)
+			{
+				if (useTransaction)
+					_pDBInterface->rollback();
+				pDBTask->transactionResult(DB_TRANSACTION_NOT_COMMITTED);
+				return;
+			}
+
+			DBTransactionResult result = useTransaction ? _pDBInterface->unlock() : DB_TRANSACTION_COMMITTED;
+			pDBTask->transactionResult(result);
+			if (result != DB_TRANSACTION_COMMITTED)
+			{
+				ERROR_MSG(fmt::format("DBThread::processTask: transaction commit failed, result={}, task={:p}, error={}.\n",
+					dbTransactionResultName(result), (void*)pTask, _pDBInterface->getstrerror()));
+			}
+			return;
 		}
 	}
 
 	virtual void onProcessTaskEnd(thread::TPTask* pTask)
 	{
+		static_cast<DBTaskBase*>(pTask)->pdbi(_pDBInterface);
 	}
 
 private:
 	DBInterface* _pDBInterface;
 	std::string dbinterfaceName_;
+	std::promise<bool> startup_;
+	bool threadInitialized_ = false;
 };
 
 //-------------------------------------------------------------------------------------
@@ -207,8 +231,11 @@ thread::TPThread* DBThreadPool::createThread(int threadWaitSecond, bool threadSt
 {
 	DBThread* tptd = new DBThread(dbinterfaceName_, this, threadWaitSecond);
 
-	if (threadStartsImmediately)
-		tptd->createThread();
+	if (threadStartsImmediately && !tptd->createThread())
+	{
+		delete tptd;
+		return nullptr;
+	}
 
 	return tptd;
 }	

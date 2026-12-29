@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "pendingLoginmgr.h"
@@ -10,7 +28,15 @@
 
 namespace KBEngine { 
 
-#define OP_TIME_OUT_MAX 120 * stampsPerSecondD()
+namespace
+{
+// 频率在计时系统初始化后查询，使用整数刻度计算可避免double窄化并保持原有120秒超时语义。
+// Query the frequency after timer initialization and use integer stamps to avoid double narrowing while preserving the original 120-second timeout.
+uint64 pendingLoginTimeoutStamps()
+{
+	return uint64(120) * stampsPerSecond();
+}
+}
 
 //-------------------------------------------------------------------------------------
 PendingLoginMgr::PendingLoginMgr(Network::NetworkInterface & networkInterface) :
@@ -102,7 +128,7 @@ void PendingLoginMgr::removeNextTick(std::string& accountName)
 
 		// 下一tick处理时就超时了
 		TimeStamp curr = timestamp();
-		infos->lastProcessTime = curr - static_cast<TimeStamp>(120 * stampsPerSecond()) - 1;
+		infos->lastProcessTime = curr - pendingLoginTimeoutStamps() - 1;
 	}
 }
 
@@ -123,7 +149,7 @@ bool PendingLoginMgr::process()
 		PLInfos* infos = iter->second;
 		
 		TimeStamp curr = timestamp();
-		if(curr - infos->lastProcessTime >= OP_TIME_OUT_MAX)
+		if(curr - infos->lastProcessTime >= pendingLoginTimeoutStamps())
 		{
 			iter = pPLMap_.erase(iter);
 			DEBUG_MSG(fmt::format("PendingLoginMgr::process: [{1}] is timeout, currsize={0}.\n", 

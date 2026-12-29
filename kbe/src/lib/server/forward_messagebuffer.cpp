@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "forward_messagebuffer.h"
@@ -101,7 +119,8 @@ bool ForwardComponent_MessageBuffer::process()
 				if (!(*itervec)->isOK())
 					return true;
 
-				cinfos->pChannel->send((*itervec)->pBundle);
+				if ((*itervec)->pBundle)
+					cinfos->pChannel->send((*itervec)->pBundle);
 				(*itervec)->pBundle = NULL;
 
 				if((*itervec)->pHandler != NULL)
@@ -140,19 +159,24 @@ ForwardAnywhere_MessageBuffer::ForwardAnywhere_MessageBuffer(Network::NetworkInt
 //-------------------------------------------------------------------------------------
 ForwardAnywhere_MessageBuffer::~ForwardAnywhere_MessageBuffer()
 {
-	//dispatcher().cancelTask(this);
-
 	clear();
 }
 
 //-------------------------------------------------------------------------------------
 void ForwardAnywhere_MessageBuffer::clear()
 {
-	std::vector<ForwardItem*>::iterator iter = pBundles_.begin();
-	for(; iter != pBundles_.end(); )
+	if (start_)
 	{
-		SAFE_RELEASE((*iter)->pBundle);
-		SAFE_RELEASE((*iter)->pHandler);
+		dispatcher().cancelTask(this);
+		start_ = false;
+	}
+
+	for (ForwardItem* item : pBundles_)
+	{
+		if (item->pBundle)
+			Network::Bundle::reclaimPoolObject(item->pBundle);
+		SAFE_RELEASE(item->pHandler);
+		SAFE_RELEASE(item);
 	}
 
 	pBundles_.clear();

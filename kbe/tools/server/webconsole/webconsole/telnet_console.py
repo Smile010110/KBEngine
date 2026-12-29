@@ -194,4 +194,3 @@ class ProfileConsole(TelnetConsole):
         self.writer.write( _pre_process_cmd( data.encode() ) )
         await self.writer.drain()
         return True
-

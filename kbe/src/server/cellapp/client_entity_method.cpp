@@ -1,9 +1,29 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "witness.h"
 #include "cellapp.h"
 #include "entitydef/method.h"
+#include "entitydef/client_property.h"
 #include "client_entity_method.h"
+#include "entitydef/property.h"
 #include "network/bundle.h"
 #include "helper/eventhistory_stats.h"
 #include "network/network_stats.h"
@@ -24,15 +44,13 @@ SCRIPT_GETSET_DECLARE_END()
 SCRIPT_INIT(ClientEntityMethod, tp_call, 0, 0, 0, 0)	
 
 //-------------------------------------------------------------------------------------
-ClientEntityMethod::ClientEntityMethod(PropertyDescription* pComponentPropertyDescription,
-	const ScriptDefModule* pScriptModule, MethodDescription* methodDescription,
-		ENTITY_ID srcEntityID, ENTITY_ID clientEntityID):
+ClientEntityMethod::ClientEntityMethod(MethodDescription* methodDescription, 
+		ENTITY_ID srcEntityID, ENTITY_ID clientEntityID, ENTITY_PROPERTY_UID componentUID):
 script::ScriptObject(getScriptType(), false),
-pComponentPropertyDescription_(pComponentPropertyDescription),
-pScriptModule_(pScriptModule),
 methodDescription_(methodDescription),
 srcEntityID_(srcEntityID),
-clientEntityID_(clientEntityID)
+clientEntityID_(clientEntityID),
+componentUID_(componentUID)
 {
 }
 
@@ -45,6 +63,9 @@ ClientEntityMethod::~ClientEntityMethod()
 PyObject* ClientEntityMethod::tp_call(PyObject* self, PyObject* args, 
 	PyObject* kwds)	
 {
+	if (!MethodDescription::checkRpcKeywords(kwds))
+		return nullptr;
+
 	ClientEntityMethod* rmethod = static_cast<ClientEntityMethod*>(self);
 	return rmethod->callmethod(args, kwds);	
 }		
@@ -110,28 +131,20 @@ PyObject* ClientEntityMethod::callmethod(PyObject* args, PyObject* kwds)
 	}
 
 	MethodDescription* methodDescription = getDescription();
+	PropertyDescription* mount = componentUID_ ? e->pScriptModule()->findClientPropertyDescription(componentUID_) : nullptr;
+	if (componentUID_ && (!mount || mount->getDataType()->type() != DATA_TYPE_ENTITY_COMPONENT))
+	{
+		PyErr_SetString(PyExc_AttributeError, "clientEntity component is no longer available");
+		return nullptr;
+	}
 	if(methodDescription->checkArgs(args))
 	{
 		MemoryStream* mstream = MemoryStream::createPoolObject(OBJECTPOOL_POINT);
 
-		// 如果是广播给组件的消息
-		if (pComponentPropertyDescription_)
-		{
-			if (pScriptModule_->usePropertyDescrAlias())
-				(*mstream) << pComponentPropertyDescription_->aliasIDAsUint8();
-			else
-				(*mstream) << pComponentPropertyDescription_->getUType();
-		}
-		else
-		{
-			if (pScriptModule_->usePropertyDescrAlias())
-				(*mstream) << (uint8)0;
-			else
-				(*mstream) << (ENTITY_PROPERTY_UID)0;
-		}
-
 		try
 		{
+			// 目标实体决定挂载编号宽度，实体自身的方法使用空挂载编号。
+			ClientProperty::writeID(*mstream, *e->pScriptModule(), mount);
 			methodDescription->addToStream(mstream, args);
 		}
 		catch (MemoryStreamWriteOverflow & err)
@@ -143,13 +156,13 @@ PyObject* ClientEntityMethod::callmethod(PyObject* args, PyObject* kwds)
 			MemoryStream::reclaimPoolObject(mstream);
 			S_Return;
 		}
-
+		
 		Network::Bundle* pSendBundle = pChannel->createSendBundle();
 		NETWORK_ENTITY_MESSAGE_FORWARD_CLIENT_BEGIN(srcEntity->id(), (*pSendBundle));
 
 		int ialiasID = -1;
 		const Network::MessageHandler& msgHandler = 
-				srcEntity->pWitness()->getViewEntityMessageHandler(ClientInterface::onRemoteMethodCall, 
+				srcEntity->pWitness()->getViewEntityMessageHandler(ClientInterface::onRemoteMethodCall,
 				ClientInterface::onRemoteMethodCallOptimized, clientEntityID_, ialiasID);
 
 		ENTITY_MESSAGE_FORWARD_CLIENT_BEGIN(pSendBundle, msgHandler, viewEntityMessage);

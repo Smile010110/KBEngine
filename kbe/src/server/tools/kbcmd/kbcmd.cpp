@@ -1,12 +1,26 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "profile.h"
 #include "kbcmd.h"
 #include "kbcmd_interface.h"
-#include "client_sdk_unity.h"
-#include "client_sdk_ue4.h"
-#include "client_sdk_ue5.h"
-#include "client_sdk_cxx.h"
 #include "network/common.h"
 #include "network/tcp_packet.h"
 #include "network/udp_packet.h"
@@ -116,7 +130,9 @@ bool KBCMD::initializeBegin()
 //-------------------------------------------------------------------------------------
 bool KBCMD::inInitialize()
 {
-	PythonApp::inInitialize();
+	if (!PythonApp::inInitialize())
+		return false;
+
 	// 广播自己的地址给网上上的所有kbemachine
 	Components::getSingleton().pHandler(this);
 	return true;
@@ -125,7 +141,8 @@ bool KBCMD::inInitialize()
 //-------------------------------------------------------------------------------------
 bool KBCMD::initializeEnd()
 {
-	PythonApp::initializeEnd();
+	if (!PythonApp::initializeEnd())
+		return false;
 
 	mainProcessTimer_ = this->dispatcher().addTimer(1000000 / g_kbeSrvConfig.gameUpdateHertz(), this,
 		reinterpret_cast<void *>(TIMEOUT_TICK));
@@ -155,15 +172,17 @@ bool KBCMD::initDB()
 //-------------------------------------------------------------------------------------
 void KBCMD::finalise()
 {
+	// SDK 生成流程直接初始化了实体定义，其 Python 引用必须在解释器退出前释放。
+	EntityDef::finalise();
 	PythonApp::finalise();
 }
 
 //-------------------------------------------------------------------------------------
 int KBCMD::creatDir(const char *pDir)
 {
-	int i = 0;
+	size_t i = 0;
 	int iRet = -1;
-	int iLen = 0;
+	size_t iLen = 0;
 	char* pszDir = NULL;
 
 	if (NULL == pDir)
@@ -172,7 +191,7 @@ int KBCMD::creatDir(const char *pDir)
 	}
 
 	pszDir = strdup(pDir);
-	iLen = static_cast<int>(strlen(pszDir));
+	iLen = strlen(pszDir);
 
 	// 创建中间目录  
 	for (i = 0; i < iLen; i++)

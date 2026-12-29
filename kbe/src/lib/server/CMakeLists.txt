@@ -1,39 +1,47 @@
-# ---------------- 源文件 ----------------
-set(SRCS
-	common.cpp
-	components.cpp
-	component_active_report_handler.cpp
-	entity_app.cpp
-	forward_messagebuffer.cpp
-	globaldata_client.cpp
-	globaldata_server.cpp
-	idallocate.cpp
-	pendingLoginmgr.cpp
-	py_file_descriptor.cpp
-	python_app.cpp
-	script_timers.cpp
-	serverapp.cpp
-	serverconfig.cpp
-	machine_infos.cpp
-	sendmail_threadtasks.cpp
-	shutdowner.cpp
-	signal_handler.cpp
-	telnet_handler.cpp
-	telnet_server.cpp
-	python_app.cpp
-	asyncio_helper.cpp
-	id_component_querier.cpp
+add_library(server STATIC
+    asyncio_helper.cpp
+    cell_process_watch.cpp
+    cell_process_message.cpp
+    common.cpp
+    component_active_report_handler.cpp
+    components.cpp
+    entity_app.cpp
+    forward_messagebuffer.cpp
+    globaldata_client.cpp
+    globaldata_server.cpp
+    idallocate.cpp
+    id_component_querier.cpp
+	interfaces_payload_guard.cpp
+    machine_infos.cpp
+    pendingLoginmgr.cpp
+    plugin_runtime.cpp
+    python_app.cpp
+    py_file_descriptor.cpp
+    script_timers.cpp
+    sendmail_threadtasks.cpp
+    serverapp.cpp
+    serverconfig.cpp
+    shutdowner.cpp
+    signal_handler.cpp
+    telnet_handler.cpp
+    telnet_server.cpp
 )
-# ---------------- 创建静态库 ----------------
-add_library(server STATIC ${SRCS})
 
-
-
-target_link_libraries(server PRIVATE 
-	fmt::fmt
-	python_interface
-	resmgr
+kbe_configure_target(server)
+target_compile_definitions(server PRIVATE KBE_SERVER)
+target_link_libraries(server PUBLIC
+    common
+    entitydef
+    helper
+    jwsmtp
+    network
+    pyscript
+    resmgr
+    thread
+    xml
+    KBE::PythonRuntime
 )
-target_link_libraries(server PRIVATE jwsmtp)
 
-
+if(WIN32)
+    target_link_libraries(server PRIVATE netapi32 version)
+endif()

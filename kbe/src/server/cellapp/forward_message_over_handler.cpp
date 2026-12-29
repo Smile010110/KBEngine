@@ -1,62 +1,56 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "cellapp.h"
 #include "forward_message_over_handler.h"
 #include "entitydef/entities.h"
 #include "common/memorystream.h"
 #include "entity.h"
-#include "spacememory.h"
-#include "spacememorys.h"
+
+#include <utility>
 
 namespace KBEngine{	
 
 //-------------------------------------------------------------------------------------
 FMH_Baseapp_onEntityGetCellFrom_onCreateCellEntityInNewSpaceFromBaseapp::
-FMH_Baseapp_onEntityGetCellFrom_onCreateCellEntityInNewSpaceFromBaseapp(Entity* e, SPACE_ID spaceID, PyObject* params) :
+FMH_Baseapp_onEntityGetCellFrom_onCreateCellEntityInNewSpaceFromBaseapp(Entity* e, SPACE_ID spaceID,
+	PyObject* params, bool restore) :
 _e(e),
 _spaceID(spaceID),
-_params(params)
+_params(params),
+_restore(restore)
 {
+	Py_INCREF(_e);
 }
 
 //-------------------------------------------------------------------------------------
 FMH_Baseapp_onEntityGetCellFrom_onCreateCellEntityInNewSpaceFromBaseapp::~FMH_Baseapp_onEntityGetCellFrom_onCreateCellEntityInNewSpaceFromBaseapp()
 {
-	if (_params)
-		Py_XDECREF(_params);
+	Py_XDECREF(_params);
+	Py_DECREF(_e);
 }
 
 //-------------------------------------------------------------------------------------
 void FMH_Baseapp_onEntityGetCellFrom_onCreateCellEntityInNewSpaceFromBaseapp::process()
 {
-	KBE_ASSERT(_e != NULL);
-	
-	SpaceMemory* space = SpaceMemorys::findSpace(_spaceID);
-	
-	if(space == NULL || !space->isGood())
-	{
-		ERROR_MSG(fmt::format("FMH_Baseapp_onEntityGetCell::process: not found space({}), {} {}.\n",
-			_spaceID, _e->scriptName(), _e->id()));
-
-		return;
-	}
-
-	_e->spaceID(space->id());
-	_e->initializeEntity(_params);
-	Py_XDECREF(_params);
-	_params = NULL;
-
-	// 添加到space
-	space->addEntityToNode(_e);
-
-	if (_e->clientEntityCall())
-	{
-		_e->onGetWitness();
-	}
-	else
-	{
-		space->onEnterWorld(_e);
-	}
+	Cellapp::getSingleton().completeNewSpaceCellCreation(*_e, _spaceID, std::exchange(_params, nullptr), _restore);
 }
 
 //-------------------------------------------------------------------------------------

@@ -1,10 +1,30 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #ifndef KBENGINE_DEF_COMMON_H
 #define KBENGINE_DEF_COMMON_H
 
 #include "common/common.h"
+#include "detaillevel.h"
+#include "limited_properties.h"
 #if KBE_PLATFORM == PLATFORM_WIN32
 #pragma warning (disable : 4910)
 #pragma warning (disable : 4251)
@@ -67,12 +87,6 @@ const COMPONENT_TYPE ENTITYCALL_COMPONENT_TYPE_MAPPING[] =
 	BASEAPP_TYPE,
 };
 
-/** 属性的lod广播级别范围的定义 */
-typedef uint8 DETAIL_TYPE;
-#define DETAIL_LEVEL_NEAR													0	// lod级别：近						
-#define DETAIL_LEVEL_MEDIUM													1	// lod级别：中
-#define DETAIL_LEVEL_FAR													2	// lod级别：远	
-
 typedef std::map<std::string, EntityDataFlags> ENTITYFLAGMAP;
 extern ENTITYFLAGMAP g_entityFlagMapping;										// entity 的flag字符串映射表
 
@@ -86,22 +100,22 @@ typedef uint8  DATATYPE;
 typedef uint8  ENTITY_DEF_ALIASID;
 typedef uint8  ENTITY_COMPONENT_ALIASID;
 
-#define DATA_TYPE_UNKONWN				0
-#define DATA_TYPE_FIXEDARRAY			1
-#define DATA_TYPE_FIXEDDICT				2
-#define DATA_TYPE_STRING				3
-#define DATA_TYPE_DIGIT					4
-#define DATA_TYPE_BLOB					5
-#define DATA_TYPE_PYTHON				6
-#define DATA_TYPE_VECTOR2				7
-#define DATA_TYPE_VECTOR3				8
-#define DATA_TYPE_VECTOR4				9
-#define DATA_TYPE_UNICODE				10
-#define DATA_TYPE_ENTITYCALL			11
-#define DATA_TYPE_PYDICT				12
-#define DATA_TYPE_PYTUPLE				13
-#define DATA_TYPE_PYLIST				14
-#define DATA_TYPE_ENTITY_COMPONENT		15
+#define DATA_TYPE_UNKONWN		0
+#define DATA_TYPE_FIXEDARRAY	1
+#define DATA_TYPE_FIXEDDICT		2
+#define DATA_TYPE_STRING		3
+#define DATA_TYPE_DIGIT			4
+#define DATA_TYPE_BLOB			5
+#define DATA_TYPE_PYTHON		6
+#define DATA_TYPE_VECTOR2		7
+#define DATA_TYPE_VECTOR3		8
+#define DATA_TYPE_VECTOR4		9
+#define DATA_TYPE_UNICODE		10
+#define DATA_TYPE_ENTITYCALL	11
+#define DATA_TYPE_PYDICT		12
+#define DATA_TYPE_PYTUPLE		13
+#define DATA_TYPE_PYLIST		14
+#define DATA_TYPE_ENTITY_COMPONENT	15
 
 // 对entity的一些系统级别的可变属性进行编号以便网络传输时进行辨别
 enum ENTITY_BASE_PROPERTY_UTYPE
@@ -114,46 +128,10 @@ enum ENTITY_BASE_PROPERTY_UTYPE
 // 对entity的一些系统级别的可变属性进行编号以便网络传输时进行辨别
 enum ENTITY_BASE_PROPERTY_ALIASID
 {
-	ENTITY_BASE_PROPERTY_ALIASID_NULL						= 0,
-	ENTITY_BASE_PROPERTY_ALIASID_POSITION_XYZ				= 1,
-	ENTITY_BASE_PROPERTY_ALIASID_DIRECTION_ROLL_PITCH_YAW	= 2,
-	ENTITY_BASE_PROPERTY_ALIASID_SPACEID					= 3,
-	ENTITY_BASE_PROPERTY_ALIASID_MAX						= 4,
-};
-
-// 被限制的系统属性，def中不允许定义
-const char ENTITY_LIMITED_PROPERTYS[][34] =
-{
-	"id",
-	"position",
-	"direction",
-	"spaceID",
-	"autoLoad",
-	"cell",
-	"base",
-	"client",
-	"cellData",
-	"className",
-	"component",
-	"databaseID",
-	"isDestroyed",
-	"shouldAutoArchive",
-	"shouldAutoBackup",
-	"__ACCOUNT_NAME__",
-	"__ACCOUNT_PASSWORD__",
-	"clientAddr",
-	"clientEnabled",
-	"hasClient",
-	"roundTripTime",
-	"timeSinceHeardFromClient",
-	"allClients",
-	"hasWitness",
-	"isWitnessed",
-	"otherClients",
-	"topSpeed",
-	"topSpeedY",
-	"interface",
-	"",
+	ENTITY_BASE_PROPERTY_ALIASID_POSITION_XYZ				= 0,
+	ENTITY_BASE_PROPERTY_ALIASID_DIRECTION_ROLL_PITCH_YAW	= 1,
+	ENTITY_BASE_PROPERTY_ALIASID_SPACEID					= 2,
+	ENTITY_BASE_PROPERTY_ALIASID_MAX						= 3,
 };
 
 // 获得进程的python环境目录

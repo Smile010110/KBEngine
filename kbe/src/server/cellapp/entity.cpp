@@ -1,30 +1,54 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "cellapp.h"
 #include "entity.h"
-#include "witness.h"
+#include "navigation/navigation_tile_cache.h"
+#include "witness.h"	
 #include "profile.h"
-#include "spacememory.h"
+#include "space.h"
 #include "range_trigger.h"
+#include "server_view.h"
 #include "all_clients.h"
 #include "client_entity.h"
-#include "controllers.h"
+#include "controllers.h"	
 #include "real_entity_method.h"
 #include "entity_coordinate_node.h"
 #include "proximity_controller.h"
-#include "move_controller.h"
-#include "moveto_point_handler.h"
-#include "moveto_entity_handler.h"
-#include "navigate_handler.h"
+#include "move_controller.h"	
+#include "moveto_point_handler.h"	
+#include "moveto_entity_handler.h"	
+#include "navigate_handler.h"	
 #include "rotator_handler.h"
 #include "turn_controller.h"
+#include "server/asyncio_helper.h"
+#include "server/cell_archive.h"
+#include "server/script_stage_timing.h"
 #include "pyscript/py_gc.h"
 #include "entitydef/volatileinfo.h"
+#include "entitydef/client_property.h"
 #include "entitydef/entity_call.h"
-#include "entitydef/entity_component.h"
-#include "network/channel.h"
-#include "network/bundle.h"
+#include "entitydef/entity_events.h"
+#include "network/channel.h"	
+#include "network/bundle.h"	
 #include "network/fixed_messages.h"
 #include "network/network_stats.h"
 #include "client_lib/client_interface.h"
@@ -32,6 +56,9 @@
 #include "navigation/navigation.h"
 #include "math/math.h"
 #include "common/sha1.h"
+
+#include <algorithm>
+#include <optional>
 
 #include "../../server/baseapp/baseapp_interface.h"
 #include "../../server/cellapp/cellapp_interface.h"
@@ -44,28 +71,33 @@ namespace KBEngine{
 
 //-------------------------------------------------------------------------------------
 ENTITY_METHOD_DECLARE_BEGIN(Cellapp, Entity)
-SCRIPT_METHOD_DECLARE("setViewRadius",				pySetViewRadius,				METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("getViewRadius",				pyGetViewRadius,				METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("getViewHystArea",			pyGetViewHystArea,				METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("isReal",						pyIsReal,						METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("addProximity",				pyAddProximity,					METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("addYawRotator",				pyAddYawRotator,				METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("clientEntity",				pyClientEntity,					METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("cancelController",			pyCancelController,				METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("canNavigate",				pycanNavigate,					METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("navigatePathPoints",			pyNavigatePathPoints,			METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("navigate",					pyNavigate,						METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("navigateToDetour", pyNavigateToDetour, METH_VARARGS, 0)
-SCRIPT_METHOD_DECLARE("getRandomPoints",			pyGetRandomPoints,				METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("moveToPoint",				pyMoveToPoint,					METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("moveToEntity",				pyMoveToEntity,					METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("accelerate",					pyAccelerate,					METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("entitiesInRange",			pyEntitiesInRange,				METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("entitiesInView",				pyEntitiesInView,				METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("teleport",					pyTeleport,						METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("destroySpace",				pyDestroySpace,					METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("debugView",					pyDebugView,					METH_VARARGS,				0)
-SCRIPT_METHOD_DECLARE("getWitnesses",				pyGetWitnesses,					METH_VARARGS,				0)
+SCRIPT_TYPED_METHOD("setViewRadius", pySetViewRadius, setViewRadius)
+SCRIPT_NOARGS_METHOD("getViewRadius", pyGetViewRadius)
+SCRIPT_NOARGS_METHOD("getViewHystArea", pyGetViewHystArea)
+SCRIPT_FAST_METHOD("setViewFilter", __py_pySetViewFilter)
+SCRIPT_METHOD_DECLARE("getViewFilter", pyGetViewFilter, METH_NOARGS, 0)
+SCRIPT_NOARGS_METHOD("isReal", pyIsReal)
+SCRIPT_TYPED_METHOD("addProximity", pyAddProximity, addProximity)
+SCRIPT_TYPED_METHOD("addYawRotator", pyAddYawRotator, addYawRotator)
+SCRIPT_TYPED_METHOD("clientEntity", pyClientEntity, clientEntity)
+SCRIPT_FAST_METHOD("cancelController", __py_pyCancelController)
+SCRIPT_NOARGS_METHOD("canNavigate", pycanNavigate)
+SCRIPT_TYPED_METHOD("navigatePathPoints", pyNavigatePathPoints, navigatePathPoints)
+SCRIPT_TYPED_METHOD("navigate", pyNavigate, navigate)
+SCRIPT_TYPED_METHOD("navigateToDetour", pyNavigateToDetour, navigateToDetour)
+SCRIPT_TYPED_METHOD("setNavigationBlockCollider", pySetNavigationBlockCollider, setNavigationBlockCollider)
+SCRIPT_TYPED_METHOD("setNavigationAvoidCollider", pySetNavigationAvoidCollider, setNavigationAvoidCollider)
+SCRIPT_NOARGS_METHOD("clearNavigationCollider", pyClearNavigationCollider)
+SCRIPT_TYPED_METHOD("getRandomPoints", pyGetRandomPoints, getRandomPoints)
+SCRIPT_TYPED_METHOD("moveToPoint", pyMoveToPoint, moveToPoint)
+SCRIPT_FAST_METHOD("moveToEntity", __py_pyMoveToEntity)
+SCRIPT_TYPED_METHOD("accelerate", pyAccelerate, accelerate)
+SCRIPT_FAST_METHOD("entitiesInRange", __py_pyEntitiesInRange)
+SCRIPT_FAST_METHOD("entitiesInView", __py_pyEntitiesInView)
+SCRIPT_TYPED_METHOD("teleport", pyTeleport, teleport)
+SCRIPT_NOARGS_METHOD("destroySpace", pyDestroySpace)
+SCRIPT_NOARGS_METHOD("debugView", pyDebugView)
+SCRIPT_NOARGS_METHOD("getWitnesses", pyGetWitnesses)
 ENTITY_METHOD_DECLARE_END()
 
 SCRIPT_MEMBER_DECLARE_BEGIN(Entity)
@@ -81,6 +113,7 @@ SCRIPT_GET_DECLARE("hasWitness",					pyHasWitness,					0,							0)
 SCRIPT_GET_DECLARE("isOnGround",					pyGetIsOnGround,				0,							0)
 SCRIPT_GET_DECLARE("spaceID",						pyGetSpaceID,					0,							0)
 SCRIPT_GETSET_DECLARE("layer",						pyGetLayer,						pySetLayer,					0,		0)
+SCRIPT_GET_DECLARE("navigationColliderMode", pyGetNavigationColliderMode, 0, 0)
 SCRIPT_GETSET_DECLARE("position",					pyGetPosition,					pySetPosition,				0,		0)
 SCRIPT_GETSET_DECLARE("direction",					pyGetDirection,					pySetDirection,				0,		0)
 SCRIPT_GETSET_DECLARE("topSpeed",					pyGetTopSpeed,					pySetTopSpeed,				0,		0)
@@ -88,11 +121,46 @@ SCRIPT_GETSET_DECLARE("topSpeedY",					pyGetTopSpeedY,					pySetTopSpeedY,				0,
 SCRIPT_GETSET_DECLARE("controlledBy",				pyGetControlledBy,				pySetControlledBy,			0,		0)
 SCRIPT_GETSET_DECLARE("volatileInfo",				pyGetVolatileinfo,				pySetVolatileinfo,			0,		0)
 ENTITY_GETSET_DECLARE_END()
-BASE_SCRIPT_INIT(Entity, 0, 0, 0, 0, 0)
+BASE_SCRIPT_INIT(Entity, 0, 0, 0, 0, 0)	
 
 Entity::BufferedScriptCallArray Entity::_scriptCallbacksBuffer;
 int32 Entity::_scriptCallbacksBufferCount = 0;
 int32 Entity::_scriptCallbacksBufferNum = 0;
+
+//-------------------------------------------------------------------------------------
+int Entity::setUndeclaredScriptAttribute(PyObject* attr, PyObject* value)
+{
+	const int result = ScriptObject::onScriptSetAttribute(attr, value);
+	if (result != 0 || !Cellapp::getSingleton().spacePartitioningEnabled() ||
+		!isReal() || isDestroyed() || !pScriptModule_)
+		return result;
+
+	Py_ssize_t length = 0;
+	const char* utf8 = PyUnicode_AsUTF8AndSize(attr, &length);
+	if (!utf8)
+	{
+		PyErr_Clear();
+		return result;
+	}
+
+	const std::string_view name(utf8, length);
+	if (pScriptModule_->isTempProperty(name))
+		return result;
+
+	// 直接查找描述符，避免为了诊断再次执行脚本的 getter。
+	PyObject* descriptor = _PyType_Lookup(Py_TYPE(this), attr);
+	if ((descriptor && PyDescr_IsData(descriptor)) || _PyType_Lookup(Entity::getScriptType(), attr))
+		return result;
+
+	const std::string_view diagnosticName = name.substr(0, 128);
+	if (pScriptModule_->markUndeclaredPropertyWarning(diagnosticName))
+	{
+		WARNING_MSG(fmt::format("Entity::setUndeclaredScriptAttribute: {}.{:?} is not declared in <Properties> "
+			"or <TempProperties>; it will not be transferred between Cells (entityID={}).\n",
+			pScriptModule_->getName(), diagnosticName, id()));
+	}
+	return result;
+}
 
 //-------------------------------------------------------------------------------------
 Entity::Entity(ENTITY_ID id, const ScriptDefModule* pScriptModule,
@@ -103,6 +171,8 @@ clientEntityCall_(NULL),
 baseEntityCall_(NULL),
 realCell_(0),
 ghostCell_(0),
+routingEpoch_(1),
+migrationRelayCell_(0),
 lastpos_(),
 position_(),
 pPyPosition_(NULL),
@@ -110,17 +180,25 @@ direction_(),
 pPyDirection_(NULL),
 posChangedTime_(0),
 dirChangedTime_(0),
+isSpace_(false),
 isOnGround_(false),
 isOnNavigate_(false),
 topSpeed_(-0.1f),
 topSpeedY_(-0.1f),
-lastTopSpeedCheckTick_(0),
+lastTopSpeedCheckTick_(g_kbetime),
 accumulatedMoveForTick_(),
+topSpeedCheckInitialized_(false),
+topSpeedAllowance_(0.f),
+topSpeedYAllowance_(0.f),
 topSpeedWindowAccumDist_(0.f),
 topSpeedWindowAccumDistY_(0.f),
 topSpeedWindowTickCount_(0),
 witnesses_(),
 witnesses_count_(0),
+witnessesVolatilePendingCount_(0),
+pendingViewRadius_(0.0f),
+pendingViewHysteresisArea_(0.0f),
+pendingViewRadiusSet_(false),
 pWitness_(NULL),
 allClients_(new AllClients(pScriptModule, id, false)),
 otherClients_(new AllClients(pScriptModule, id, true)),
@@ -159,7 +237,7 @@ Entity::~Entity()
 	S_RELEASE(baseEntityCall_);
 	S_RELEASE(allClients_);
 	S_RELEASE(otherClients_);
-
+	
 	KBE_ASSERT(pWitness_ == NULL);
 
 	SAFE_RELEASE(pControllers_);
@@ -167,7 +245,7 @@ Entity::~Entity()
 
 	Py_DECREF(pPyPosition_);
 	pPyPosition_ = NULL;
-
+	
 	Py_DECREF(pPyDirection_);
 	pPyDirection_ = NULL;
 
@@ -175,26 +253,50 @@ Entity::~Entity()
 		Cellapp::getSingleton().pEntities()->pGetbages()->erase(id());
 
 	script::PyGC::decTracing("Entity");
+}	
+
+//-------------------------------------------------------------------------------------
+PyObject* Entity::__py_pyRegisterEvent(PyObject* self, const script::Args& args)
+{
+	return EntityEvents::pyRegister(self, args);
+}
+
+//-------------------------------------------------------------------------------------
+PyObject* Entity::__py_pyDeregisterEvent(PyObject* self, const script::Args& args)
+{
+	return EntityEvents::pyDeregister(self, args);
+}
+
+//-------------------------------------------------------------------------------------
+PyObject* Entity::__py_pyFireEvent(PyObject* self, const script::Args& args)
+{
+	return EntityEvents::pyFire(self, args);
 }
 
 //-------------------------------------------------------------------------------------
 void Entity::onInitializeScript()
 {
-
+	// Cell 实体当前无需额外初始化；该钩子保证组件完成 owner 绑定后再扩展空间逻辑。
 }
 
 //-------------------------------------------------------------------------------------
 void Entity::installCoordinateNodes(CoordinateSystem* pCoordinateSystem)
 {
-	if(g_kbeSrvConfig.getCellApp().use_coordinate_system)
-		pCoordinateSystem->insert((KBEngine::CoordinateNode*)pEntityCoordinateNode());
+	auto* node = pEntityCoordinateNode();
+	if (g_kbeSrvConfig.getCellApp().use_coordinate_system && node && !node->pCoordinateSystem())
+	{
+		pCoordinateSystem->insert(node);
+		installServerView();
+	}
 }
 
 //-------------------------------------------------------------------------------------
 void Entity::uninstallCoordinateNodes(CoordinateSystem* pCoordinateSystem)
 {
-	if(g_kbeSrvConfig.getCellApp().use_coordinate_system)
+	if (g_kbeSrvConfig.getCellApp().use_coordinate_system &&
+		pEntityCoordinateNode() && pEntityCoordinateNode()->pCoordinateSystem() == pCoordinateSystem)
 	{
+		serverView_.reset();
 		pCoordinateSystem->remove((KBEngine::CoordinateNode*)pEntityCoordinateNode());
 		pEntityCoordinateNode_ = new EntityCoordinateNode(this);
 	}
@@ -210,11 +312,15 @@ void Entity::onCoordinateNodesDestroy(EntityCoordinateNode* pEntityCoordinateNod
 //-------------------------------------------------------------------------------------
 void Entity::onDestroy(bool callScript)
 {
+	Cellapp::getSingleton().forgetLocalTeleport(id());
+	activatingRecovery_ = false;
+	deferredRecoveryTeleport_.reset();
+	handoffCopies_.reset();
 	if(callScript && isReal())
 	{
 		SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-		CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onDestroy"), GETERR));
-
+		SCRIPT_OBJECT_CALL_ARGS0(this, const_cast<char*>("onDestroy"), false);
+		
 		// 如果不通知脚本， 那么也不会产生这个回调
 		// 通常销毁一个entity不通知脚本可能是迁移或者传送造成的
 		if(baseEntityCall_ != NULL)
@@ -228,6 +334,9 @@ void Entity::onDestroy(bool callScript)
 		}
 	}
 
+	// 绑定方法会反向持有 Entity，必须在最终 Py_DECREF 前断开事件引用环。
+	EntityEvents::clear(this);
+
 	stopMove();
 
 	// 解除控制者的引用
@@ -239,70 +348,65 @@ void Entity::onDestroy(bool callScript)
 		Witness::reclaimPoolObject(pWitness_);
 		pWitness_ = NULL;
 	}
+	serverView_.reset();
 
 	// 将entity从场景中剔除
-	SpaceMemory* space = SpaceMemorys::findSpace(this->spaceID());
+	Space* space = Spaces::findSpace(this->spaceID());
 	if(space)
 	{
 		space->removeEntity(this);
 	}
 	else
 	{
-		WARNING_MSG(fmt::format("{}::onDestroy(): {}, not found space({})!\n",
+		WARNING_MSG(fmt::format("{}::onDestroy(): {}, not found space({})!\n", 
 			this->scriptName(), this->id(), spaceID()));
 	}
-
+	
 	// 在进程强制关闭时这里可能不为0
 	//KBE_ASSERT(spaceID() == 0);
 
-	// 此时不应该还有witnesses，否则为View BUG
+	// Coordinate/AOI 离开通知可以排在 Entity 销毁之后。销毁路径必须同步拆除双方关系，
+	// 否则 observer 仍会保留指向即将释放对象的 EntityRef。该清理是幂等的：已由
+	// onLeaveView 完成的关系会直接跳过，仍活跃的关系通过 Witness::_onLeaveView 正常收口。
 	if (witnesses_count_ > 0)
 	{
-		ERROR_MSG(fmt::format("{}::onDestroy(): id={}, witnesses_count({}/{}) != 0, isReal={}, spaceID={}, position=({},{},{})\n",
-			scriptName(), id(), witnesses_count_, witnesses_.size(), isReal(), this->spaceID(), position().x, position().y, position().z));
-
-		std::list<ENTITY_ID> witnesses_copy = witnesses_;
-		std::list<ENTITY_ID>::iterator it = witnesses_copy.begin();
+		WITNESS_IDS witnesses_copy = witnesses_;
+		WITNESS_IDS::iterator it = witnesses_copy.begin();
 		for (; it != witnesses_copy.end(); ++it)
 		{
-			Entity *ent = Cellapp::getSingleton().findEntity((*it));
+			if (!entityInWitnessed(*it))
+				continue;
 
-			if (ent)
+			Entity* ent = Cellapp::getSingleton().findEntity(*it);
+
+			if (ent && ent->pWitness())
 			{
-				bool inTargetView = false;
-
-				if (ent->pWitness())
+				EntityRef* pEntityRef = ent->pWitness()->getViewEntityRef(id());
+				if (pEntityRef && pEntityRef->pEntity() == this)
 				{
-					Witness::VIEW_ENTITIES::iterator view_iter = ent->pWitness()->viewEntities().begin();
-					for (; view_iter != ent->pWitness()->viewEntities().end(); ++view_iter)
-					{
-						if ((*view_iter)->pEntity() == this)
-						{
-							inTargetView = true;
-							ent->pWitness()->_onLeaveView((*view_iter));
-							break;
-						}
-					}
+					ent->pWitness()->_onLeaveView(pEntityRef);
 				}
-				else
-				{
-					ent->delWitnessed(this);
-				}
-
-				ERROR_MSG(fmt::format("\t=>witnessed={}({}), isDestroyed={}, isReal={}, inTargetView={}, spaceID={}, position=({},{},{})\n",
-					ent->scriptName(), (*it), ent->isDestroyed(), ent->isReal(), inTargetView, ent->spaceID(), ent->position().x, ent->position().y, ent->position().z));
-			}
-			else
-			{
-				ERROR_MSG(fmt::format("\t=> witnessed={}, not found entity!\n", (*it)));
 			}
 
-			witnesses_count_ = 0;
-			witnesses_.clear();
+			// 缺失 observer 或半关系表示对端已先完成生命周期清理。只移除本地残留，
+			// 避免在销毁中的 Entity 上触发脚本回调或制造二次错误日志。
+			if (entityInWitnessed(*it))
+			{
+				WITNESS_IDS::iterator relation = std::find(witnesses_.begin(), witnesses_.end(), *it);
+				if (relation != witnesses_.end())
+					witnesses_.erase(relation);
+
+				witnesses_count_ = witnesses_.size();
+			}
 		}
 
-		//KBE_ASSERT(witnesses_count_ == 0);
+		KBE_ASSERT(witnesses_.empty());
+		witnesses_count_ = 0;
 	}
+
+	if (Cellapp::getSingleton().spacePartitioningEnabled())
+		if (auto* timeout = Cellapp::getSingleton().pWitnessedTimeoutHandler())
+			timeout->delWitnessed(this);
 
 	pPyPosition_->onLoseRef();
 	pPyDirection_->onLoseRef();
@@ -311,33 +415,52 @@ void Entity::onDestroy(bool callScript)
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* Entity::__py_pyDestroyEntity(PyObject* self, PyObject* args, PyObject * kwargs)
+PyObject* Entity::__py_pyDestroyEntity(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t currargsSize = PyTuple_Size(args);
+	if (args.size())
+	{
+		PyErr_SetString(PyExc_TypeError, "Cell Entity.destroy() takes no arguments");
+		return nullptr;
+	}
 	Entity* pobj = static_cast<Entity*>(self);
+
+	if (pobj->isBoundaryGhost())
+	{
+		PyErr_SetString(PyExc_RuntimeError, "Cannot destroy a boundary Ghost from script.");
+		return NULL;
+	}
 
 	if(pobj->initing())
 	{
 		PyErr_Format(PyExc_AssertionError,
 			"%s::destroy(): %d initing, reject the request!\n",
 			pobj->scriptName(), pobj->id());
-		PyErr_PrintEx(0);
-		return NULL;
+		return nullptr;
 	}
 	else if (pobj->isDestroyed())
 	{
 		PyErr_Format(PyExc_AssertionError, "%s::destroy: %d is destroyed!\n",
 			pobj->scriptName(), pobj->id());
-		PyErr_PrintEx(0);
-		return NULL;
+		return nullptr;
 	}
-	else if(currargsSize > 0)
+
+	if (Cellapp::getSingleton().deferLocalTeleportDestroy(pobj->id()))
+		S_Return;
+
+	Space* pSpace = Spaces::findSpace(pobj->spaceID());
+	if ((pobj->isReal() && pobj->hasFlags(ENTITY_FLAGS_TELEPORT_START)) ||
+		(pobj->isSpace() && pSpace != NULL && pSpace->hasPendingMigrationEntities()))
 	{
-		PyErr_Format(PyExc_AssertionError,
-			"%s: args max require %d args, gived %d! is script(%s), id(%d)!\n",
-			__FUNCTION__, 0, currargsSize, pobj->scriptName(), pobj->id());
-		PyErr_PrintEx(0);
-		return NULL;
+		if (pobj->destroyAfterCellHandoff_)
+			S_Return;
+
+		// 交接完成前目标必须存活，一次性定时器不会重试，由目标保留本轮销毁请求。
+		if (pobj->isReal() && pobj->isCellHandoffTarget())
+			pobj->destroyAfterCellHandoff_ = true;
+
+		WARNING_MSG(fmt::format("{}::destroy: deferred entity {} while migration commit is pending.\n",
+			pobj->scriptName(), pobj->id()));
+		S_Return;
 	}
 
 	pobj->destroyEntity();
@@ -350,30 +473,33 @@ PyObject* Entity::pyDestroySpace()
 {
 	if(!isReal())
 	{
-		PyErr_Format(PyExc_AssertionError, "%s::destroySpace: not is real entity(%d).",
+		PyErr_Format(PyExc_AssertionError, "%s::destroySpace: not is real entity(%d).", 
 			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	if (!hasFlags(ENTITY_FLAGS_DESTROYING) && this->isDestroyed())
 	{
 		PyErr_Format(PyExc_AssertionError, "%s::destroySpace: %d is destroyed!\n",
-			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+			scriptName(), id());		
+		return nullptr;
 	}
-
+	
 	if(spaceID() == 0)
 	{
 		PyErr_Format(PyExc_TypeError, "%s::destroySpace: spaceID is 0.\n", scriptName());
-		PyErr_PrintEx(0);
-		S_Return;
+		return nullptr;
 	}
 
+	Space* space = Spaces::findSpace(spaceID());
+	if (space != NULL && space->hasManagedCell() && space->layout().owner != g_componentID)
+	{
+		PyErr_SetString(PyExc_RuntimeError, "Only the Space owner CellApp can request logical Space destruction.");
+		return NULL;
+	}
 	destroySpace();
 	S_Return;
-}
+}	
 
 //-------------------------------------------------------------------------------------
 void Entity::destroySpace()
@@ -381,25 +507,26 @@ void Entity::destroySpace()
 	if(spaceID() == 0)
 		return;
 
-	SpaceMemorys::destroySpace(spaceID(), this->id());
+	Spaces::destroySpace(spaceID(), this->id());
 }
 
 //-------------------------------------------------------------------------------------
 void Entity::onSpaceGone()
 {
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onSpaceGone"), GETERR));
+	CALL_ENTITY_AND_COMPONENTS_METHOD(this,
+		SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onSpaceGone"), false));
 }
 
 //-------------------------------------------------------------------------------------
 PyObject* Entity::pyGetBaseEntityCall()
-{
+{ 
 	EntityCall* entityCall = baseEntityCall();
 	if(entityCall == NULL)
 		S_Return;
 
 	Py_INCREF(entityCall);
-	return entityCall;
+	return entityCall; 
 }
 
 //-------------------------------------------------------------------------------------
@@ -410,7 +537,7 @@ PyObject* Entity::pyGetControlledBy()
 		S_Return;
 
 	Py_INCREF(entityCall);
-	return entityCall;
+	return entityCall; 
 }
 
 //-------------------------------------------------------------------------------------
@@ -418,8 +545,8 @@ int Entity::pySetControlledBy(PyObject *value)
 {
 	if (isDestroyed())
 	{
-		PyErr_Format(PyExc_AssertionError, "%s: %d is destroyed!\n",
-			scriptName(), id());
+		PyErr_Format(PyExc_AssertionError, "%s: %d is destroyed!\n",		
+			scriptName(), id());		
 		PyErr_PrintEx(0);
 		return 0;
 	}
@@ -521,10 +648,10 @@ bool Entity::setControlledBy(EntityCall* controllerBaseEntityCall)
 	else if (controllerBaseEntityCall != NULL)
 	{
 		controlledBy(controllerBaseEntityCall);
-
+		
 		// 既然有新的控制者了，系统的移动行为也就必须停止了
 		stopMove();
-
+		
 		// 如果是恢复自我控制，那么需要通知我的客户端：没有人控制你了
 		if (controllerBaseEntityCall->id() == id())
 		{
@@ -575,67 +702,67 @@ void Entity::sendControlledByStatusMessage(EntityCall* baseEntityCall, int8 isCo
 
 //-------------------------------------------------------------------------------------
 PyObject* Entity::pyGetClientEntityCall()
-{
+{ 
 	EntityCall* entityCall = clientEntityCall();
 	if(entityCall == NULL)
 		S_Return;
 
 	Py_INCREF(entityCall);
-	return entityCall;
+	return entityCall; 
 }
 
 //-------------------------------------------------------------------------------------
 PyObject* Entity::pyGetAllClients()
-{
+{ 
 	AllClients* clients = allClients();
 	if(clients == NULL)
 		S_Return;
 
 	Py_INCREF(clients);
-	return clients;
+	return clients; 
 }
 
 //-------------------------------------------------------------------------------------
 PyObject* Entity::pyGetOtherClients()
-{
+{ 
 	AllClients* clients = otherClients();
 	if(clients == NULL)
 		S_Return;
 
 	Py_INCREF(clients);
-	return clients;
+	return clients; 
 }
 
 //-------------------------------------------------------------------------------------
 PyObject* Entity::pyGetIsOnGround()
-{
+{ 
 	return PyBool_FromLong(isOnGround());
 }
 
 //-------------------------------------------------------------------------------------
 int Entity::pySetTopSpeedY(PyObject *value)
 {
-	topSpeedY(float(PyFloat_AsDouble(value)) / g_kbeSrvConfig.gameUpdateHertz());
-	return 0;
+	topSpeedY(float(PyFloat_AsDouble(value)) / g_kbeSrvConfig.gameUpdateHertz()); 
+	return 0; 
 };
 
 //-------------------------------------------------------------------------------------
 PyObject* Entity::pyGetTopSpeedY()
-{
-	return PyFloat_FromDouble(topSpeedY() * g_kbeSrvConfig.gameUpdateHertz());
+{ 
+	return PyFloat_FromDouble(topSpeedY() * g_kbeSrvConfig.gameUpdateHertz()); 
 }
 
 //-------------------------------------------------------------------------------------
 PyObject* Entity::pyGetTopSpeed()
-{
-	return PyFloat_FromDouble(topSpeed() * g_kbeSrvConfig.gameUpdateHertz());
+{ 
+	return PyFloat_FromDouble(topSpeed() * g_kbeSrvConfig.gameUpdateHertz()); 
 }
 
 //-------------------------------------------------------------------------------------
 int Entity::pySetTopSpeed(PyObject *value)
-{
-	topSpeed(float(PyFloat_AsDouble(value)) / g_kbeSrvConfig.gameUpdateHertz());
-	return 0;
+{ 
+	topSpeed(float(PyFloat_AsDouble(value)) / g_kbeSrvConfig.gameUpdateHertz()); 
+	return 0; 
 }
 
 //-------------------------------------------------------------------------------------
@@ -648,7 +775,7 @@ PyObject* Entity::onScriptGetAttribute(PyObject* attr)
 	{
 		const char* ccattr = PyUnicode_AsUTF8AndSize(attr, NULL);
 		MethodDescription* pMethodDescription = const_cast<ScriptDefModule*>(pScriptModule())->findCellMethodDescription(ccattr);
-
+		
 		if(pMethodDescription)
 		{
 			return new RealEntityMethod(NULL, pMethodDescription, this);
@@ -657,40 +784,86 @@ PyObject* Entity::onScriptGetAttribute(PyObject* attr)
 	else
 	{
 	}
-
+	
 	return ScriptObject::onScriptGetAttribute(attr);
+}	
+
+//-------------------------------------------------------------------------------------
+void Entity::onDefDataChanged(EntityComponent* pEntityComponent,
+	const PropertyDescription* propertyDescription, PyObject* pyData)
+{
+	onDefDataChangedImpl(pEntityComponent, propertyDescription, pyData, false);
 }
 
 //-------------------------------------------------------------------------------------
-void Entity::onDefDataChanged(EntityComponent* pEntityComponent, const PropertyDescription* propertyDescription, PyObject* pyData)
+void Entity::onDefDataChangedImpl(EntityComponent* pEntityComponent,
+	const PropertyDescription* propertyDescription, PyObject* pyData, bool fromBoundaryGhost)
 {
 	// 如果不是一个realEntity或者在初始化则不理会
-	if(!isReal() || initing())
+	if((!isReal() && !fromBoundaryGhost) || initing())
 		return;
 
-	if(propertyDescription->isPersistent())
+	if(!fromBoundaryGhost && propertyDescription->isPersistent())
 		setDirty();
 
-	ENTITY_PROPERTY_UID componentPropertyUID =0;
-	int8 componentPropertyAliasID = 0;
-
-	if (pEntityComponent)
+	ENTITY_PROPERTY_UID componentPropertyUID = 0;
+	const PropertyDescription* pComponentPropertyDescription = NULL;
+	if(pEntityComponent)
 	{
-		componentPropertyUID = (pEntityComponent ? pEntityComponent->pPropertyDescription()->getUType() : (ENTITY_PROPERTY_UID)0);
-		componentPropertyAliasID = (pEntityComponent ? pEntityComponent->pPropertyDescription()->aliasIDAsUint8() : 0);
+		pComponentPropertyDescription = pEntityComponent->pPropertyDescription();
+		if(!pComponentPropertyDescription)
+		{
+			ERROR_MSG(fmt::format("{}::onDefDataChanged: EntityComponent({}) has no parent property description!\n",
+				pScriptModule_->getName(), pEntityComponent->pComponentScriptDefModuleDescrs()->getName()));
+			return;
+		}
+
+		// 2.8 属性更新协议用父属性标识组件，普通实体属性的父标识保持为零。
+		componentPropertyUID = pComponentPropertyDescription->getUType();
 	}
 
 	uint32 flags = propertyDescription->getFlags();
+	if (!fromBoundaryGhost && (flags & ENTITY_BROADCAST_CELL_FLAGS) != 0 &&
+		propertyDescription->getDataType()->type() != DATA_TYPE_ENTITY_COMPONENT &&
+		(pEntityComponent || pScriptModule_->findCellPropertyDescription(propertyDescription->getUType()) == propertyDescription) &&
+		Cellapp::getSingleton().spacePartitioningEnabled())
+	{
+		auto* space = Spaces::findSpace(spaceID());
+		if (space && space->boundaryGhosts().hasCopies(id()))
+		{
+			const auto previousContext = EntityDef::context();
+			EntityDef::context().currComponentType = CELLAPP_TYPE;
+			EntityDef::context().currEntityID = id();
+			try
+			{
+				MemoryStream state;
+				state << componentPropertyUID << propertyDescription->getUType();
+				propertyDescription->getDataType()->addToStream(&state, pyData);
+				space->boundaryGhosts().property(*space, *this, state);
+			}
+			catch (const MemoryStreamWriteOverflow&)
+			{
+				WARNING_MSG(fmt::format("Entity::onDefDataChanged: boundary Ghost property is too large, entity={}.\n", id()));
+			}
+			EntityDef::context() = previousContext;
+		}
+	}
+
+	if (fromBoundaryGhost && (flags & ENTITY_BROADCAST_OTHER_CLIENT_FLAGS) == 0)
+		return;
 
 	// 首先创建一个需要广播的模板流
 	MemoryStream* mstream = MemoryStream::createPoolObject(OBJECTPOOL_POINT);
 
+	// 面向客户端的组件流只能包含 Client 域字段，避免把服务端私有数据写入网络包。
+	COMPONENT_TYPE previousComponentType = EntityDef::context().currComponentType;
 	EntityDef::context().currComponentType = CLIENT_TYPE;
 	propertyDescription->getDataType()->addToStream(mstream, pyData);
+	EntityDef::context().currComponentType = previousComponentType;
 
 	// 判断是否需要广播给其他的cellapp, 这还需一个前提是entity必须拥有ghost实体
 	// 只有在cell边界一定范围内的entity才拥有ghost实体, 或者在跳转space时也会短暂的置为ghost状态
-	if((flags & ENTITY_BROADCAST_CELL_FLAGS) > 0 && hasGhost())
+	if(!fromBoundaryGhost && (flags & ENTITY_BROADCAST_CELL_FLAGS) > 0 && hasGhost())
 	{
 		GhostManager* gm = Cellapp::getSingleton().pGhostManager();
 		if(gm)
@@ -701,14 +874,15 @@ void Entity::onDefDataChanged(EntityComponent* pEntityComponent, const PropertyD
 			(*pForwardBundle) << componentPropertyUID;
 			(*pForwardBundle) << propertyDescription->getUType();
 
-			// 如果是组件属性，则需要将组件内部的服务器相关可广播属性打包
-			if (propertyDescription->getDataType()->type() == DATA_TYPE_ENTITY_COMPONENT)
+			if(propertyDescription->getDataType()->type() == DATA_TYPE_ENTITY_COMPONENT)
 			{
-				MemoryStream* server_mstream = MemoryStream::createPoolObject(OBJECTPOOL_POINT);
+				// Ghost 需要服务器域的完整组件数据，不能复用上面的 Client 域序列化结果。
+				MemoryStream* serverStream = MemoryStream::createPoolObject(OBJECTPOOL_POINT);
 				EntityDef::context().currComponentType = g_componentType;
-				propertyDescription->getDataType()->addToStream(server_mstream, pyData);
-				pForwardBundle->append(*server_mstream);
-				MemoryStream::reclaimPoolObject(server_mstream);
+				propertyDescription->getDataType()->addToStream(serverStream, pyData);
+				EntityDef::context().currComponentType = previousComponentType;
+				pForwardBundle->append(*serverStream);
+				MemoryStream::reclaimPoolObject(serverStream);
 			}
 			else
 			{
@@ -716,20 +890,19 @@ void Entity::onDefDataChanged(EntityComponent* pEntityComponent, const PropertyD
 			}
 
 			// 记录这个事件产生的数据量大小
-			g_publicCellEventHistoryStats.trackEvent(scriptName(),
-				propertyDescription->getName(),
+			g_publicCellEventHistoryStats.trackEvent(scriptName(), 
+				propertyDescription->getName(), 
 				pForwardBundle->currMsgLength());
 
 			gm->pushMessage(ghostCell(), pForwardBundle);
 		}
 	}
-
-	const Position3D& basePos = this->position();
+	
 	if((flags & ENTITY_BROADCAST_OTHER_CLIENT_FLAGS) > 0)
 	{
 		DETAIL_TYPE propertyDetailLevel = propertyDescription->getDetailLevel();
 
-		std::list<ENTITY_ID>::iterator witer = witnesses_.begin();
+		WITNESS_IDS::iterator witer = witnesses_.begin();
 		for(; witer != witnesses_.end(); ++witer)
 		{
 			Entity* pEntity = Cellapp::getSingleton().findEntity((*witer));
@@ -744,25 +917,27 @@ void Entity::onDefDataChanged(EntityComponent* pEntityComponent, const PropertyD
 			if(pChannel == NULL)
 				continue;
 
-			// 这个可能性是存在的，例如数据来源于createWitnessFromStream()
-			// 又如自己的entity还未在目标客户端上创建
-			if(!pEntity->pWitness()->entityInView(id()))
+			Witness* pTargetWitness = pEntity->pWitness();
+			EntityRef* pEntityRef = pTargetWitness->getViewEntityRef(id());
+			if (!pEntityRef || pEntityRef->pEntity() != this || pEntityRef->flags() != ENTITYREF_FLAG_NORMAL)
 				continue;
 
-			const Position3D& targetPos = pEntity->position();
-			Position3D lengthPos = targetPos - basePos;
+			// Ghost 已应用增量；如果还欠一次完整补发，就用包含新值的快照代替这条增量。
+			if (fromBoundaryGhost && pTargetWitness->sendPendingBoundaryGhostSnapshotForProperty(
+				*pEntityRef, *propertyDescription, componentPropertyUID))
+				continue;
 
-			if(pScriptModule_->getDetailLevel().level[propertyDetailLevel].inLevel(lengthPos.length()))
+			if(pScriptModule_->getDetailLevel().isVisible(propertyDetailLevel, pEntityRef->detailLevel()))
 			{
 				Network::Bundle* pSendBundle = pChannel->createSendBundle();
 				NETWORK_ENTITY_MESSAGE_FORWARD_CLIENT_BEGIN(pEntity->id(), (*pSendBundle));
-
+				
 				int ialiasID = -1;
-				const Network::MessageHandler& msgHandler = pEntity->pWitness()->getViewEntityMessageHandler(ClientInterface::onUpdatePropertys,
+				const Network::MessageHandler& msgHandler = pEntity->pWitness()->getViewEntityMessageHandler(ClientInterface::onUpdatePropertys, 
 					ClientInterface::onUpdatePropertysOptimized, id(), ialiasID);
-
+				
 				ENTITY_MESSAGE_FORWARD_CLIENT_BEGIN(pSendBundle, msgHandler, viewEntityMessage);
-
+				
 				if(ialiasID != -1)
 				{
 					KBE_ASSERT(msgHandler.msgID == ClientInterface::onUpdatePropertysOptimized.msgID);
@@ -773,23 +948,14 @@ void Entity::onDefDataChanged(EntityComponent* pEntityComponent, const PropertyD
 					KBE_ASSERT(msgHandler.msgID == ClientInterface::onUpdatePropertys.msgID);
 					(*pSendBundle)  << id();
 				}
-
-				if (pScriptModule_->usePropertyDescrAlias())
-				{
-					(*pSendBundle) << componentPropertyAliasID;
-					(*pSendBundle) << propertyDescription->aliasIDAsUint8();
-				}
-				else
-				{
-					(*pSendBundle) << componentPropertyUID;
-					(*pSendBundle) << propertyDescription->getUType();
-				}
+				
+				ClientProperty::writeHeader(*pSendBundle, *pScriptModule_, pComponentPropertyDescription, *propertyDescription);
 
 				pSendBundle->append(*mstream);
-
+				
 				// 记录这个事件产生的数据量大小
-				g_publicClientEventHistoryStats.trackEvent(scriptName(),
-					propertyDescription->getName(),
+				g_publicClientEventHistoryStats.trackEvent(scriptName(), 
+					propertyDescription->getName(), 
 					pSendBundle->currMsgLength());
 
 				ENTITY_MESSAGE_FORWARD_CLIENT_END(pSendBundle, msgHandler, viewEntityMessage);
@@ -799,95 +965,31 @@ void Entity::onDefDataChanged(EntityComponent* pEntityComponent, const PropertyD
 		}
 	}
 
-	/*
-	// 判断这个属性是否还需要广播给其他客户端
-	if((flags & ENTITY_BROADCAST_OTHER_CLIENT_FLAGS) > 0)
-	{
-		int8 detailLevel = propertyDescription->getDetailLevel();
-		for(int8 i=DETAIL_LEVEL_NEAR; i<=detailLevel; ++i)
-		{
-			std::map<ENTITY_ID, Entity*>::iterator iter = witnessEntities_[i].begin();
-			for(; iter != witnessEntities_[i].end(); ++iter)
-			{
-				Entity* entity = iter->second;
-				EntityCall* clientEntityCall = entity->clientEntityCall();
-				if(clientEntityCall != NULL)
-				{
-					Packet* sp = clientEntityCall->newCall(ENTITYCALL_TYPE_UPDATE_PROPERTY);
-					(*sp) << id_;
-					sp->append(mstream->contents(), mstream->size());
-					clientEntityCall->post(sp);
-				}
-			}
-		}
-
-		// 这个属性已经更新过， 将这些信息添加到曾经进入过这个级别的entity， 但现在可能走远了一点， 在他回来重新进入这个detaillevel
-		// 时如果重新将所有的属性都更新到他的客户端可能不合适， 我们记录这个属性的改变， 下次他重新进入我们只需要将所有期间有过改变的
-		// 数据发送到他的客户端更新
-		for(int8 i=detailLevel; i<=DETAIL_LEVEL_FAR; ++i)
-		{
-			std::map<ENTITY_ID, Entity*>::iterator iter = witnessEntities_[i].begin();
-			for(; iter != witnessEntities_[i].end(); ++iter)
-			{
-				Entity* entity = iter->second;
-				EntityCall* clientEntityCall = entity->clientEntityCall();
-				if(clientEntityCall != NULL)
-				{
-					WitnessInfo* witnessInfo = witnessEntityDetailLevelMap_.find(iter->first)->second;
-					if(witnessInfo->detailLevelLog[detailLevel])
-					{
-						std::vector<uint32>& cddlog = witnessInfo->changeDefDataLogs[detailLevel];
-						std::vector<uint32>::iterator fiter = std::find(cddlog.begin(), cddlog.end(), utype);
-						if(fiter == cddlog.end())
-							witnessInfo->changeDefDataLogs[detailLevel].push_back(utype);
-					}
-				}
-
-				// 记录这个事件产生的数据量大小
-				std::string event_name = this->scriptName();
-				event_name += ".";
-				event_name += propertyDescription->getName();
-
-				g_publicClientEventHistoryStats.add(scriptName(), propertyDescription->getName(), pSendBundle->currMsgLength());
-			}
-		}
-	}
-	*/
-
 	// 判断这个属性是否还需要广播给自己的客户端
 	if((flags & ENTITY_BROADCAST_OWN_CLIENT_FLAGS) > 0 && clientEntityCall_ != NULL && pWitness_)
 	{
 		Network::Bundle* pSendBundle = NULL;
-
+		
 		Network::Channel* pChannel = pWitness_->pChannel();
 		if(!pChannel)
 			pSendBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
 		else
 			pSendBundle = pChannel->createSendBundle();
-
+		
 		NETWORK_ENTITY_MESSAGE_FORWARD_CLIENT_BEGIN(id(), (*pSendBundle));
-
+		
 		ENTITY_MESSAGE_FORWARD_CLIENT_BEGIN(pSendBundle, ClientInterface::onUpdatePropertys, updatePropertys);
 		(*pSendBundle) << id();
 
-		if (pScriptModule_->usePropertyDescrAlias())
-		{
-			(*pSendBundle) << componentPropertyAliasID;
-			(*pSendBundle) << propertyDescription->aliasIDAsUint8();
-		}
-		else
-		{
-			(*pSendBundle) << componentPropertyUID;
-			(*pSendBundle) << propertyDescription->getUType();
-		}
+		ClientProperty::writeHeader(*pSendBundle, *pScriptModule_, pComponentPropertyDescription, *propertyDescription);
 
 		pSendBundle->append(*mstream);
-
+		
 		// 记录这个事件产生的数据量大小
 		if((flags & ENTITY_BROADCAST_OTHER_CLIENT_FLAGS) <= 0)
 		{
-			g_privateClientEventHistoryStats.trackEvent(scriptName(),
-				propertyDescription->getName(),
+			g_privateClientEventHistoryStats.trackEvent(scriptName(), 
+				propertyDescription->getName(), 
 				pSendBundle->currMsgLength());
 		}
 
@@ -900,77 +1002,203 @@ void Entity::onDefDataChanged(EntityComponent* pEntityComponent, const PropertyD
 }
 
 //-------------------------------------------------------------------------------------
+uint32 Entity::addOtherClientDataToStreamByDetailRange(MemoryStream* pStream,
+	DETAIL_TYPE minimumDetailLevel, DETAIL_TYPE maximumDetailLevel,
+	const PropertyDescription* pLastProperty, ENTITY_PROPERTY_UID lastPropertyParentUID)
+{
+	if(pStream == NULL || minimumDetailLevel > maximumDetailLevel ||
+		maximumDetailLevel >= DETAIL_LEVEL_COUNT)
+	{
+		return 0;
+	}
+
+	const COMPONENT_TYPE previousComponentType = EntityDef::context().currComponentType;
+	const ENTITY_ID previousEntityID = EntityDef::context().currEntityID;
+	EntityDef::context().currComponentType = CLIENT_TYPE;
+	EntityDef::context().currEntityID = id();
+
+	PyObject* pydict = PyObject_GetAttrString(this, "__dict__");
+	if(pydict == NULL)
+	{
+		SCRIPT_ERROR_CHECK();
+		EntityDef::context().currComponentType = previousComponentType;
+		EntityDef::context().currEntityID = previousEntityID;
+		return 0;
+	}
+
+	uint32 propertyCount = 0;
+	PyObjectPtr lastValue;
+	const PropertyDescription* pLastPropertyParent = NULL;
+	ScriptDefModule::PROPERTYDESCRIPTION_MAP& propertyDescrs =
+		pScriptModule_->getClientPropertyDescriptions();
+	for(ScriptDefModule::PROPERTYDESCRIPTION_MAP::const_iterator iter = propertyDescrs.begin();
+		iter != propertyDescrs.end(); ++iter)
+	{
+		PropertyDescription* pProperty = iter->second;
+		if((pProperty->getFlags() & ENTITY_BROADCAST_OTHER_CLIENT_FLAGS) == 0)
+			continue;
+
+		PyObject* pyValue = PyDict_GetItemString(pydict, pProperty->getName());
+		if(pyValue == NULL)
+			continue;
+
+		if(pProperty->getDataType()->type() != DATA_TYPE_ENTITY_COMPONENT)
+		{
+			const DETAIL_TYPE detailLevel = pProperty->getDetailLevel();
+			if(detailLevel < minimumDetailLevel || detailLevel > maximumDetailLevel)
+				continue;
+
+			if (pProperty == pLastProperty && lastPropertyParentUID == 0)
+			{
+				lastValue = PyObjectPtr(pyValue);
+				continue;
+			}
+
+			ClientProperty::writeHeader(*pStream, *pScriptModule_, NULL, *pProperty);
+			pProperty->getDataType()->addToStream(pStream, pyValue);
+			++propertyCount;
+			continue;
+		}
+
+		// 组件只补发落入新可见等级的子属性，不能整组件重发；否则会把 OWN_CLIENT
+		// 字段和仍处于更近等级的字段一起带给其他客户端。
+		EntityComponentType* pComponentType =
+			static_cast<EntityComponentType*>(pProperty->getDataType());
+		ScriptDefModule* pComponentModule = pComponentType->pScriptDefModule();
+		for(DETAIL_TYPE detailLevel = minimumDetailLevel;
+			detailLevel <= maximumDetailLevel; ++detailLevel)
+		{
+			ScriptDefModule::PROPERTYDESCRIPTION_MAP& childDescrs =
+				pComponentModule->getCellPropertyDescriptionsByDetailLevel(detailLevel);
+			for(ScriptDefModule::PROPERTYDESCRIPTION_MAP::const_iterator childIter = childDescrs.begin();
+				childIter != childDescrs.end(); ++childIter)
+			{
+				PropertyDescription* pChildProperty = childIter->second;
+				if((pChildProperty->getFlags() & ENTITY_BROADCAST_OTHER_CLIENT_FLAGS) == 0)
+					continue;
+
+				PyObject* pyChildValue = PyObject_GetAttrString(pyValue, pChildProperty->getName());
+				if(pyChildValue == NULL)
+				{
+					SCRIPT_ERROR_CHECK();
+					continue;
+				}
+
+				if (pChildProperty == pLastProperty && pProperty->getUType() == lastPropertyParentUID)
+				{
+					pLastPropertyParent = pProperty;
+					lastValue = PyObjectPtr(pyChildValue, PyObjectPtr::STEAL_REF);
+					continue;
+				}
+
+				ClientProperty::writeHeader(*pStream, *pScriptModule_, pProperty, *pChildProperty);
+				pChildProperty->getDataType()->addToStream(pStream, pyChildValue);
+				Py_DECREF(pyChildValue);
+				++propertyCount;
+			}
+		}
+	}
+
+	// 客户端逐字段应用并立即执行回调。让触发补发的属性最后生效，回调才能读到其余可见属性的新值。
+	if (lastValue.get())
+	{
+		ClientProperty::writeHeader(*pStream, *pScriptModule_, pLastPropertyParent, *pLastProperty);
+		pLastProperty->getDataType()->addToStream(pStream, lastValue.get());
+		++propertyCount;
+	}
+
+	Py_DECREF(pydict);
+	EntityDef::context().currComponentType = previousComponentType;
+	EntityDef::context().currEntityID = previousEntityID;
+	return propertyCount;
+}
+
+//-------------------------------------------------------------------------------------
 void Entity::onRemoteMethodCall(Network::Channel* pChannel, MemoryStream& s)
 {
+	ScriptStageMetrics& stageMetrics = scriptStageMetrics();
+	const bool sampleStages = stageMetrics.beginRpcCall();
+	const uint64 lookupStart = sampleStages ? timestamp() : 0;
+
+	// Nex 2.8 的 Cell RPC 与 Base RPC 使用同一双 UID 帧，避免实体方法与组件方法发生歧义。
 	ENTITY_PROPERTY_UID componentPropertyUID = 0;
 	s >> componentPropertyUID;
 
 	ENTITY_METHOD_UID utype = 0;
 	s >> utype;
 
-	ScriptDefModule* pScriptModule = pScriptModule_;
-
+	ScriptDefModule* pCallScriptModule = pScriptModule_;
 	PropertyDescription* pComponentPropertyDescription = NULL;
 	if (componentPropertyUID > 0)
 	{
 		pComponentPropertyDescription = pScriptModule_->findCellPropertyDescription(componentPropertyUID);
+		if (pComponentPropertyDescription == NULL ||
+			pComponentPropertyDescription->getDataType()->type() != DATA_TYPE_ENTITY_COMPONENT)
+		{
+			ERROR_MSG(fmt::format("{}::onRemoteMethodCall: can't find EntityComponent({}), methodUID={}, callerID={}.\n",
+				this->scriptName(), componentPropertyUID, utype, id_));
+			s.done();
+			return;
+		}
 
-		if (pComponentPropertyDescription && pComponentPropertyDescription->getDataType()->type() == DATA_TYPE_ENTITY_COMPONENT)
-		{
-			pScriptModule = static_cast<EntityComponentType*>(pComponentPropertyDescription->getDataType())->pScriptDefModule();
-		}
-		else
-		{
-			ERROR_MSG(fmt::format("{2}::onRemoteMethodCall: can't found EntityComponent({3}). utype={0}, methodName=unknown, callerID:{1}.\n"
-				, utype, id_, this->scriptName(), (componentPropertyUID)));
-		}
+		pCallScriptModule = static_cast<EntityComponentType*>(
+			pComponentPropertyDescription->getDataType())->pScriptDefModule();
 	}
 
-	MethodDescription* pMethodDescription = pScriptModule->findCellMethodDescription(utype);
+	MethodDescription* pMethodDescription = pCallScriptModule->findCellMethodDescription(utype);
 
-	if (pMethodDescription == NULL)
+	if(pMethodDescription == NULL)
 	{
-		ERROR_MSG(fmt::format("{2}::onRemoteMethodCall: can't found {3}method. utype={0}, methodName=unknown, callerID:{1}.\n"
-			, utype, id_, this->scriptName(), (pComponentPropertyDescription ? (std::string("component[") + std::string(pScriptModule->getName()) + "] ") : "")));
+		ERROR_MSG(fmt::format("{}::onRemoteMethodCall: can't find {}method, methodUID={}, callerID={}.\n",
+			this->scriptName(), pComponentPropertyDescription ? "component " : "", utype, id_));
 
+		s.done();
 		return;
 	}
 
-	onRemoteMethodCall_(pComponentPropertyDescription, pMethodDescription, id(), s);
+	const uint64 lookupNanos = sampleStages ? scriptStageDurationNanos(lookupStart) : 0;
+	onRemoteMethodCall_(pComponentPropertyDescription, pMethodDescription, id(), s,
+		sampleStages, lookupNanos);
 }
 
 //-------------------------------------------------------------------------------------
 void Entity::onRemoteCallMethodFromClient(Network::Channel* pChannel, ENTITY_ID srcEntityID, MemoryStream& s)
 {
+	ScriptStageMetrics& stageMetrics = scriptStageMetrics();
+	const bool sampleStages = stageMetrics.beginRpcCall();
+	const uint64 lookupStart = sampleStages ? timestamp() : 0;
+
 	ENTITY_PROPERTY_UID componentPropertyUID = 0;
 	s >> componentPropertyUID;
 
 	ENTITY_METHOD_UID utype = 0;
 	s >> utype;
 
-	ScriptDefModule* pScriptModule = pScriptModule_;
-
+	ScriptDefModule* pCallScriptModule = pScriptModule_;
 	PropertyDescription* pComponentPropertyDescription = NULL;
 	if (componentPropertyUID > 0)
 	{
 		pComponentPropertyDescription = pScriptModule_->findCellPropertyDescription(componentPropertyUID);
+		if (pComponentPropertyDescription == NULL ||
+			pComponentPropertyDescription->getDataType()->type() != DATA_TYPE_ENTITY_COMPONENT)
+		{
+			ERROR_MSG(fmt::format("{}::onRemoteCallMethodFromClient: can't find EntityComponent({}), methodUID={}, callerID={}.\n",
+				this->scriptName(), componentPropertyUID, utype, srcEntityID));
+			s.done();
+			return;
+		}
+
+		pCallScriptModule = static_cast<EntityComponentType*>(
+			pComponentPropertyDescription->getDataType())->pScriptDefModule();
 	}
 
-	if (pComponentPropertyDescription)
-	{
-		DataType* pDataType = pComponentPropertyDescription->getDataType();
-		KBE_ASSERT(pDataType->type() == DATA_TYPE_ENTITY_COMPONENT);
-
-		pScriptModule = static_cast<EntityComponentType*>(pDataType)->pScriptDefModule();
-	}
-
-	MethodDescription* pMethodDescription = pScriptModule->findCellMethodDescription(utype);
+	MethodDescription* pMethodDescription = pCallScriptModule->findCellMethodDescription(utype);
 	if(pMethodDescription)
 	{
 		if(!pMethodDescription->isExposed())
 		{
-			ERROR_MSG(fmt::format("{2}::onRemoteCallMethodFromClient: {3}{0} not is exposed, call is illegal! entityID:{1}.\n",
-				pMethodDescription->getName(), this->id(), this->scriptName(), (pComponentPropertyDescription ? (std::string(pScriptModule->getName()) + "::") : "")));
+			ERROR_MSG(fmt::format("{}::onRemoteCallMethodFromClient: {} is not exposed, entityID={}.\n",
+				this->scriptName(), pMethodDescription->getName(), this->id()));
 
 			s.done();
 			return;
@@ -978,18 +1206,22 @@ void Entity::onRemoteCallMethodFromClient(Network::Channel* pChannel, ENTITY_ID 
 	}
 	else
 	{
-		ERROR_MSG(fmt::format("{2}::onRemoteCallMethodFromClient: can't found {3}method. utype={0}, methodName=unknown, callerID:{1}.\n",
-			utype, id_, this->scriptName(), (pComponentPropertyDescription ? (std::string("component[") + std::string(pScriptModule->getName()) + "] ") : "")));
+		ERROR_MSG(fmt::format("{}::onRemoteCallMethodFromClient: can't find {}method, methodUID={}, callerID={}.\n",
+			this->scriptName(), pComponentPropertyDescription ? "component " : "", utype, id_));
 
+		s.done();
 		return;
 	}
 
-	onRemoteMethodCall_(pComponentPropertyDescription, pMethodDescription, srcEntityID, s);
+	const uint64 lookupNanos = sampleStages ? scriptStageDurationNanos(lookupStart) : 0;
+	onRemoteMethodCall_(pComponentPropertyDescription, pMethodDescription, srcEntityID, s,
+		sampleStages, lookupNanos);
 }
 
 //-------------------------------------------------------------------------------------
 void Entity::onRemoteMethodCall_(PropertyDescription* pComponentPropertyDescription,
-	MethodDescription* pMethodDescription, ENTITY_ID srcEntityID, MemoryStream& s)
+	MethodDescription* pMethodDescription, ENTITY_ID srcEntityID, MemoryStream& s,
+	bool sampleStages, uint64 lookupNanos)
 {
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 
@@ -1010,39 +1242,71 @@ void Entity::onRemoteMethodCall_(PropertyDescription* pComponentPropertyDescript
 		return;
 	}
 
+	ScriptStageMetrics& stageMetrics = scriptStageMetrics();
+	const char* handlerName = pMethodDescription->getName();
+	stageMetrics.record(SCRIPT_STAGE_RPC_LOOKUP, lookupNanos, sampleStages, handlerName);
+
 	if(g_debugEntity)
 	{
-		DEBUG_MSG(fmt::format("{3}::onRemoteMethodCall: {0}, {3}::{4}{1}(utype={2}).\n",
-			id_, pMethodDescription->getName(), pMethodDescription->getUType(), this->scriptName(),
-			(pComponentPropertyDescription ? (std::string(static_cast<EntityComponentType*>(
-				pComponentPropertyDescription->getDataType())->pScriptDefModule()->getName()) + "::") : "")));
+		DEBUG_MSG(fmt::format("Entity::onRemoteMethodCall: {}, {}::{}{}(utype={}).\n",
+			id_, this->scriptName(), pComponentPropertyDescription ? "component::" : "",
+			pMethodDescription->getName(), pMethodDescription->getUType()));
 	}
 
-	PyObject* pyCallObject = this;
+	pMethodDescription->currCallerID(srcEntityID);
+	// 组件 RPC 参数必须关联真实调用方实体，避免流解码产生无 owner 的组件对象。
+	EntityDef::context().currEntityID = srcEntityID;
 
+	const uint64 pythonLookupStart = sampleStages ? timestamp() : 0;
+	PyObject* pyCallObject = this;
 	if (pComponentPropertyDescription)
 	{
-		pyCallObject = PyObject_GetAttrString(this, const_cast<char*>
-			(pComponentPropertyDescription->getName()));
+		pyCallObject = PyObject_GetAttrString(this, pComponentPropertyDescription->getName());
+		if (pyCallObject == NULL)
+		{
+			stageMetrics.record(SCRIPT_STAGE_PYTHON_LOOKUP,
+				sampleStages ? scriptStageDurationNanos(pythonLookupStart) : 0,
+				sampleStages, handlerName);
+			SCRIPT_ERROR_CHECK();
+			s.done();
+			return;
+		}
 	}
-
-	EntityDef::context().currEntityID = srcEntityID;
 
 	PyObject* pyFunc = PyObject_GetAttrString(pyCallObject, const_cast<char*>
 						(pMethodDescription->getName()));
+	stageMetrics.record(SCRIPT_STAGE_PYTHON_LOOKUP,
+		sampleStages ? scriptStageDurationNanos(pythonLookupStart) : 0,
+		sampleStages, handlerName);
+	uint64 cleanupStart = 0;
 
 	if(pMethodDescription != NULL)
 	{
 		if(!pMethodDescription->isExposed() && pMethodDescription->getArgSize() == 0)
 		{
-			pMethodDescription->call(pyFunc, NULL);
+			stageMetrics.record(SCRIPT_STAGE_ARGUMENT_DECODE, 0, sampleStages, handlerName);
+			const uint64 pythonCallStart = sampleStages ? timestamp() : 0;
+			pMethodDescription->callAndDiscard(pyFunc, NULL);
+			stageMetrics.record(SCRIPT_STAGE_PYTHON_CALL,
+				sampleStages ? scriptStageDurationNanos(pythonCallStart) : 0,
+				sampleStages, handlerName);
+			cleanupStart = sampleStages ? timestamp() : 0;
 		}
 		else
 		{
+			const uint64 decodeStart = sampleStages ? timestamp() : 0;
 			PyObject* pyargs = pMethodDescription->createFromStream(&s);
+			stageMetrics.record(SCRIPT_STAGE_ARGUMENT_DECODE,
+				sampleStages ? scriptStageDurationNanos(decodeStart) : 0,
+				sampleStages, handlerName);
 			if(pyargs)
 			{
-				pMethodDescription->call(pyFunc, pyargs);
+				const uint64 pythonCallStart = sampleStages ? timestamp() : 0;
+				pMethodDescription->callAndDiscard(pyFunc, pyargs);
+				stageMetrics.record(SCRIPT_STAGE_PYTHON_CALL,
+					sampleStages ? scriptStageDurationNanos(pythonCallStart) : 0,
+					sampleStages, handlerName);
+				cleanupStart = sampleStages ? timestamp() : 0;
 				Py_XDECREF(pyargs);
 			}
 			else
@@ -1057,21 +1321,51 @@ void Entity::onRemoteMethodCall_(PropertyDescription* pComponentPropertyDescript
 		s.done();
 	}
 
+	if (sampleStages && cleanupStart == 0)
+		cleanupStart = timestamp();
 	Py_XDECREF(pyFunc);
-
 	if (pyCallObject != static_cast<PyObject*>(this))
 		Py_DECREF(pyCallObject);
 
 	SCRIPT_ERROR_CHECK();
+	stageMetrics.record(SCRIPT_STAGE_CLEANUP,
+		sampleStages ? scriptStageDurationNanos(cleanupStart) : 0,
+		sampleStages, handlerName);
 }
 
 //-------------------------------------------------------------------------------------
 void Entity::addCellDataToStream(COMPONENT_TYPE sendTo, uint32 flags, MemoryStream* mstream, bool useAliasID)
 {
 	EntityDef::context().currComponentType = g_componentType;
-
 	addPositionAndDirectionToStream(*mstream, useAliasID);
-	PyObject* cellData = PyObject_GetAttrString(this, "__dict__");
+	addCellPropertiesToStream(flags, mstream, useAliasID);
+}
+
+void Entity::addTeleportBackupToStream(MemoryStream& stream, const Position3D& pos, const Direction3D& dir)
+{
+	ADD_POSDIR_TO_STREAM(stream, pos, dir.dir);
+	addCellPropertiesToStream(ENTITY_CELL_DATA_FLAGS, &stream, false);
+}
+
+bool Entity::tryAddBaseSnapshot(MemoryStream& stream)
+{
+	// Base 会用快照生成存档，不能把编码失败的属性当作合法空值发过去。
+	EntityDef::context().currComponentType = g_componentType;
+	if (tryAddPositionAndDirectionToStream(stream, false, false) &&
+		addCellPropertiesToStream(ENTITY_CELL_DATA_FLAGS, &stream, false, true))
+		return true;
+	SCRIPT_ERROR_CHECK();
+	return false;
+}
+
+bool Entity::addCellPropertiesToStream(uint32 flags, MemoryStream* mstream, bool useAliasID, bool checked)
+{
+	// Cell 实体属性流中的组件必须保留 Cell 域，sendTo 仅描述本次流的接收方。
+	EntityDef::context().currComponentType = g_componentType;
+
+	PyObjectPtr cellData(PyObject_GetAttrString(this, "__dict__"), PyObjectPtr::STEAL_REF);
+	if (!cellData)
+		return false;
 
 	ScriptDefModule::PROPERTYDESCRIPTION_MAP& propertyDescrs =
 					pScriptModule_->getCellPropertyDescriptions();
@@ -1083,36 +1377,46 @@ void Entity::addCellDataToStream(COMPONENT_TYPE sendTo, uint32 flags, MemoryStre
 		PropertyDescription* propertyDescription = iter->second;
 		if((flags & propertyDescription->getFlags()) > 0)
 		{
-			// 由于存在一种情况， 组件def中没有内容， 但有cell脚本，此时baseapp上无法判断他是否有cell属性，所以写celldata时没有数据写入
-			if (propertyDescription->getDataType()->type() == DATA_TYPE_ENTITY_COMPONENT)
+			if(propertyDescription->getDataType()->type() == DATA_TYPE_ENTITY_COMPONENT)
 			{
-				EntityComponentType* pEntityComponentType = (EntityComponentType*)propertyDescription->getDataType();
-				if (pEntityComponentType->pScriptDefModule()->getPropertyDescrs().size() == 0)
+				EntityComponentType* pComponentType = static_cast<EntityComponentType*>(propertyDescription->getDataType());
+				if(pComponentType->pScriptDefModule()->getPropertyDescrs().empty())
 					continue;
 			}
 
 			// DEBUG_MSG(fmt::format("Entity::addCellDataToStream: {}.\n", propertyDescription->getName()));
-			PyObject* pyVal = PyDict_GetItemString(cellData, propertyDescription->getName());
+			PyObject* pyVal = PyDict_GetItemString(cellData.get(), propertyDescription->getName());
 
 			if(useAliasID && pScriptModule_->usePropertyDescrAlias())
 			{
-				(*mstream) << (uint8)0;
+				(*mstream) << static_cast<uint8>(0);
 				(*mstream) << propertyDescription->aliasIDAsUint8();
 			}
 			else
 			{
-				(*mstream) << (ENTITY_PROPERTY_UID)0;
+				(*mstream) << static_cast<ENTITY_PROPERTY_UID>(0);
 				(*mstream) << propertyDescription->getUType();
 			}
 
-			if (!propertyDescription->isSameType(pyVal))
+			if (checked)
 			{
-				ERROR_MSG(fmt::format("{}::addCellDataToStream: {}({}) not is ({})!\n", this->scriptName(),
-					propertyDescription->getName(), (pyVal ? pyVal->ob_type->tp_name : "unknown"), propertyDescription->getDataType()->getName()));
+				PyObjectPtr held(pyVal);
+				if (!held || !propertyDescription->getDataType()->tryAddCellValue(*mstream, held.get()))
+				{
+					ERROR_MSG(fmt::format("{}::tryAddBaseSnapshot: cannot serialize '{}', entityid={}.\n",
+						scriptName(), propertyDescription->getName(), id()));
+					return false;
+				}
+				continue;
+			}
 
-				PyObject* pydefval = propertyDescription->parseDefaultStr("");
-				propertyDescription->addToStream(mstream, pydefval);
-				Py_DECREF(pydefval);
+			if(!propertyDescription->getDataType()->isSameType(pyVal))
+			{
+				ERROR_MSG(fmt::format("{}::addCellDataToStream: {}({}) not is ({})!\n", this->scriptName(), 
+					propertyDescription->getName(), (pyVal ? pyVal->ob_type->tp_name : "unknown"), propertyDescription->getDataType()->getName()));
+				
+				PyObjectPtr defaultValue(propertyDescription->parseDefaultStr(""), PyObjectPtr::STEAL_REF);
+				propertyDescription->addToStream(mstream, defaultValue.get());
 			}
 			else
 			{
@@ -1120,7 +1424,7 @@ void Entity::addCellDataToStream(COMPONENT_TYPE sendTo, uint32 flags, MemoryStre
 			}
 
 			if (PyErr_Occurred())
-			{
+ 			{	
 				PyErr_PrintEx(0);
 				DEBUG_MSG(fmt::format("{}::addCellDataToStream: {} error!\n", this->scriptName(),
 					propertyDescription->getName()));
@@ -1128,82 +1432,76 @@ void Entity::addCellDataToStream(COMPONENT_TYPE sendTo, uint32 flags, MemoryStre
 		}
 	}
 
-	Py_XDECREF(cellData);
+	if (checked)
+		return !PyErr_Occurred();
 	SCRIPT_ERROR_CHECK();
+	return true;
 }
 
 //-------------------------------------------------------------------------------------
 void Entity::backupCellData()
 {
+	if (auto* channel = isReal() && baseEntityCall_ ? baseEntityCall_->getChannel() : nullptr)
+		sendCellBackup(*channel);
+}
+
+bool Entity::sendCellBackup(Network::Channel& channel)
+{
 	AUTO_SCOPED_PROFILE("backup");
+	EntityPtr held(this);
+	if (channel.isDestroyed() || channel.condemn() != 0)
+		return false;
 
-	if(baseEntityCall_ != NULL)
+	const auto space = spaceID();
+	const auto epoch = routingEpoch();
+	const bool destroying = isDestroyed();
+	auto data = MemoryStream::createSmartPoolObj(OBJECTPOOL_POINT);
+	auto* stream = data->get();
+	try
 	{
-		MemoryStream* s = MemoryStream::createPoolObject(OBJECTPOOL_POINT);
-
-		try
-		{
-			addCellDataToStream(BASEAPP_TYPE, ENTITY_CELL_DATA_FLAGS, s);
-		}
-		catch (MemoryStreamWriteOverflow & err)
-		{
-			ERROR_MSG(fmt::format("{}::backupCellData({}): {}\n",
-				scriptName(), id(), err.what()));
-
-			MemoryStream::reclaimPoolObject(s);
-			return;
-		}
-
-		KBE_SHA1 sha;
-		uint32 digest[5];
-
-		sha.Input(s->data(), static_cast<unsigned int>(s->length()));
-		sha.Result(digest);
-
-		bool dataDirty = memcmp((void*)&persistentDigest_[0], (void*)&digest[0], sizeof(persistentDigest_)) != 0;
-
-		// 检查数据是否有变化，有变化则将数据备份并且记录数据hash
-		if (!dataDirty)
-		{
-			MemoryStream::reclaimPoolObject(s);
-		}
-		else
-		{
-			setDirty((uint32*)&digest[0]);
-		}
-
-		// 将当前的cell部分数据打包一起发送给base部分备份
-		Network::Bundle* pBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
-		(*pBundle).newMessage(BaseappInterface::onBackupEntityCellData);
-		(*pBundle) << id_;
-		(*pBundle) << dataDirty;
-
-		if (dataDirty)
-		{
-			(*pBundle).append(s);
-			MemoryStream::reclaimPoolObject(s);
-		}
-
-		baseEntityCall_->sendCall(pBundle);
+		if (!tryAddBaseSnapshot(*stream))
+			return false;
 	}
-	else
+	catch (const MemoryStreamWriteOverflow& err)
 	{
-		WARNING_MSG(fmt::format("Entity::backupCellData(): {} {} has no base!\n",
-			this->scriptName(), this->id()));
+		ERROR_MSG(fmt::format("{}::backupCellData({}): {}\n", scriptName(), id(), err.what()));
+		return false;
 	}
+	if (!isReal() || (!destroying && isDestroyed()) || spaceID() != space || routingEpoch() != epoch ||
+		channel.isDestroyed() || channel.condemn() != 0)
+		return false;
 
+	KBE_SHA1 sha;
+	uint32 digest[5];
+	sha.Input(stream->data(), stream->length());
+	sha.Result(digest);
+
+	// 摘要相同不代表新连接上的 Base 收到过数据；重连后的首份备份必须完整发送。
+	const auto session = channel.sessionEpoch();
+	const bool dataDirty = cellBackupSession_ != session || cellBackupSpace_ != space || cellBackupEpoch_ != epoch ||
+		memcmp(persistentDigest_, digest, sizeof(persistentDigest_)) != 0;
+	auto* bundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
+	bundle->newMessage(BaseappInterface::onBackupEntityCellData);
+	(*bundle) << id() << space << static_cast<uint8>(dataDirty);
+	if (dataDirty)
+		bundle->append(stream);
+	channel.send(bundle);
 	SCRIPT_ERROR_CHECK();
+	if (channel.isDestroyed() || channel.condemn() != 0)
+		return false;
+	if (dataDirty)
+	{
+		setDirty(digest);
+		cellBackupSession_ = session;
+		cellBackupSpace_ = space;
+		cellBackupEpoch_ = epoch;
+	}
+	return true;
 }
 
 //-------------------------------------------------------------------------------------
-void Entity::writeToDB(void* data, void* extra1, void* extra2)
+void Entity::writeToDB(void*, void* extra1, void* extra2)
 {
-	CALLBACK_ID* pCallbackID = static_cast<CALLBACK_ID*>(data);
-	CALLBACK_ID callbackID = 0;
-
-	if(pCallbackID)
-		callbackID = *pCallbackID;
-
 	int8 shouldAutoLoad = -1;
 	if (extra1)
 		shouldAutoLoad = *static_cast<int8*>(extra1);
@@ -1239,20 +1537,58 @@ void Entity::writeToDB(void* data, void* extra1, void* extra2)
 		}
 	}
 
-	onWriteToDB();
-	backupCellData();
+	archiveThroughBase(0, spaceID(), shouldAutoLoad, dbInterfaceIndex, nullptr);
+}
 
-	Network::Bundle* pBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
-	(*pBundle).newMessage(BaseappInterface::onCellWriteToDBCompleted);
-	(*pBundle) << this->id();
-	(*pBundle) << callbackID;
-	(*pBundle) << shouldAutoLoad;
-	(*pBundle) << dbInterfaceIndex;
+void Entity::writeToDBFromBase(Network::Channel& channel, uint64 request, SPACE_ID space, int8 shouldAutoLoad)
+{
+	archiveThroughBase(request, space, shouldAutoLoad, -1, &channel);
+}
 
-	if(this->baseEntityCall())
+void Entity::archiveThroughBase(uint64 request, SPACE_ID space, int8 shouldAutoLoad, int dbInterfaceIndex,
+	Network::Channel* replyChannel)
+{
+	EntityPtr held(this);
+	const auto epoch = routingEpoch();
+	const auto current = [&]()
 	{
-		this->baseEntityCall()->sendCall(pBundle);
+		return !isDestroyed() && isReal() && baseEntityCall_ && space && spaceID() == space &&
+			routingEpoch() == epoch && !hasFlags(ENTITY_FLAGS_TELEPORT_START);
+	};
+	MemoryStream::SmartPoolObjectPtr data;
+	if (current())
+	{
+		onWriteToDB();
+		if (current())
+		{
+			try
+			{
+				data = MemoryStream::createSmartPoolObj(OBJECTPOOL_POINT);
+				if (!tryAddBaseSnapshot(*data->get()))
+					data.reset();
+			}
+			catch (const MemoryStreamWriteOverflow& err)
+			{
+				ERROR_MSG(fmt::format("{}::archiveThroughBase({}): {}\n", scriptName(), id(), err.what()));
+				data.reset();
+			}
+		}
 	}
+	if (!replyChannel && baseEntityCall_)
+		replyChannel = baseEntityCall_->getChannel();
+	const bool backedUp = data && data->get()->length() < MemoryStream::MAX_SIZE - CellArchive::Reply::HEADER_SIZE &&
+		current();
+	if (!replyChannel || replyChannel->isDestroyed() || replyChannel->condemn() != 0 || (!backedUp && !request))
+		return;
+
+	// 写库只使用本次回执内的快照，普通备份即使乱序也不能冒充这次写库的数据。
+	auto* bundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
+	bundle->newMessage(BaseappInterface::onCellWriteToDBCompleted);
+	CellArchive::Reply{id(), request, space, shouldAutoLoad,
+		backedUp ? dbInterfaceIndex : CellArchive::BACKUP_FAILED}.write(*bundle);
+	if (backedUp)
+		bundle->append(data->get());
+	replyChannel->send(bundle);
 }
 
 //-------------------------------------------------------------------------------------
@@ -1260,19 +1596,28 @@ void Entity::onWriteToDB()
 {
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 
-	//DEBUG_MSG(fmt::format("{}::onWriteToDB(): {}.\n",
+	//DEBUG_MSG(fmt::format("{}::onWriteToDB(): {}.\n", 
 	//	this->scriptName(), this->id()));
 
-	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onWriteToDB"), GETERR));
+	CALL_ENTITY_AND_COMPONENTS_METHOD(this,
+		SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onWriteToDB"), GETERR));
 }
 
 //-------------------------------------------------------------------------------------
-bool Entity::bufferOrExeCallback(const char* funcName, PyObject* funcArgs, bool notFoundIsOK)
+bool Entity::bufferOrExeCallback(const char* funcName, PyObject* funcArgs,
+	bool notFoundIsOK, bool recordMigrationDispatchStages, bool finishHandoffAfterCallback)
 {
+	// 同 Space 交接后的源端只转发旧路由消息，不再执行拆除 AOI 或控制器产生的回调。
+	if (isBoundaryGhost() || isCellHandoffSource())
+	{
+		Py_XDECREF(funcArgs);
+		return false;
+	}
+
 	bool canBuffer = _scriptCallbacksBufferCount > 0;
 
 	PyObject* pyCallable = PyObject_GetAttrString(this, const_cast<char*>(funcName));
-	bool hasEntityCallable = (pyCallable != NULL);
+	bool hasEntityCallable = pyCallable != NULL;
 
 	if (!hasEntityCallable)
 	{
@@ -1285,97 +1630,102 @@ bool Entity::bufferOrExeCallback(const char* funcName, PyObject* funcArgs, bool 
 		PyErr_Clear();
 	}
 
-	// ---------- entity 自身 ----------
-	if (hasEntityCallable)
+	if (canBuffer)
 	{
-		if (canBuffer)
-		{
-			BufferedScriptCall* pBufferedScriptCall = new BufferedScriptCall();
-			pBufferedScriptCall->entityPtr = this;
-			pBufferedScriptCall->pyFuncArgs = funcArgs;
-			pBufferedScriptCall->pyCallable = pyCallable;
-			pBufferedScriptCall->funcName = funcName;
-			_scriptCallbacksBuffer.push_back(pBufferedScriptCall);
-			++_scriptCallbacksBufferNum;
-
-			return true;
-		}
-		else
-		{
-			Py_INCREF(this);
-
-			PyObject* pyResult = PyObject_CallObject(pyCallable, funcArgs);
-			Py_DECREF(pyCallable);
-
-			if (pyResult)
-			{
-				AsyncioHelper::submitCoroutine(pyResult);
-				Py_DECREF(pyResult);
-			}
-			else
-			{
-				PyErr_PrintEx(0);
-			}
-
-			Py_DECREF(this);
-		}
+		BufferedScriptCall* pBufferedScriptCall = new BufferedScriptCall();
+		pBufferedScriptCall->entityPtr = this;
+		pBufferedScriptCall->pyFuncArgs = funcArgs;
+		pBufferedScriptCall->pyCallable = pyCallable;
+		pBufferedScriptCall->funcName = funcName;
+		pBufferedScriptCall->recordMigrationDispatchStages = recordMigrationDispatchStages;
+		pBufferedScriptCall->finishHandoffAfterCallback = finishHandoffAfterCallback;
+		_scriptCallbacksBuffer.push_back(pBufferedScriptCall);
+		++_scriptCallbacksBufferNum;
+		return hasEntityCallable;
 	}
 
-	// ---------- 通知组件（无论 entity 是否有方法） ----------
-	ScriptDefModule::COMPONENTDESCRIPTION_MAP& componentDescrs =
-		pScriptModule_->getComponentDescrs();
+	// owner 或组件回调都可能销毁 Entity；强引用必须覆盖完整分发过程。
+	Py_INCREF(this);
 
-	ScriptDefModule::COMPONENTDESCRIPTION_MAP::iterator comps_iter =
-		componentDescrs.begin();
-
-	for (; comps_iter != componentDescrs.end(); ++comps_iter)
+	if (hasEntityCallable)
 	{
-		if (!comps_iter->second->hasCell())
-			continue;
+		const uint64 ownerCallbackStart = recordMigrationDispatchStages ? timestamp() : 0;
+		PyObject* pyResult = PyObject_CallObject(pyCallable, funcArgs);
 
-		PyObject* pyCompObj =
-			PyObject_GetAttrString(this, comps_iter->first.c_str());
+		Py_DECREF(pyCallable);
 
-		if (!pyCompObj)
+		if (pyResult)
 		{
-			SCRIPT_ERROR_CHECK();
-			continue;
-		}
-
-		PyObject* pyCompCallable =
-			PyObject_GetAttrString(pyCompObj, const_cast<char*>(funcName));
-
-		if (!pyCompCallable)
-		{
-			PyErr_Clear();
-			Py_DECREF(pyCompObj);
-			continue;
-		}
-
-		PyObject* pyCompResult =
-			PyObject_CallObject(pyCompCallable, funcArgs);
-
-		Py_DECREF(pyCompCallable);
-
-		if (pyCompResult)
-		{
-			AsyncioHelper::submitCoroutine(pyCompResult);
-			Py_DECREF(pyCompResult);
+			AsyncioHelper::submitCoroutine(pyResult);
+			Py_DECREF(pyResult);
 		}
 		else
 		{
 			PyErr_PrintEx(0);
 		}
 
-		Py_DECREF(pyCompObj);
+		if (recordMigrationDispatchStages)
+		{
+			scriptStageMetrics().record(SCRIPT_STAGE_MIGRATION_OWNER_CALLBACK,
+				scriptStageDurationNanos(ownerCallbackStart), true, funcName);
+		}
+	}
+
+	// owner 是否实现回调与组件是否实现回调相互独立，不能用 owner 的查找结果提前结束分发。
+	const uint64 componentCallbackStart = recordMigrationDispatchStages ? timestamp() : 0;
+	ScriptDefModule::COMPONENTDESCRIPTION_MAP& componentDescrs = pScriptModule_->getComponentDescrs();
+	for (ScriptDefModule::COMPONENTDESCRIPTION_MAP::iterator iter = componentDescrs.begin();
+		!isDestroyed() && iter != componentDescrs.end();
+		++iter)
+	{
+		if (!iter->second->hasCell())
+			continue;
+
+		PyObject* pyComponent = PyObject_GetAttrString(this, iter->first.c_str());
+		if (!pyComponent)
+		{
+			SCRIPT_ERROR_CHECK();
+			continue;
+		}
+
+		PyObject* pyComponentCallable = PyObject_GetAttrString(pyComponent, const_cast<char*>(funcName));
+		if (!pyComponentCallable)
+		{
+			PyErr_Clear();
+			Py_DECREF(pyComponent);
+			continue;
+		}
+
+		PyObject* pyResult = PyObject_CallObject(pyComponentCallable, funcArgs);
+		Py_DECREF(pyComponentCallable);
+		Py_DECREF(pyComponent);
+
+		if (pyResult)
+		{
+			AsyncioHelper::submitCoroutine(pyResult);
+			Py_DECREF(pyResult);
+		}
+		else
+		{
+			PyErr_PrintEx(0);
+		}
+	}
+	if (recordMigrationDispatchStages)
+	{
+		scriptStageMetrics().record(SCRIPT_STAGE_MIGRATION_COMPONENT_CALLBACK,
+			scriptStageDurationNanos(componentCallbackStart), true, funcName);
 	}
 
 	if (funcArgs)
 		Py_DECREF(funcArgs);
 
+	if (finishHandoffAfterCallback)
+		finishCellHandoffEntry();
+
+	Py_DECREF(this);
+
 	return hasEntityCallable;
 }
-
 
 //-------------------------------------------------------------------------------------
 void Entity::bufferCallback(bool enable)
@@ -1396,65 +1746,84 @@ void Entity::bufferCallback(bool enable)
 				_scriptCallbacksBuffer.pop_front();
 				--_scriptCallbacksBufferNum;
 
-				PyObject* pyResult = PyObject_CallObject(pBufferedScriptCall->pyCallable, pBufferedScriptCall->pyFuncArgs);
-
-				if (pyResult)
+				if (pBufferedScriptCall->pyCallable)
 				{
-					// todo: 待测试：这里需要考虑协程的情况
-					AsyncioHelper::submitCoroutine(pyResult);
-					Py_DECREF(pyResult);
-				}
-				else
-				{
-					PyErr_PrintEx(0);
-				}
-
-				// 通知所有组件
-				ScriptDefModule::COMPONENTDESCRIPTION_MAP& componentDescrs = pBufferedScriptCall->entityPtr->pScriptModule()->getComponentDescrs();
-				ScriptDefModule::COMPONENTDESCRIPTION_MAP::iterator comps_iter = componentDescrs.begin();
-				for (; comps_iter != componentDescrs.end(); ++comps_iter)
-				{
-					if (!comps_iter->second->hasCell())
-						continue;
-
-					PyObject* pyTempObj = PyObject_GetAttrString(pBufferedScriptCall->entityPtr.get(), comps_iter->first.c_str());
-					if (pyTempObj)
+					const uint64 ownerCallbackStart = pBufferedScriptCall->recordMigrationDispatchStages ? timestamp() : 0;
+					PyObject* pyResult = PyObject_CallObject(
+						pBufferedScriptCall->pyCallable, pBufferedScriptCall->pyFuncArgs);
+					if (pyResult)
 					{
-						PyObject* pyCompCallable = PyObject_GetAttrString(pyTempObj, const_cast<char*>(pBufferedScriptCall->funcName));
-
-						if (pyCompCallable == NULL)
-						{
-							PyErr_Clear();
-						}
-						else
-						{
-							PyObject* pyCompResult = PyObject_CallObject(pyCompCallable, pBufferedScriptCall->pyFuncArgs);
-
-							Py_DECREF(pyCompCallable);
-
-							if (pyCompResult)
-							{
-								// todo: 待测试：这里需要考虑协程的情况
-								AsyncioHelper::submitCoroutine(pyCompResult);
-								Py_DECREF(pyCompResult);
-							}
-							else
-							{
-								PyErr_PrintEx(0);
-							}
-						}
-
-						Py_DECREF(pyTempObj);
+						AsyncioHelper::submitCoroutine(pyResult);
+						Py_DECREF(pyResult);
 					}
 					else
 					{
-						SCRIPT_ERROR_CHECK();
+						PyErr_PrintEx(0);
+					}
+
+					if (pBufferedScriptCall->recordMigrationDispatchStages)
+					{
+						scriptStageMetrics().record(SCRIPT_STAGE_MIGRATION_OWNER_CALLBACK,
+							scriptStageDurationNanos(ownerCallbackStart), true,
+							pBufferedScriptCall->funcName.c_str());
 					}
 				}
 
-				Py_DECREF(pBufferedScriptCall->pyCallable);
+				// 组件在回放时重新解析，确保使用当前仍挂载的组件对象，并保持与 owner 相同的缓冲顺序。
+				const uint64 componentCallbackStart = pBufferedScriptCall->recordMigrationDispatchStages ? timestamp() : 0;
+				ScriptDefModule::COMPONENTDESCRIPTION_MAP& componentDescrs =
+					pBufferedScriptCall->entityPtr->pScriptModule()->getComponentDescrs();
+				for (ScriptDefModule::COMPONENTDESCRIPTION_MAP::iterator iter = componentDescrs.begin();
+					!pBufferedScriptCall->entityPtr->isDestroyed() && iter != componentDescrs.end(); ++iter)
+				{
+					if (!iter->second->hasCell())
+						continue;
+
+					PyObject* pyComponent = PyObject_GetAttrString(
+						pBufferedScriptCall->entityPtr.get(), iter->first.c_str());
+					if (!pyComponent)
+					{
+						SCRIPT_ERROR_CHECK();
+						continue;
+					}
+
+					PyObject* pyComponentCallable = PyObject_GetAttrString(
+						pyComponent, pBufferedScriptCall->funcName.c_str());
+					if (pyComponentCallable)
+					{
+						PyObject* pyComponentResult = PyObject_CallObject(
+							pyComponentCallable, pBufferedScriptCall->pyFuncArgs);
+						Py_DECREF(pyComponentCallable);
+						if (pyComponentResult)
+						{
+							AsyncioHelper::submitCoroutine(pyComponentResult);
+							Py_DECREF(pyComponentResult);
+						}
+						else
+						{
+							PyErr_PrintEx(0);
+						}
+					}
+					else
+					{
+						PyErr_Clear();
+					}
+
+					Py_DECREF(pyComponent);
+				}
+				if (pBufferedScriptCall->recordMigrationDispatchStages)
+				{
+					scriptStageMetrics().record(SCRIPT_STAGE_MIGRATION_COMPONENT_CALLBACK,
+						scriptStageDurationNanos(componentCallbackStart), true,
+						pBufferedScriptCall->funcName.c_str());
+				}
+
+				Py_XDECREF(pBufferedScriptCall->pyCallable);
 				if (pBufferedScriptCall->pyFuncArgs)
 					Py_DECREF(pBufferedScriptCall->pyFuncArgs);
+
+				if (pBufferedScriptCall->finishHandoffAfterCallback)
+					pBufferedScriptCall->entityPtr->finishCellHandoffEntry();
 
 				delete pBufferedScriptCall;
 			}
@@ -1475,37 +1844,81 @@ PyObject* Entity::pyIsReal()
 //-------------------------------------------------------------------------------------
 void Entity::addWitnessed(Entity* entity)
 {
-	if(Cellapp::getSingleton().pWitnessedTimeoutHandler())
-		Cellapp::getSingleton().pWitnessedTimeoutHandler()->delWitnessed(this);
-
+	const bool alreadyWitnessed = isWitnessed();
 	witnesses_.push_back(entity->id());
 	++witnesses_count_;
 
-	/*
-	int8 detailLevel = pScriptModule_->getDetailLevel().getLevelByRange(range);
-	WitnessInfo* info = new WitnessInfo(detailLevel, entity, range);
-	ENTITY_ID id = entity->id();
-
-	DEBUG_MSG("Entity[%s:%ld]::onWitnessed:%s %ld enter detailLevel %d. range=%f.\n", scriptName(), id_,
-			entity->scriptName(), id, detailLevel, range);
-
-#ifdef _DEBUG
-	WITNESSENTITY_DETAILLEVEL_MAP::iterator iter = witnessEntityDetailLevelMap_.find(id);
-	if(iter != witnessEntityDetailLevelMap_.end())
-		ERROR_MSG("Entity::onWitnessed: %s %ld is exist.\n", entity->scriptName(), id);
-#endif
-
-	witnessEntityDetailLevelMap_[id] = info;
-	witnessEntities_[detailLevel][id] = entity;
-	onEntityInitDetailLevel(entity, detailLevel);
-	*/
-
-	if(witnesses_count_ == 1)
+	auto& app = Cellapp::getSingleton();
+	if (isBoundaryGhost())
 	{
-		SCOPED_PROFILE(SCRIPTCALL_PROFILE);
+		if (!alreadyWitnessed)
+			if (auto* space = Spaces::findSpace(spaceID()))
+				space->boundaryGhosts().witnessed(*space, *this, true);
+		return;
+	}
 
-		bufferOrExeCallback(const_cast<char*>("onWitnessed"),
-			Py_BuildValue(const_cast<char*>("(O)"), PyBool_FromLong(1)));
+	if (app.spacePartitioningEnabled())
+	{
+		if (!alreadyWitnessed && isReal() && !handoffCopies_)
+			onFirstWitnessed();
+	}
+	else
+	{
+		if (auto* timeout = app.pWitnessedTimeoutHandler())
+			timeout->delWitnessed(this);
+		if (witnesses_count_ == 1)
+		{
+			SCOPED_PROFILE(SCRIPTCALL_PROFILE);
+			bufferOrExeCallback(const_cast<char*>("onWitnessed"),
+				Py_BuildValue(const_cast<char*>("(O)"), PyBool_FromLong(1)));
+		}
+	}
+}
+
+//-------------------------------------------------------------------------------------
+void Entity::onFirstWitnessed()
+{
+	// 延时结束前重新被观察，脚本还没收到 False，不再发送 True。
+	auto* timeout = Cellapp::getSingleton().pWitnessedTimeoutHandler();
+	if (timeout)
+		timeout->delWitnessed(this);
+	if (witnessedCallbackActive_)
+		return;
+
+	witnessedCallbackActive_ = true;
+	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
+	bufferOrExeCallback(const_cast<char*>("onWitnessed"),
+		Py_BuildValue(const_cast<char*>("(O)"), PyBool_FromLong(1)));
+}
+
+//-------------------------------------------------------------------------------------
+void Entity::setBoundaryWitnessed(bool observed)
+{
+	const bool alreadyWitnessed = isWitnessed();
+	boundaryWitnessed_ = observed;
+	if (alreadyWitnessed == isWitnessed() || isDestroyed() || !isReal() ||
+		hasFlags(ENTITY_FLAGS_TELEPORT_START) || handoffCopies_)
+		return;
+
+	if (observed)
+		onFirstWitnessed();
+	else if (auto* timeout = Cellapp::getSingleton().pWitnessedTimeoutHandler())
+		timeout->addWitnessed(this);
+}
+
+//-------------------------------------------------------------------------------------
+void Entity::reconcileCellHandoffWitness()
+{
+	// 回滚复用同一个脚本对象。以已派发的状态为准，合并等待批准及降级期间的本地和远端变化。
+	if (!isReal() || isDestroyed())
+		return;
+	if (isWitnessed())
+		onFirstWitnessed();
+	else if (witnessedCallbackActive_)
+	{
+		auto* timeout = Cellapp::getSingleton().pWitnessedTimeoutHandler();
+		if (timeout && !timeout->hasPendingExit(id()))
+			timeout->addWitnessed(this);
 	}
 }
 
@@ -1520,7 +1933,16 @@ void Entity::delWitnessed(Entity* entity)
 		return;
 	}
 
-	witnesses_.remove(entity->id());
+	WITNESS_IDS::iterator observer = std::find(witnesses_.begin(), witnesses_.end(), entity->id());
+	if (observer == witnesses_.end())
+	{
+		ERROR_MSG(fmt::format("{}::delWitnessed({}): observer {} was not registered!\n",
+			scriptName(), id(), entity->id()));
+		return;
+	}
+
+	// 保持观察者遍历顺序与迁移序列化稳定；连续搬移 32 位 ID 比逐节点释放更适合离开低频、广播高频的负载。
+	witnesses_.erase(observer);
 	--witnesses_count_;
 
 	if (controlledBy_ != NULL && entity->id() == controlledBy_->id())
@@ -1531,22 +1953,46 @@ void Entity::delWitnessed(Entity* entity)
 			setControlledBy(NULL);
 
 		SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-		CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS1(pyTempObj, const_cast<char*>("onLoseControlledBy"),
-			const_cast<char*>("i"), entity->id(), GETERR));
+
+		CALL_ENTITY_AND_COMPONENTS_METHOD(this,
+			SCRIPT_OBJECT_CALL_ARGS1(pyTempObj, const_cast<char*>("onLoseControlledBy"),
+				const_cast<char*>("i"), entity->id(), false));
 	}
 
-	// 延时执行
-	// onDelWitnessed();
+	if (isBoundaryGhost())
+	{
+		if (witnesses_count_ == 0)
+			if (auto* space = Spaces::findSpace(spaceID()))
+				space->boundaryGhosts().witnessed(*space, *this, false);
+		return;
+	}
 
-	if(Cellapp::getSingleton().pWitnessedTimeoutHandler())
-		Cellapp::getSingleton().pWitnessedTimeoutHandler()->addWitnessed(this);
+	auto& app = Cellapp::getSingleton();
+	if (!app.spacePartitioningEnabled() || (!isDestroyed() && isReal() && !isWitnessed() && !handoffCopies_))
+		if (auto* timeout = app.pWitnessedTimeoutHandler())
+			timeout->addWitnessed(this);
+}
+
+//-------------------------------------------------------------------------------------
+void Entity::onWitnessVolatileQueued()
+{
+	++witnessesVolatilePendingCount_;
+}
+
+//-------------------------------------------------------------------------------------
+void Entity::onWitnessVolatileDequeued()
+{
+	if (witnessesVolatilePendingCount_ > 0)
+		--witnessesVolatilePendingCount_;
 }
 
 //-------------------------------------------------------------------------------------
 void Entity::onDelWitnessed()
 {
-	if(witnesses_count_ == 0)
+	if (!isWitnessed() && !isBoundaryGhost() && !handoffCopies_ &&
+		(!Cellapp::getSingleton().spacePartitioningEnabled() || (isReal() && !isDestroyed() && witnessedCallbackActive_)))
 	{
+		witnessedCallbackActive_ = false;
 		SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 
 		bufferOrExeCallback(const_cast<char*>("onWitnessed"),
@@ -1557,7 +2003,7 @@ void Entity::onDelWitnessed()
 //-------------------------------------------------------------------------------------
 bool Entity::entityInWitnessed(ENTITY_ID entityID)
 {
-	std::list<ENTITY_ID>::iterator it = witnesses_.begin();
+	WITNESS_IDS::iterator it = witnesses_.begin();
 	for (; it != witnesses_.end(); ++it)
 	{
 		if (*it == entityID)
@@ -1580,20 +2026,35 @@ PyObject* Entity::pyHasWitness()
 }
 
 //-------------------------------------------------------------------------------------
-void Entity::restoreProximitys()
+void Entity::restoreProximitys(bool recordMigrationStages)
 {
+	const uint64 witnessTriggerStart = recordMigrationStages ? timestamp() : 0;
 	if(this->pWitness())
 		this->pWitness()->installViewTrigger();
-
-	Controllers::CONTROLLERS_MAP& objects = pControllers_->objects();
-	Controllers::CONTROLLERS_MAP::iterator iter = objects.begin();
-	for(; iter != objects.end(); ++iter)
+	else if (!serverView_)
+		installServerView();
+	if (recordMigrationStages)
 	{
-		if(iter->second->type() == Controller::CONTROLLER_TYPE_PROXIMITY)
+		scriptStageMetrics().record(SCRIPT_STAGE_MIGRATION_WITNESS_TRIGGER_RESTORE,
+			scriptStageDurationNanos(witnessTriggerStart), true, "onTeleportSuccess");
+	}
+
+	const uint64 proximityRestoreStart = recordMigrationStages ? timestamp() : 0;
+	if (pControllers_)
+	{
+		for (const auto& entry : pControllers_->objects())
 		{
-			ProximityController* pProximityController = static_cast<ProximityController*>(iter->second.get());
-			pProximityController->reinstall(static_cast<CoordinateNode*>(this->pEntityCoordinateNode()));
+			if (entry.second->type() == Controller::CONTROLLER_TYPE_PROXIMITY)
+			{
+				auto* proximity = static_cast<ProximityController*>(entry.second.get());
+				proximity->reinstall(static_cast<CoordinateNode*>(pEntityCoordinateNode()));
+			}
 		}
+	}
+	if (recordMigrationStages)
+	{
+		scriptStageMetrics().record(SCRIPT_STAGE_MIGRATION_PROXIMITY_RESTORE,
+			scriptStageDurationNanos(proximityRestoreStart), true, "onTeleportSuccess");
 	}
 }
 
@@ -1602,15 +2063,15 @@ uint32 Entity::addProximity(float range_xz, float range_y, int32 userarg)
 {
 	if(range_xz <= 0.0f || (CoordinateSystem::hasY && range_y <= 0.0f))
 	{
-		ERROR_MSG(fmt::format("Entity::addProximity: range(xz={}, y={}) <= 0.0f! entity[{}:{}]\n",
+		ERROR_MSG(fmt::format("Entity::addProximity: range(xz={}, y={}) <= 0.0f! entity[{}:{}]\n", 
 			range_xz, range_y, scriptName(), id()));
 
 		return 0;
 	}
-
+	
 	if(this->pEntityCoordinateNode() == NULL || this->pEntityCoordinateNode()->pCoordinateSystem() == NULL)
 	{
-		ERROR_MSG(fmt::format("Entity::addProximity: {}({}) not in world!\n",
+		ERROR_MSG(fmt::format("Entity::addProximity: {}({}) not in world!\n", 
 			scriptName(), id()));
 
 		return 0;
@@ -1629,18 +2090,16 @@ PyObject* Entity::pyAddProximity(float range_xz, float range_y, int32 userarg)
 {
 	if(!isReal())
 	{
-		PyErr_Format(PyExc_AssertionError, "%s::addProximity: not is real entity(%d).",
+		PyErr_Format(PyExc_AssertionError, "%s::addProximity: not is real entity(%d).", 
 			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	if(this->isDestroyed())
 	{
-		PyErr_Format(PyExc_AssertionError, "%s::addProximity: %d is destroyed!\n",
-			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		PyErr_Format(PyExc_AssertionError, "%s::addProximity: %d is destroyed!\n",		
+			scriptName(), id());		
+		return nullptr;
 	}
 
 	return PyLong_FromLong(addProximity(range_xz, range_y, userarg));
@@ -1651,26 +2110,23 @@ PyObject* Entity::pyClientEntity(ENTITY_ID entityID)
 {
 	if(!isReal())
 	{
-		PyErr_Format(PyExc_AssertionError, "%s::clientEntity: not is real entity(%d).",
+		PyErr_Format(PyExc_AssertionError, "%s::clientEntity: not is real entity(%d).", 
 			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	if(this->isDestroyed())
 	{
-		PyErr_Format(PyExc_AssertionError, "%s::clientEntity: %d is destroyed!\n",
-			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		PyErr_Format(PyExc_AssertionError, "%s::clientEntity: %d is destroyed!\n",		
+			scriptName(), id());		
+		return nullptr;
 	}
 
 	if (entityID == id())
 	{
 		PyErr_Format(PyExc_AssertionError, "%s::clientEntity: call your own method using entity.client! id=%d\n",
 			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	return new ClientEntity(id(), entityID);
@@ -1686,62 +2142,45 @@ void Entity::cancelController(uint32 id)
 
 	if(!pControllers_->remove(id))
 	{
-		ERROR_MSG(fmt::format("{}::cancel: {} not found {}.\n",
+		ERROR_MSG(fmt::format("{}::cancel: {} not found {}.\n", 
 			this->scriptName(), this->id(), id));
 	}
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* Entity::__py_pyCancelController(PyObject* self, PyObject* args)
+PyObject* Entity::__py_pyCancelController(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t currargsSize = PyTuple_Size(args);
 	Entity* pobj = static_cast<Entity*>(self);
-
+	
 	if(!pobj->isReal())
 	{
-		PyErr_Format(PyExc_AssertionError, "%s::clientEntity: not is real entity(%d).",
+		PyErr_Format(PyExc_AssertionError, "%s::clientEntity: not is real entity(%d).", 
 			pobj->scriptName(), pobj->id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	uint32 id = 0;
 	PyObject* pyargobj = NULL;
 
-	if(currargsSize != 1)
-	{
-		PyErr_Format(PyExc_AssertionError, "%s::cancel: args require 1 args(controllerID|int or \"Movement\"|str), gived %d! is script[%s].\n",
-			pobj->scriptName(), currargsSize);
-
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	if(!PyArg_ParseTuple(args, "O", &pyargobj))
-	{
-		PyErr_Format(PyExc_TypeError, "%s::cancel: args(controllerID|int or \"Movement\"|str) error!", pobj->scriptName());
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
+	if (!args.parse(script::sig::cancelController, &pyargobj))
+		return nullptr;
+	
 	if(pyargobj == NULL)
 	{
 		PyErr_Format(PyExc_TypeError, "%s::cancel: args(controllerID|int or \"Movement\"|str) error!", pobj->scriptName());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	if(PyUnicode_Check(pyargobj))
 	{
-		if (strcmp(PyUnicode_AsUTF8AndSize(pyargobj, NULL), "Movement") == 0)
+		if (PyUnicode_CompareWithASCIIString(pyargobj, "Movement") == 0)
 		{
 			pobj->stopMove();
 		}
 		else
 		{
 			PyErr_Format(PyExc_TypeError, "%s::cancel: args not is \"Movement\"!", pobj->scriptName());
-			PyErr_PrintEx(0);
-			return 0;
+			return nullptr;
 		}
 
 		S_Return;
@@ -1751,15 +2190,15 @@ PyObject* Entity::__py_pyCancelController(PyObject* self, PyObject* args)
 		if(!PyLong_Check(pyargobj))
 		{
 			PyErr_Format(PyExc_TypeError, "%s::cancel: args(controllerID|int) error!", pobj->scriptName());
-			PyErr_PrintEx(0);
-			return 0;
+			return nullptr;
 		}
 
-		id = PyLong_AsLong(pyargobj);
+		if (PyLong_AsUInt32(pyargobj, &id) < 0)
+			return nullptr;
 	}
 
 	// 只要是属于移动控制器的范畴，就应该走stopMove()，以避免多种方式的存在引发调用上的歧议
-	if ((pobj->pMoveController_ && pobj->pMoveController_->id() == id) ||
+	if ((pobj->pMoveController_ && pobj->pMoveController_->id() == id) || 
 		(pobj->pTurnController_ && pobj->pTurnController_->id() == id))
 	{
 		pobj->stopMove();
@@ -1777,7 +2216,7 @@ void Entity::onEnterTrap(Entity* entity, float range_xz, float range_y, uint32 c
 {
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 
-	bufferOrExeCallback(const_cast<char*>("onEnterTrap"),
+	bufferOrExeCallback(const_cast<char*>("onEnterTrap"), 
 		Py_BuildValue(const_cast<char*>("(OffIi)"), entity, range_xz, range_y, controllerID, userarg));
 }
 
@@ -1786,7 +2225,7 @@ void Entity::onLeaveTrap(Entity* entity, float range_xz, float range_y, uint32 c
 {
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 
-	bufferOrExeCallback(const_cast<char*>("onLeaveTrap"),
+	bufferOrExeCallback(const_cast<char*>("onLeaveTrap"), 
 		Py_BuildValue(const_cast<char*>("(OffIi)"), entity, range_xz, range_y, controllerID, userarg));
 }
 
@@ -1795,7 +2234,7 @@ void Entity::onLeaveTrapID(ENTITY_ID entityID, float range_xz, float range_y, ui
 {
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 
-	bufferOrExeCallback(const_cast<char*>("onLeaveTrapID"),
+	bufferOrExeCallback(const_cast<char*>("onLeaveTrapID"), 
 		Py_BuildValue(const_cast<char*>("(kffIi)"), entityID, range_xz, range_y, controllerID, userarg));
 }
 
@@ -1808,48 +2247,44 @@ void Entity::onEnteredView(Entity* entity)
 		Py_BuildValue(const_cast<char*>("(O)"), entity));
 }
 
+void Entity::onLeftServerView(Entity* entity)
+{
+	bufferOrExeCallback("onLeftView", Py_BuildValue("(O)", entity));
+}
+
 //-------------------------------------------------------------------------------------
 int Entity::pySetPosition(PyObject *value)
 {
+	if (isBoundaryGhost())
+	{
+		PyErr_SetString(PyExc_AttributeError, "Cannot set the position of a boundary Ghost.");
+		return -1;
+	}
+
 	if(isDestroyed())
 	{
 		PyErr_Format(PyExc_AssertionError, "%s: %d is destroyed!\n",
 			scriptName(), id());
-		PyErr_PrintEx(0);
 		return -1;
 	}
 
-	if(!script::ScriptVector3::check(value))
+	// += 等原地操作已由引用向量完成通知，Python 随后的属性写回不应再次广播。
+	if (value == pPyPosition_)
+		return 0;
+	Vector3 parsed;
+	if (!script::ScriptVector3::convertPyObjectToVector3(parsed, value))
 		return -1;
-
-	Position3D pos;
-	script::ScriptVector3::convertPyObjectToVector3(pos, value);
-	position(pos);
-
-	isOnGround_ = false;
-
-	static ENTITY_PROPERTY_UID posuid = 0;
-	if(posuid == 0)
-	{
-		posuid = ENTITY_BASE_PROPERTY_UTYPE_POSITION_XYZ;
-		Network::FixedMessages::MSGInfo* msgInfo =
-					Network::FixedMessages::getSingleton().isFixed("Property::position");
-
-		if(msgInfo != NULL)
-			posuid = msgInfo->msgid;
-	}
-
-	static PropertyDescription positionDescription(posuid, "VECTOR3", "position", ED_FLAG_ALL_CLIENTS, true, DataTypes::getDataType("VECTOR3"), false, "", 0, "", DETAIL_LEVEL_FAR);
-	if(pScriptModule_->usePropertyDescrAlias() && positionDescription.aliasID() == -1)
-		positionDescription.aliasID(ENTITY_BASE_PROPERTY_ALIASID_POSITION_XYZ);
-
-	onDefDataChanged(NULL, &positionDescription, value);
+	if (!isSamePosition(parsed, false))
+		pPyPosition_->setVectorFromPy(parsed);
 	return 0;
 }
 
 //-------------------------------------------------------------------------------------
 PyObject* Entity::pyGetPosition()
 {
+	if (isBoundaryGhost())
+		return new script::ScriptVector3(position());
+
 	Py_INCREF(pPyPosition_);
 	return pPyPosition_;
 }
@@ -1879,22 +2314,16 @@ void Entity::setPosition_XZ_float(Network::Channel* pChannel, float x, float z)
 
 	if(!checkMoveForTopSpeed(newPos))
 	{
-		Position3D movment = newPos - pos;
-		movment.y = 0.f;
-		float xzDist = movment.length();
+		Position3D movement = newPos - pos;
+		movement.y = 0.f;
+		float xzDist = movement.length();
 
-		DEBUG_MSG(fmt::format("{}::setPosition_XZ_float: {} position[({},{},{}) -> ({},{},{}), xzDist={} > topSpeed={}] invalid. reset client!\n",
-			this->scriptName(), this->id(),
-			pos.x, pos.y, pos.z,
-			x, pos.y, z,
-			xzDist, topSpeed_));
+		DEBUG_MSG(fmt::format("{}::setPosition_XZ_float: {} position[({},{},{}) -> ({},{},{}), xzDist={} > topSpeed={}] invalid.\n",
+			this->scriptName(), this->id(), pos.x, pos.y, pos.z, x, pos.y, z, xzDist, topSpeed_));
 
-		{
-			SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-			bufferOrExeCallback(const_cast<char*>("onMoveOverTopSpeed"),
-				Py_BuildValue(const_cast<char*>("(fffff)"),
-					x, pos.y, z, xzDist, 0.f));
-		}
+		SCOPED_PROFILE(SCRIPTCALL_PROFILE);
+		bufferOrExeCallback(const_cast<char*>("onMoveOverTopSpeed"),
+			Py_BuildValue(const_cast<char*>("(fffff)"), x, pos.y, z, xzDist, 0.f));
 		return;
 	}
 
@@ -1911,27 +2340,20 @@ void Entity::setPosition_XYZ_float(Network::Channel* pChannel, float x, float y,
 		return;
 
 	Position3D newPos(x, y, z);
-
 	if(!checkMoveForTopSpeed(newPos))
 	{
-		Position3D movment = newPos - pos;
-		float ydist = fabs(movment.y);
-		movment.y = 0.f;
-		float xzDist = movment.length();
+		Position3D movement = newPos - pos;
+		float yDist = fabs(movement.y);
+		movement.y = 0.f;
+		float xzDist = movement.length();
 
-		DEBUG_MSG(fmt::format("{}::setPosition_XYZ_float: {} position[({},{},{}) -> ({},{},{}), (xzDist={})>(topSpeed={}) || (yDist={})>(topSpeedY={})] invalid. reset client!\n",
-			this->scriptName(), this->id(),
-			pos.x, pos.y, pos.z,
-			x, y, z,
-			xzDist, topSpeed_,
-			ydist, topSpeedY_));
+		DEBUG_MSG(fmt::format("{}::setPosition_XYZ_float: {} position[({},{},{}) -> ({},{},{}), (xzDist={})>(topSpeed={}) || (yDist={})>(topSpeedY={})] invalid.\n",
+			this->scriptName(), this->id(), pos.x, pos.y, pos.z, x, y, z,
+			xzDist, topSpeed_, yDist, topSpeedY_));
 
-		{
-			SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-			bufferOrExeCallback(const_cast<char*>("onMoveOverTopSpeed"),
-				Py_BuildValue(const_cast<char*>("(fffff)"),
-					x, y, z, xzDist, ydist));
-		}
+		SCOPED_PROFILE(SCRIPTCALL_PROFILE);
+		bufferOrExeCallback(const_cast<char*>("onMoveOverTopSpeed"),
+			Py_BuildValue(const_cast<char*>("(fffff)"), x, y, z, xzDist, yDist));
 		return;
 	}
 
@@ -1944,101 +2366,46 @@ void Entity::setPosition_XYZ_float(Network::Channel* pChannel, float x, float y,
 //-------------------------------------------------------------------------------------
 int Entity::pySetDirection(PyObject *value)
 {
+	if (isBoundaryGhost())
+	{
+		PyErr_SetString(PyExc_AttributeError, "Cannot set the direction of a boundary Ghost.");
+		return -1;
+	}
+
 	if(isDestroyed())
 	{
 		PyErr_Format(PyExc_AssertionError, "%s: %d is destroyed!\n",
 			scriptName(), id());
-		PyErr_PrintEx(0);
 		return -1;
 	}
 
-	if(PySequence_Check(value) <= 0)
-	{
-		PyErr_Format(PyExc_TypeError, "args of direction is must a sequence.");
-		PyErr_PrintEx(0);
+	// += 等原地操作已由引用向量完成通知，Python 随后的属性写回不应再次广播。
+	if (value == pPyDirection_)
+		return 0;
+	Vector3 parsed;
+	if (!script::ScriptVector3::convertPyObjectToVector3(parsed, value))
 		return -1;
-	}
-
-	Py_ssize_t size = PySequence_Size(value);
-	if(size != 3)
-	{
-		PyErr_Format(PyExc_TypeError, "len(direction) != 3. can't set.");
-		PyErr_PrintEx(0);
-		return -1;
-	}
-
-	Direction3D& dir = direction();
-	PyObject* pyItem = PySequence_GetItem(value, 0);
-
-	if(!PyFloat_Check(pyItem))
-	{
-		PyErr_Format(PyExc_TypeError, "args of direction is must a float(curr=%s).", pyItem->ob_type->tp_name);
-		PyErr_PrintEx(0);
-		Py_DECREF(pyItem);
-		return -1;
-	}
-
-	dir.roll(float(PyFloat_AsDouble(pyItem)));
-	Py_DECREF(pyItem);
-
-	pyItem = PySequence_GetItem(value, 1);
-
-	if(!PyFloat_Check(pyItem))
-	{
-		PyErr_Format(PyExc_TypeError, "args of direction is must a float(curr=%s).", pyItem->ob_type->tp_name);
-		PyErr_PrintEx(0);
-		Py_DECREF(pyItem);
-		return -1;
-	}
-
-	dir.pitch(float(PyFloat_AsDouble(pyItem)));
-	Py_DECREF(pyItem);
-
-	pyItem = PySequence_GetItem(value, 2);
-
-	if(!PyFloat_Check(pyItem))
-	{
-		PyErr_Format(PyExc_TypeError, "args of direction is must a float(curr=%s).", pyItem->ob_type->tp_name);
-		PyErr_PrintEx(0);
-		Py_DECREF(pyItem);
-		return -1;
-	}
-
-	dir.yaw(float(PyFloat_AsDouble(pyItem)));
-	Py_DECREF(pyItem);
-
-	static ENTITY_PROPERTY_UID diruid = 0;
-	if(diruid == 0)
-	{
-		diruid = ENTITY_BASE_PROPERTY_UTYPE_DIRECTION_ROLL_PITCH_YAW;
-		Network::FixedMessages::MSGInfo* msgInfo = Network::FixedMessages::getSingleton().isFixed("Property::direction");
-		if(msgInfo != NULL)
-			diruid = msgInfo->msgid;
-	}
-
-	static PropertyDescription directionDescription(diruid, "VECTOR3", "direction", ED_FLAG_ALL_CLIENTS, true, DataTypes::getDataType("VECTOR3"), false, "", 0, "", DETAIL_LEVEL_FAR);
-	if(pScriptModule_->usePropertyDescrAlias() && directionDescription.aliasID() == -1)
-		directionDescription.aliasID(ENTITY_BASE_PROPERTY_ALIASID_DIRECTION_ROLL_PITCH_YAW);
-
-	onDefDataChanged(NULL, &directionDescription, value);
-
+	pPyDirection_->setVectorFromPy(parsed);
 	return 0;
 }
 
 //-------------------------------------------------------------------------------------
 PyObject* Entity::pyGetDirection()
 {
+	if (isBoundaryGhost())
+		return new script::ScriptVector3(direction().dir);
+
 	Py_INCREF(pPyDirection_);
 	return pPyDirection_;
 }
 
 //-------------------------------------------------------------------------------------
-void Entity::setPositionAndDirection(const Position3D& pos, const Direction3D& dir)
+void Entity::setPositionAndDirection(const Position3D& pos, const Direction3D& dir, bool exactPosition)
 {
 	if(this->isDestroyed())
 		return;
 
-	position(pos);
+	position(pos, exactPosition);
 	direction(dir);
 }
 
@@ -2067,14 +2434,8 @@ void Entity::onPyPositionChanged()
 
 	onDefDataChanged(NULL, &positionDescription, pPyPosition_);
 
-	if (this->pEntityCoordinateNode())
-	{
-		Entity::bufferCallback(true);
-		this->pEntityCoordinateNode()->update();
-		Entity::bufferCallback(false);
-	}
-
-	updateLastPos();
+	// 即时同步属性后仍需更新时间戳、坐标节点和 Witness 队列，不能遗漏后续 Tick 的补发。
+	onPositionChanged();
 }
 
 //-------------------------------------------------------------------------------------
@@ -2082,8 +2443,12 @@ void Entity::onPositionChanged()
 {
 	if(this->isDestroyed())
 		return;
+	if (navigationCollider_.blocks())
+		refreshNavigationObstacle();
 
 	posChangedTime_ = g_kbetime;
+
+	markWitnessesVolatileDataDirty();
 
 	if (this->pEntityCoordinateNode())
 	{
@@ -2091,6 +2456,9 @@ void Entity::onPositionChanged()
 		this->pEntityCoordinateNode()->update();
 		Entity::bufferCallback(false);
 	}
+
+	if(!this->isDestroyed() && pWitness_)
+		pWitness_->onOwnerPositionChanged();
 
 	updateLastPos();
 }
@@ -2106,6 +2474,8 @@ void Entity::onPyDirectionChanged()
 {
 	if(this->isDestroyed())
 		return;
+	if (navigationCollider_.mode == NavigationCollider::BlockBox)
+		refreshNavigationObstacle();
 
 	// onDirectionChanged();
 	static ENTITY_PROPERTY_UID diruid = 0;
@@ -2113,7 +2483,7 @@ void Entity::onPyDirectionChanged()
 	{
 		diruid = ENTITY_BASE_PROPERTY_UTYPE_DIRECTION_ROLL_PITCH_YAW;
 		Network::FixedMessages::MSGInfo* msgInfo = Network::FixedMessages::getSingleton().isFixed("Property::direction");
-		if(msgInfo != NULL)
+		if(msgInfo != NULL)	
 			diruid = msgInfo->msgid;
 	}
 
@@ -2129,14 +2499,40 @@ void Entity::onDirectionChanged()
 {
 	if(this->isDestroyed())
 		return;
+	if (navigationCollider_.mode == NavigationCollider::BlockBox)
+		refreshNavigationObstacle();
 
 	dirChangedTime_ = g_kbetime;
+
+	markWitnessesVolatileDataDirty();
+}
+
+//-------------------------------------------------------------------------------------
+void Entity::markWitnessesVolatileDataDirty()
+{
+	// 队列条目在消费时读取实体当前坐标，因此所有观察关系仍在排队时，重复变化只需保留最新值。
+	if (witnessesVolatilePendingCount_ > 0)
+	{
+		Witness::recordProducerCoalesced();
+		return;
+	}
+
+	// Witness 仅保存实体 ID；变化时重新解析观察者可避免跨 Entity/Witness 生命周期持有悬空指针。
+	WITNESS_IDS::const_iterator witnessIter = witnesses_.begin();
+	for (; witnessIter != witnesses_.end(); ++witnessIter)
+	{
+		Entity* pWitnessEntity = Cellapp::getSingleton().findEntity(*witnessIter);
+		if (pWitnessEntity && pWitnessEntity->pWitness())
+			pWitnessEntity->pWitness()->markViewEntityVolatileDirty(id());
+	}
+
 }
 
 //-------------------------------------------------------------------------------------
 void Entity::setWitness(Witness* pWitness)
 {
 	KBE_ASSERT(this->baseEntityCall() != NULL && !this->hasWitness());
+	serverView_.reset();
 	pWitness_ = pWitness;
 	pWitness_->attach(this);
 }
@@ -2144,6 +2540,9 @@ void Entity::setWitness(Witness* pWitness)
 //-------------------------------------------------------------------------------------
 void Entity::onGetWitnessFromBase(Network::Channel* pChannel)
 {
+	if (Cellapp::getSingleton().deferTeleportWitness(*this, pChannel))
+		return;
+
 	if (!isReal())
 	{
 		// 需要做中转
@@ -2176,7 +2575,7 @@ void Entity::onGetWitness(bool fromBase)
 			PyObject* clientMB = PyObject_GetAttrString(baseEntityCall(), "client");
 			KBE_ASSERT(clientMB != Py_None);
 
-			EntityCall* client = static_cast<EntityCall*>(clientMB);
+			EntityCall* client = static_cast<EntityCall*>(clientMB);	
 			// Py_INCREF(clientEntityCall); 这里不需要增加引用， 因为每次都会产生一个新的对象
 			clientEntityCall(client);
 		}
@@ -2237,7 +2636,7 @@ void Entity::onGetWitness(bool fromBase)
 	// 防止自己在一些脚本回调中被销毁，这里对自己做一次引用
 	Py_INCREF(this);
 
-	SpaceMemory* space = SpaceMemorys::findSpace(this->spaceID());
+	Space* space = Spaces::findSpace(this->spaceID());
 	if(space && space->isGood())
 	{
 		space->onEntityAttachWitness(this);
@@ -2245,10 +2644,11 @@ void Entity::onGetWitness(bool fromBase)
 
 	// 最后，设置controlledBy为自己的base
 	controlledBy(baseEntityCall());
-
+	
 	{
 		SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-		CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onGetWitness"), GETERR));
+		CALL_ENTITY_AND_COMPONENTS_METHOD(this,
+			SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onGetWitness"), false));
 	}
 
 	Py_DECREF(this);
@@ -2257,7 +2657,7 @@ void Entity::onGetWitness(bool fromBase)
 //-------------------------------------------------------------------------------------
 void Entity::onLoseWitness(Network::Channel* pChannel)
 {
-	//INFO_MSG(fmt::format("{}::onLoseWitness: {}.\n",
+	//INFO_MSG(fmt::format("{}::onLoseWitness: {}.\n", 
 	//	this->scriptName(), this->id()));
 
 	if (!isReal())
@@ -2286,29 +2686,58 @@ void Entity::onLoseWitness(Network::Channel* pChannel)
 	pWitness_ = NULL;
 
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-	CALL_ENTITY_AND_COMPONENTS_METHOD(this, SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onLoseWitness"), GETERR));
+
+	CALL_ENTITY_AND_COMPONENTS_METHOD(this,
+		SCRIPT_OBJECT_CALL_ARGS0(pyTempObj, const_cast<char*>("onLoseWitness"), false));
+}
+
+//-------------------------------------------------------------------------------------
+void Entity::setWitnessVolatileUpdatesEnabled(Network::Channel* pChannel, uint8 enabled)
+{
+	if (pChannel == NULL || pChannel->isExternal())
+		return;
+
+	if (!isReal())
+	{
+		// 跨 Cell 迁移期间 BaseApp 可能仍命中旧 Ghost；沿现有 GhostManager 路由到当前 Real。
+		GhostManager* gm = Cellapp::getSingleton().pGhostManager();
+		if (gm)
+		{
+			Network::Bundle* pBundle = gm->createSendBundle(realCell());
+			pBundle->newMessage(CellappInterface::setWitnessVolatileUpdatesEnabled);
+			(*pBundle) << id() << enabled;
+			gm->pushMessage(realCell(), pBundle);
+		}
+		return;
+	}
+
+	if (pWitness_)
+		pWitness_->setVolatileUpdatesEnabled(enabled != 0);
 }
 
 //-------------------------------------------------------------------------------------
 int Entity::pySetLayer(PyObject *value)
 {
-	if(isDestroyed())
+	if(isDestroyed())	
 	{
-		PyErr_Format(PyExc_AssertionError, "%s: %d is destroyed!\n",
-			scriptName(), id());
+		PyErr_Format(PyExc_AssertionError, "%s: %d is destroyed!\n",		
+			scriptName(), id());		
 		PyErr_PrintEx(0);
-		return 0;
+		return 0;																				
 	}
 
 	if(!PyLong_Check(value))
 	{
-		PyErr_Format(PyExc_AssertionError, "%s: %d set layer value is not int!\n",
-			scriptName(), id());
+		PyErr_Format(PyExc_AssertionError, "%s: %d set layer value is not int!\n",		
+			scriptName(), id());		
 		PyErr_PrintEx(0);
-		return 0;
+		return 0;	
 	}
 
+	const auto oldLayer = layer_;
 	layer_ = (int8)PyLong_AsLong(value);
+	if (layer_ != oldLayer && navigationCollider_.blocks())
+		refreshNavigationObstacle();
 	return 0;
 }
 
@@ -2383,36 +2812,54 @@ PyObject* Entity::pyGetVolatileinfo()
 //-------------------------------------------------------------------------------------
 bool Entity::checkMoveForTopSpeed(const Position3D& position)
 {
-	Position3D movment = position - this->position();
+	Position3D movement = position - this->position();
 
-	// 同帧累积：防止客户端通过高频发包将一次超速拆成多个小包绕过单包检测
-	if (g_kbetime == lastTopSpeedCheckTick_)
+	// 客户端上报周期与服务端 Tick 不会严格同相。使用一个上限为两 Tick 的令牌额度吸收
+	// 首次加载、GC 和帧调度造成的短时抖动；经过再久也只补两 Tick，避免静止后积攒传送额度。
+	static const GAME_TIME MAX_TOP_SPEED_ALLOWANCE_TICKS = 2;
+	GAME_TIME elapsedTicks = 0;
+	if (!topSpeedCheckInitialized_)
 	{
-		accumulatedMoveForTick_ += movment;
-		movment = accumulatedMoveForTick_;
+		topSpeedCheckInitialized_ = true;
+		elapsedTicks = g_kbetime - lastTopSpeedCheckTick_;
+		if (elapsedTicks == 0)
+			elapsedTicks = 1;
+		else if (elapsedTicks > MAX_TOP_SPEED_ALLOWANCE_TICKS)
+			elapsedTicks = MAX_TOP_SPEED_ALLOWANCE_TICKS;
+
+		lastTopSpeedCheckTick_ = g_kbetime;
+		topSpeedAllowance_ = topSpeed_ > 0.01f ?
+			topSpeed_ * elapsedTicks : 0.f;
+		topSpeedYAllowance_ = topSpeedY_ > 0.01f ?
+			topSpeedY_ * elapsedTicks : 0.f;
 	}
-	else
+	else if (g_kbetime != lastTopSpeedCheckTick_)
 	{
-		// tick 切换：将上一 tick 的累计移动量汇入滑动窗口
-		Position3D oldTickMove = accumulatedMoveForTick_;
-		Position3D oldTickXZ = oldTickMove;
-		oldTickXZ.y = 0.f;
+		elapsedTicks = g_kbetime - lastTopSpeedCheckTick_;
+		Position3D previousTickMove = accumulatedMoveForTick_;
+		Position3D previousTickXZ = previousTickMove;
+		previousTickXZ.y = 0.f;
 
-		topSpeedWindowAccumDist_ += oldTickXZ.length();
-		topSpeedWindowAccumDistY_ += fabs(oldTickMove.y);
-		topSpeedWindowTickCount_++;
+		topSpeedWindowAccumDist_ += previousTickXZ.length();
+		topSpeedWindowAccumDistY_ += fabs(previousTickMove.y);
 
-		// 窗口满（gameUpdateHertz 帧 = 1秒）：检测是否渐进式超速
-		int windowSize = g_kbeSrvConfig.gameUpdateHertz();
-		if (topSpeedWindowTickCount_ >= windowSize)
+		const int windowSize = g_kbeSrvConfig.gameUpdateHertz();
+		if (windowSize > 0)
 		{
-			bool windowViolation = false;
-			if (topSpeed_ > 0.01f && topSpeedWindowAccumDist_ > topSpeed_ * windowSize)
-				windowViolation = true;
-			if (topSpeedY_ > 0.01f && topSpeedWindowAccumDistY_ > topSpeedY_ * windowSize)
-				windowViolation = true;
+			const GAME_TIME remainingWindowTicks = topSpeedWindowTickCount_ < windowSize ?
+				static_cast<GAME_TIME>(windowSize - topSpeedWindowTickCount_) : 0;
+			topSpeedWindowTickCount_ += static_cast<int>(
+				std::min(elapsedTicks, remainingWindowTicks));
+		}
 
-			if (windowViolation)
+		if (windowSize > 0 && topSpeedWindowTickCount_ >= windowSize)
+		{
+			const bool xzViolation = topSpeed_ > 0.01f &&
+				topSpeedWindowAccumDist_ > topSpeed_ * windowSize;
+			const bool yViolation = topSpeedY_ > 0.01f &&
+				topSpeedWindowAccumDistY_ > topSpeedY_ * windowSize;
+
+			if (xzViolation || yViolation)
 			{
 				SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 				bufferOrExeCallback(const_cast<char*>("onMoveOverTopSpeed"),
@@ -2421,30 +2868,68 @@ bool Entity::checkMoveForTopSpeed(const Position3D& position)
 						topSpeedWindowAccumDist_, topSpeedWindowAccumDistY_));
 			}
 
-			// 重置窗口
 			topSpeedWindowAccumDist_ = 0.f;
 			topSpeedWindowAccumDistY_ = 0.f;
 			topSpeedWindowTickCount_ = 0;
 		}
 
-		accumulatedMoveForTick_ = movment;
+		const GAME_TIME allowanceTicks = std::min(
+			elapsedTicks, MAX_TOP_SPEED_ALLOWANCE_TICKS);
+
+		if (topSpeed_ > 0.01f)
+		{
+			const float maxAllowance = topSpeed_ * MAX_TOP_SPEED_ALLOWANCE_TICKS;
+			topSpeedAllowance_ = std::min(maxAllowance,
+				topSpeedAllowance_ + topSpeed_ * allowanceTicks);
+		}
+
+		if (topSpeedY_ > 0.01f)
+		{
+			const float maxAllowanceY = topSpeedY_ * MAX_TOP_SPEED_ALLOWANCE_TICKS;
+			topSpeedYAllowance_ = std::min(maxAllowanceY,
+				topSpeedYAllowance_ + topSpeedY_ * allowanceTicks);
+		}
+
+		accumulatedMoveForTick_ = Position3D();
 		lastTopSpeedCheckTick_ = g_kbetime;
 	}
 
-	bool move = true;
+	// 运行时调低 topSpeed 时立即收紧旧额度，不能等到下一 Tick 才生效。
+	if (topSpeed_ > 0.01f)
+		topSpeedAllowance_ = std::min(topSpeedAllowance_,
+			topSpeed_ * MAX_TOP_SPEED_ALLOWANCE_TICKS);
 
-	// 检查移动
-	if(topSpeedY_ > 0.01f && movment.y > topSpeedY_)
+	if (topSpeedY_ > 0.01f)
+		topSpeedYAllowance_ = std::min(topSpeedYAllowance_,
+			topSpeedY_ * MAX_TOP_SPEED_ALLOWANCE_TICKS);
+
+	bool move = true;
+	// 保持原有语义：topSpeedY 只限制向上移动，正常坠落不消耗垂直额度。
+	const float requiredY = movement.y > 0.f ? movement.y : 0.f;
+	Position3D movementXZ = movement;
+	movementXZ.y = 0.f;
+	const float requiredXZ = movementXZ.length();
+
+	if(topSpeedY_ > 0.01f && requiredY > topSpeedYAllowance_)
 	{
 		move = false;
 	}
 
-	if(move && topSpeed_ > 0.01f)
+	if(move && topSpeed_ > 0.01f && requiredXZ > topSpeedAllowance_)
 	{
-		movment.y = 0.f;
+		move = false;
+	}
 
-		if(movment.length() > topSpeed_)
-			move = false;
+	if (move)
+	{
+		if (topSpeed_ > 0.01f)
+			topSpeedAllowance_ -= requiredXZ;
+
+		if (topSpeedY_ > 0.01f)
+			topSpeedYAllowance_ -= requiredY;
+
+		// 这里只累计已接受的位移，拒绝包不能污染后续窗口审计。
+		accumulatedMoveForTick_ += movement;
 	}
 
 	return move;
@@ -2486,29 +2971,28 @@ void Entity::onUpdateDataFromClient(KBEngine::MemoryStream& s)
 	else
 	{
 		Position3D currpos = this->position();
-		Position3D movment = pos - currpos;
-		float ydist = fabs(movment.y);
-		movment.y = 0.f;
-		float xzDist = movment.length();
+		Position3D movement = pos - currpos;
+		float ydist = fabs(movement.y);
+		movement.y = 0.f;
+		float xzDist = movement.length();
 
-		// 通知脚本层：玩家移动超速
+		// 超速回调属于逻辑审计，不依赖 Witness；客户端位置纠正仍需要可用的发送来源。
 		{
 			SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 			bufferOrExeCallback(const_cast<char*>("onMoveOverTopSpeed"),
-				Py_BuildValue(const_cast<char*>("(fffff)"),
-					pos.x, pos.y, pos.z, xzDist, ydist));
+				Py_BuildValue(const_cast<char*>("(fffff)"), pos.x, pos.y, pos.z, xzDist, ydist));
 		}
 
 		if (this->pWitness() == NULL && this->controlledBy_ == NULL)
 			return;
 
-		DEBUG_MSG(fmt::format("{}::onUpdateDataFromClient: {} position[({},{},{}) -> ({},{},{}), (xzDist={})>(topSpeed={}) || (yDist={})>(topSpeedY={})] invalid. reset client!\n",
+		DEBUG_MSG(fmt::format("{}::onUpdateDataFromClient: {} position[({},{},{}) -> ({},{},{}), (xzDist={})>(xzAllowance={}, topSpeedPerTick={}) || (yDist={})>(yAllowance={}, topSpeedYPerTick={})] invalid. reset client!\n",
 			this->scriptName(), this->id(),
 			this->position().x, this->position().y, this->position().z,
 			pos.x, pos.y, pos.z,
-			xzDist, topSpeed_,
-			ydist, topSpeedY_));
-
+			xzDist, topSpeedAllowance_, topSpeed_,
+			ydist, topSpeedYAllowance_, topSpeedY_));
+		
 		// this->position(currpos);
 
 		// 如果我已经被控制，那么，数据的来源则是控制者的客户端，
@@ -2520,25 +3004,25 @@ void Entity::onUpdateDataFromClient(KBEngine::MemoryStream& s)
 		{
 			targetID = controlledBy_->id();
 			Entity* entity = Cellapp::getSingleton().findEntity(targetID);
-
+			
 			if(entity->isReal())
 				pW = entity->pWitness();
 		}
 		else
 		{
 			targetID = id();
-
+			
 			if(isReal())
 				pW = this->pWitness();
 		}
-
+		
 		// 在跨进程teleport时，极端情况（ghost）在某种状态下witness此时可能为None
 		if(pW)
 		{
 			// 通知重置
 			Network::Bundle* pSendBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
 			NETWORK_ENTITY_MESSAGE_FORWARD_CLIENT_BEGIN(targetID, (*pSendBundle));
-
+			
 			ENTITY_MESSAGE_FORWARD_CLIENT_BEGIN(pSendBundle, ClientInterface::onSetEntityPosAndDir, setEntityPosAndDir);
 
 			(*pSendBundle) << id();
@@ -2560,9 +3044,40 @@ int32 Entity::setViewRadius(float radius, float hyst)
 		return 1;
 	}
 
-	PyErr_Format(PyExc_AssertionError, "%s::setViewRadius: did not get witness.", scriptName());
-	PyErr_PrintEx(0);
-	return -1;
+	// 初始化脚本执行时 Witness 可能尚未绑定。先保存配置，attach 时会在安装触发器前应用，
+	// 这样既不打乱 BaseApp/EnterWorld 的消息顺序，也不会让默认半径短暂建立错误的 AOI 关系。
+	pendingViewRadius_ = radius;
+	pendingViewHysteresisArea_ = hyst;
+	pendingViewRadiusSet_ = true;
+	installServerView();
+	return 1;
+}
+
+void Entity::installServerView()
+{
+	auto* node = pEntityCoordinateNode();
+	// 具备客户端表现的 NPC 也能观察；仅已有客户端调用的实体要等待 Witness 绑定。
+	if (pWitness_ || clientEntityCall() || !pendingViewRadiusSet_ || !node || !node->pCoordinateSystem() ||
+		!isReal() || isDestroyed())
+		return;
+
+	bufferCallback(true);
+	if (!serverView_)
+		serverView_ = std::make_unique<ServerView>(*this);
+	serverView_->install(node, pendingViewRadius_, pendingViewHysteresisArea_);
+	bufferCallback(false);
+}
+
+//-------------------------------------------------------------------------------------
+bool Entity::takePendingViewRadius(float& radius, float& hyst)
+{
+	if(!pendingViewRadiusSet_)
+		return false;
+
+	radius = pendingViewRadius_;
+	hyst = pendingViewHysteresisArea_;
+	pendingViewRadiusSet_ = false;
+	return true;
 }
 
 //-------------------------------------------------------------------------------------
@@ -2570,13 +3085,127 @@ PyObject* Entity::pySetViewRadius(float radius, float hyst)
 {
 	if(!isReal())
 	{
-		PyErr_Format(PyExc_AssertionError, "%s::setViewRadius: not is real entity(%d).",
+		PyErr_Format(PyExc_AssertionError, "%s::setViewRadius: not is real entity(%d).", 
 			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
+	}
+
+	if (!std::isfinite(radius) || !std::isfinite(hyst) || !std::isfinite(radius + hyst) ||
+		radius < 0.f || hyst < 0.f ||
+		(Cellapp::getSingleton().spacePartitioningEnabled() &&
+			radius + hyst > g_kbeSrvConfig.getCellApp().ghostDistance))
+	{
+		PyErr_SetString(PyExc_ValueError, "setViewRadius: radius and hysteresis must fit within cellapp/ghostDistance.");
+		return NULL;
 	}
 
 	return PyLong_FromLong(setViewRadius(radius, hyst));
+}
+
+PyObject* Entity::__py_pyGetViewFilter(PyObject* self, PyObject* args)
+{
+	const auto& filter = static_cast<Entity*>(self)->aoiFilter();
+	if (filter.all() || filter.types().empty())
+		return PyUnicode_FromString(filter.all() ? "all" : "none");
+
+	PyObjectPtr result(PyTuple_New(filter.types().size()), PyObjectPtr::STEAL_REF);
+	if (!result)
+		return nullptr;
+	for (size_t i = 0; i < filter.types().size(); ++i)
+	{
+		auto* module = EntityDef::findScriptModule(filter.types()[i]);
+		auto* name = PyUnicode_FromString(module->getName());
+		if (!name)
+			return nullptr;
+		PyTuple_SET_ITEM(result.get(), i, name);
+	}
+	Py_INCREF(result.get());
+	return result.get();
+}
+
+PyObject* Entity::__py_pySetViewFilter(PyObject* self, const script::Args& args)
+{
+	auto* entity = static_cast<Entity*>(self);
+	PyObject* value;
+	if (!args.parse(script::sig::setViewFilter, &value))
+		return nullptr;
+	if (!entity->isReal() || entity->isDestroyed())
+	{
+		PyErr_SetString(PyExc_RuntimeError, "setViewFilter requires a live real Cell entity");
+		return nullptr;
+	}
+
+	std::optional<AOIFilter> next;
+	if (PyUnicode_Check(value))
+	{
+		if (PyUnicode_CompareWithASCIIString(value, "all") == 0)
+			next.emplace();
+		else if (PyUnicode_CompareWithASCIIString(value, "none") == 0)
+			next.emplace(AOIFilter::Types{});
+		else
+		{
+			PyErr_SetString(PyExc_ValueError, "setViewFilter: expected 'all', 'none' or a list/tuple of entity types");
+			return nullptr;
+		}
+	}
+	else if (PyTuple_Check(value) || PyList_Check(value))
+	{
+		const auto count = PySequence_Fast_GET_SIZE(value);
+		if (!count)
+		{
+			PyErr_SetString(PyExc_ValueError, "setViewFilter: use 'none' instead of an empty whitelist");
+			return nullptr;
+		}
+		AOIFilter::Types types;
+		types.reserve(count);
+		for (Py_ssize_t i = 0; i < count; ++i)
+		{
+			auto* item = PySequence_Fast_GET_ITEM(value, i);
+			if (!PyUnicode_Check(item))
+			{
+				PyErr_SetString(PyExc_TypeError, "setViewFilter: entity type names must be strings");
+				return nullptr;
+			}
+			Py_ssize_t length;
+			const char* name = PyUnicode_AsUTF8AndSize(item, &length);
+			if (!name)
+				return nullptr;
+			auto* module = std::string_view(name, length).find('\0') == std::string_view::npos ?
+				EntityDef::findScriptModule(name) : nullptr;
+			if (!module || module->isComponentModule())
+			{
+				PyErr_Format(PyExc_ValueError, "setViewFilter: unknown entity type %R", item);
+				return nullptr;
+			}
+			types.push_back(module->getUType());
+		}
+		next.emplace(std::move(types));
+	}
+	else if (value != Py_None)
+	{
+		PyErr_SetString(PyExc_TypeError, "setViewFilter: expected None, a mode string, or a list/tuple");
+		return nullptr;
+	}
+
+	const AOIFilter previous = entity->aoiFilter();
+	entity->aoiFilterOverride_ = next ? std::make_unique<AOIFilter>(std::move(*next)) : nullptr;
+	if (previous == entity->aoiFilter())
+		Py_RETURN_NONE;
+
+	// 禁止回调在遍历坐标链表或控制器时销毁对象，所有关系更新完后再交给脚本。
+	bufferCallback(true);
+	if (entity->pWitness_)
+		entity->pWitness_->reconcileAOIFilter();
+	if (entity->serverView_)
+		entity->serverView_->reconcile();
+	if (entity->pControllers_)
+	{
+		for (const auto& entry : entity->pControllers_->objects())
+			if (entry.second->type() == Controller::CONTROLLER_TYPE_PROXIMITY)
+				static_cast<ProximityController*>(entry.second.get())->reconcileAOIFilter(previous);
+	}
+	bufferCallback(false);
+	Py_RETURN_NONE;
 }
 
 //-------------------------------------------------------------------------------------
@@ -2584,8 +3213,10 @@ float Entity::getViewRadius(void) const
 {
 	if(pWitness_)
 		return pWitness_->viewRadius();
-
-	return 0.0;
+	if(pendingViewRadiusSet_)
+		return pendingViewRadius_;
+		
+	return 0.0; 
 }
 
 //-------------------------------------------------------------------------------------
@@ -2599,7 +3230,7 @@ PyObject* Entity::pyGetWitnesses()
 {
 	std::vector<Entity*> entities;
 
-	std::list<ENTITY_ID>::iterator witer = witnesses_.begin();
+	WITNESS_IDS::iterator witer = witnesses_.begin();
 	for (; witer != witnesses_.end(); ++witer)
 	{
 		Entity* pEntity = Cellapp::getSingleton().findEntity((*witer));
@@ -2623,7 +3254,7 @@ PyObject* Entity::pyGetWitnesses()
 	}
 
 	int i = 0;
-	PyObject * pTuple = PyTuple_New(static_cast<Py_ssize_t>(entities.size()));
+	PyObject * pTuple = PyTuple_New(entities.size());
 
 	std::vector<Entity*>::const_iterator iter = entities.begin();
 	for (; iter != entities.end(); iter++, i++)
@@ -2640,8 +3271,10 @@ float Entity::getViewHystArea(void) const
 {
 	if(pWitness_)
 		return pWitness_->viewHysteresisArea();
-
-	return 0.0;
+	if(pendingViewRadiusSet_)
+		return pendingViewHysteresisArea_;
+		
+	return 0.0; 
 }
 
 //-------------------------------------------------------------------------------------
@@ -2654,7 +3287,7 @@ PyObject* Entity::pyGetViewHystArea()
 bool Entity::stopMove()
 {
 	bool done = false;
-
+	
 	if(pMoveController_)
 	{
 		cancelController(pMoveController_->id());
@@ -2691,7 +3324,7 @@ bool Entity::canNavigate()
 	if(spaceID() <= 0)
 		return false;
 
-	SpaceMemory* pSpace = SpaceMemorys::findSpace(spaceID());
+	Space* pSpace = Spaces::findSpace(spaceID());
 	if(pSpace == NULL || !pSpace->isGood())
 		return false;
 
@@ -2701,10 +3334,136 @@ bool Entity::canNavigate()
 	return true;
 }
 
-//-------------------------------------------------------------------------------------
-bool Entity::navigatePathPoints( std::vector<Position3D>& outPaths, const Position3D& destination, float maxSearchDistance, int8 layer )
+PyObject* Entity::pySetNavigationBlockCollider(PyObject_ptr shape, PyObject_ptr size)
 {
-	SpaceMemory* pSpace = SpaceMemorys::findSpace(spaceID());
+	const bool hasName = PyUnicode_Check(shape);
+	const bool box = hasName && PyUnicode_CompareWithASCIIString(shape, "box") == 0;
+	if (!box && !(hasName && PyUnicode_CompareWithASCIIString(shape, "cylinder") == 0))
+	{
+		PyErr_SetString(PyExc_ValueError, "Expected shape 'box' or 'cylinder'.");
+		return nullptr;
+	}
+
+	float width, colliderHeight, depth = 0.f;
+	if (!(box ? PyArg_Parse(size, "(fff):setNavigationBlockCollider", &width, &colliderHeight, &depth) :
+		PyArg_Parse(size, "(ff):setNavigationBlockCollider", &width, &colliderHeight)))
+		return nullptr;
+	NavigationCollider collider{box ? NavigationCollider::BlockBox : NavigationCollider::BlockCylinder,
+		width, colliderHeight, depth};
+	if (!collider.valid())
+	{
+		PyErr_SetString(PyExc_ValueError, "Collider dimensions must be finite and positive.");
+		return nullptr;
+	}
+
+	if (!isReal() || isDestroyed())
+		Py_RETURN_FALSE;
+	auto* space = Spaces::findSpace(spaceID());
+	if (!space || !registerNavigationObstacle(*space, collider))
+		Py_RETURN_FALSE;
+
+	// 只有新配置被 TileCache 接受才替换旧模式。
+	collider.geometryRevision = space->geometryRevision();
+	navigationCollider_ = collider;
+	Py_RETURN_TRUE;
+}
+
+bool Entity::registerNavigationObstacle(Space& space, const NavigationCollider& collider)
+{
+	if (!space.isGood())
+		return false;
+	const auto handle = space.pNavHandle();
+	const int navLayer = layer();
+	auto* cache = handle && handle->type() == NavigationHandle::NAV_MESH ?
+		static_cast<NavMeshHandle*>(handle.get())->tileCache(navLayer) : nullptr;
+	const auto& pos = position();
+	const bool box = collider.mode == NavigationCollider::BlockBox;
+	const NavigationObstacle obstacle{box ? NavigationObstacle::Box : NavigationObstacle::Cylinder,
+		{pos.x, pos.y, pos.z}, {collider.width, collider.height, collider.depth}, box ? direction().yaw() : 0.f};
+	if (!cache || !cache->setObstacle(id(), obstacle))
+		return false;
+	if (obstacleNavHandle_.get() != handle.get() || obstacleLayer_ != navLayer)
+		removeNavigationObstacle();
+	obstacleNavHandle_ = handle;
+	obstacleLayer_ = navLayer;
+	return true;
+}
+
+PyObject* Entity::pySetNavigationAvoidCollider(float radius, float height)
+{
+	const NavigationCollider collider{NavigationCollider::Avoid, radius, height};
+	if (!collider.valid())
+	{
+		PyErr_SetString(PyExc_ValueError, "Expected radius in (0, 5] and finite positive height.");
+		return nullptr;
+	}
+	if (!isReal() || isDestroyed())
+		Py_RETURN_FALSE;
+
+	applyNavigationCollider(collider);
+	Py_RETURN_TRUE;
+}
+
+PyObject* Entity::pyClearNavigationCollider()
+{
+	if (isReal())
+		applyNavigationCollider({});
+	Py_RETURN_NONE;
+}
+
+PyObject* Entity::pyGetNavigationColliderMode()
+{
+	if (navigationCollider_.mode == NavigationCollider::Avoid)
+		return PyUnicode_FromString("avoid");
+	if (navigationCollider_.blocks())
+		if (auto* space = Spaces::findSpace(spaceID()); space && navigationCollider_.geometryRevision == space->geometryRevision())
+			return PyUnicode_FromString("block");
+	return PyUnicode_FromString("none");
+}
+
+void Entity::applyNavigationCollider(const NavigationCollider& collider)
+{
+	navigationCollider_ = collider;
+	if (collider.blocks())
+	{
+		// 旧映射的 Ghost 消息可能比管理器的换图通知晚到。
+		if (auto* space = Spaces::findSpace(spaceID()); space && collider.geometryRevision < space->geometryRevision())
+			navigationCollider_ = {};
+	}
+	if (navigationCollider_.blocks())
+		refreshNavigationObstacle();
+	else
+		removeNavigationObstacle();
+}
+
+void Entity::clearNavigationBlockCollider()
+{
+	if (navigationCollider_.blocks())
+		applyNavigationCollider({});
+}
+
+void Entity::removeNavigationObstacle()
+{
+	if (!obstacleNavHandle_)
+		return;
+	static_cast<NavMeshHandle*>(obstacleNavHandle_.get())->tileCache(obstacleLayer_)->removeObstacle(id());
+	obstacleNavHandle_.clear();
+}
+
+void Entity::refreshNavigationObstacle()
+{
+	// 当前位置不可登记时只撤掉旧注册；实体移回后仍能恢复原配置。
+	auto* space = Spaces::findSpace(spaceID());
+	if (!space || navigationCollider_.geometryRevision != space->geometryRevision() ||
+		!registerNavigationObstacle(*space, navigationCollider_))
+		removeNavigationObstacle();
+}
+
+//-------------------------------------------------------------------------------------
+bool Entity::navigatePathPoints(std::vector<Position3D>& outPaths, const Position3D& destination,
+	float maxSearchDistance, int8 layer, NavMeshPath* path)
+{
+	Space* pSpace = Spaces::findSpace(spaceID());
 	if(pSpace == NULL || !pSpace->isGood())
 	{
 		ERROR_MSG(fmt::format("Entity::navigatePathPoints(): not found space({}), entityID({})!\n",
@@ -2723,7 +3482,11 @@ bool Entity::navigatePathPoints( std::vector<Position3D>& outPaths, const Positi
 		return false;
 	}
 
-	if (pNavHandle->findStraightPath(layer, position_, destination, outPaths) < 0)
+	const int count = path && pNavHandle->type() == NavigationHandle::NAV_MESH ?
+		static_cast<NavMeshHandle*>(pNavHandle.get())->findStraightPath(layer, position_, destination,
+			maxSearchDistance, outPaths, path) :
+		pNavHandle->findStraightPath(layer, position_, destination, maxSearchDistance, outPaths);
+	if (count < 0)
 	{
 		return false;
 	}
@@ -2732,7 +3495,7 @@ bool Entity::navigatePathPoints( std::vector<Position3D>& outPaths, const Positi
 	while(iter != outPaths.end())
 	{
 		Vector3 movement = (*iter) - position_;
-		if(KBEVec3Length(&movement) <= 0.00001f)
+		if(KBEVec3LengthSq(&movement) <= 0.00001f * 0.00001f)
 		{
 			iter++;
 			continue;
@@ -2754,164 +3517,115 @@ bool Entity::navigatePathPoints( std::vector<Position3D>& outPaths, const Positi
 PyObject* Entity::pyNavigatePathPoints(PyObject_ptr pyDestination, float maxSearchDistance, int8 layer)
 {
 	Position3D destination;
-
-	if(!PySequence_Check(pyDestination))
-	{
-		PyErr_Format(PyExc_TypeError, "%s::navigatePathPoints: args1(position) not is PySequence!", scriptName());
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	if(PySequence_Size(pyDestination) != 3)
-	{
-		PyErr_Format(PyExc_TypeError, "%s::navigatePathPoints: args1(position) invalid!", scriptName());
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	// 将坐标信息提取出来
-	script::ScriptVector3::convertPyObjectToVector3(destination, pyDestination);
+	if (!script::ScriptVector3::convertPyObjectToVector3(destination, pyDestination))
+		return nullptr;
 
 	std::vector<Position3D> outPaths;
 	navigatePathPoints(outPaths, destination, maxSearchDistance, layer);
-
-	PyObject* pyList = PyList_New(outPaths.size());
-
-	int i = 0;
-	std::vector<Position3D>::iterator iter = outPaths.begin();
-	for(; iter != outPaths.end(); ++iter)
-	{
-		script::ScriptVector3 *pos = new script::ScriptVector3(*iter);
-		Py_INCREF(pos);
-		PyList_SET_ITEM(pyList, i++, pos);
-	}
-
-	return pyList;
+	return script::ScriptVector3::toList(outPaths);
 }
 
 //-------------------------------------------------------------------------------------
 uint32 Entity::navigate(const Position3D& destination, float velocity, float distance, float maxMoveDistance, float maxSearchDistance,
 	bool faceMovement, int8 layer, PyObject* userData, bool useDetour)
 {
-	VECTOR_POS3D_PTR paths_ptr(new std::vector<Position3D>());
-	navigatePathPoints(*paths_ptr, destination, maxSearchDistance, layer);
-	if (paths_ptr->size() <= 0)
-	{
+	if (velocity <= 0.f || !std::isfinite(velocity))
 		return 0;
+
+	VECTOR_POS3D_PTR paths_ptr( new std::vector<Position3D>() );
+	NavMeshPath path(useDetour ? NavMeshPath::Policy::AllowPartial : NavMeshPath::Policy::CompleteOnly);
+	if (!navigatePathPoints(*paths_ptr, destination, maxSearchDistance, layer, &path) || paths_ptr->empty())
+		return 0;
+
+	// 已在可达边界时，重复下发不可达目标不应创建空转控制器或打断原来的移动。
+	if (path.result == NavMeshPath::Result::Partial &&
+		NavigateHandler::atPathEnd(position_, paths_ptr->back()))
+		return 0;
+
+	velocity = velocity / g_kbeSrvConfig.gameUpdateHertz();
+
+	if (useDetour && pMoveController_)
+	{
+		// 高频 Detour 重定向复用现有 handler，避免 stopMove() 到下一 Tick 之间出现移动空窗。
+		MoveController* pCurrentMoveController = static_cast<MoveController*>(pMoveController_.get());
+		if (pCurrentMoveController->resetNavigate(destination, velocity, distance,
+			faceMovement, maxMoveDistance, maxSearchDistance, paths_ptr, layer, userData, path))
+		{
+			return pCurrentMoveController->id();
+		}
 	}
 
 	stopMove();
 
-	velocity = velocity / g_kbeSrvConfig.gameUpdateHertz();
-
 	KBEShared_ptr<Controller> p(new MoveController(this, NULL));
-	NavigateHandler* handler = nullptr;
-	if (useDetour) {
-		handler = new NavigateHandler(p, destination, distance, velocity, layer,
-			maxMoveDistance, faceMovement, userData, useDetour);
+	NavigateHandler* handler;
+	if (useDetour)
+	{
+		handler = new NavigateHandler(p, destination, velocity, distance,
+			faceMovement, maxMoveDistance, layer, paths_ptr, userData, std::move(path));
 	}
-	else {
+	else
+	{
 		handler = new NavigateHandler(p, destination, velocity,
-		distance, faceMovement, maxMoveDistance, paths_ptr, userData);
+			distance, faceMovement, maxMoveDistance, paths_ptr, userData, layer);
+		handler->pathPolygons(std::move(path.polygons));
 	}
-
+	handler->maxSearchDistance(maxSearchDistance);
 
 	bool ret = pControllers_->add(p);
 	KBE_ASSERT(ret);
 
 	pMoveController_ = p;
-	// 立即执行一次 update（避免空帧）
-	if (handler && !handler->isDestroyed())
-	{
-		handler->stepMoveOnceWithoutDelete();
-	}
 	return p->id();
 }
 
 //-------------------------------------------------------------------------------------
 PyObject* Entity::pyNavigate(PyObject_ptr pyDestination, float velocity, float distance, float maxMoveDistance, float maxDistance,
-	int8 faceMovement, int8 layer, PyObject_ptr userData)
+								 int8 faceMovement, int8 layer, PyObject_ptr userData)
 {
-	if (!isReal())
+	if(!isReal())
 	{
-		PyErr_Format(PyExc_AssertionError, "%s::navigate: not is real entity(%d).",
+		PyErr_Format(PyExc_AssertionError, "%s::navigate: not is real entity(%d).", 
 			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
-	if (this->isDestroyed())
+	if(this->isDestroyed())
 	{
-		PyErr_Format(PyExc_AssertionError, "%s::navigate: %d is destroyed!\n",
-			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		PyErr_Format(PyExc_AssertionError, "%s::navigate: %d is destroyed!\n",		
+			scriptName(), id());		
+		return nullptr;
 	}
 
 	Position3D destination;
+	if (!script::ScriptVector3::convertPyObjectToVector3(destination, pyDestination))
+		return nullptr;
 
-	if (!PySequence_Check(pyDestination))
-	{
-		PyErr_Format(PyExc_TypeError, "%s::navigate: args1(position) not is PySequence!", scriptName());
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	if (PySequence_Size(pyDestination) != 3)
-	{
-		PyErr_Format(PyExc_TypeError, "%s::navigate: args1(position) invalid!", scriptName());
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	// 将坐标信息提取出来
-	script::ScriptVector3::convertPyObjectToVector3(destination, pyDestination);
-
-	return PyLong_FromLong(navigate(destination, velocity, distance, maxMoveDistance,
-		maxDistance, faceMovement > 0, layer, userData, false));
+	return PyLong_FromLong(navigate(destination, velocity, distance, maxMoveDistance, 
+		maxDistance, faceMovement > 0, layer, userData));
 }
 
-
-
-
 //-------------------------------------------------------------------------------------
-PyObject* Entity::pyNavigateToDetour(PyObject_ptr pyDestination, float velocity, float distance, float maxMoveDistance, float maxDistance,
-	int8 faceMovement, int8 layer, PyObject_ptr userData)
+PyObject* Entity::pyNavigateToDetour(PyObject_ptr pyDestination, float velocity, float distance,
+	float maxMoveDistance, float maxDistance, int8 faceMovement, int8 layer, PyObject_ptr userData)
 {
-	if (!isReal())
+	if(!isReal())
 	{
-		PyErr_Format(PyExc_AssertionError, "%s::navigate: not is real entity(%d).",
+		PyErr_Format(PyExc_AssertionError, "%s::navigateToDetour: not is real entity(%d).",
 			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
-	if (this->isDestroyed())
+	if(this->isDestroyed())
 	{
-		PyErr_Format(PyExc_AssertionError, "%s::navigate: %d is destroyed!\n",
+		PyErr_Format(PyExc_AssertionError, "%s::navigateToDetour: %d is destroyed!\n",
 			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	Position3D destination;
-
-	if (!PySequence_Check(pyDestination))
-	{
-		PyErr_Format(PyExc_TypeError, "%s::navigate: args1(position) not is PySequence!", scriptName());
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	if (PySequence_Size(pyDestination) != 3)
-	{
-		PyErr_Format(PyExc_TypeError, "%s::navigate: args1(position) invalid!", scriptName());
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	// 将坐标信息提取出来
-	script::ScriptVector3::convertPyObjectToVector3(destination, pyDestination);
+	if (!script::ScriptVector3::convertPyObjectToVector3(destination, pyDestination))
+		return nullptr;
 
 	return PyLong_FromLong(navigate(destination, velocity, distance, maxMoveDistance,
 		maxDistance, faceMovement > 0, layer, userData, true));
@@ -2921,7 +3635,7 @@ PyObject* Entity::pyNavigateToDetour(PyObject_ptr pyDestination, float velocity,
 bool Entity::getRandomPoints(std::vector<Position3D>& outPoints, const Position3D& centerPos,
 	float maxRadius, uint32 maxPoints, int8 layer)
 {
-	SpaceMemory* pSpace = SpaceMemorys::findSpace(spaceID());
+	Space* pSpace = Spaces::findSpace(spaceID());
 	if(pSpace == NULL || !pSpace->isGood())
 	{
 		ERROR_MSG(fmt::format("Entity::getRandomPoints(): not found space({}), entityID({})!\n",
@@ -2943,45 +3657,25 @@ bool Entity::getRandomPoints(std::vector<Position3D>& outPoints, const Position3
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* Entity::pyGetRandomPoints(PyObject_ptr pyCenterPos, float maxRadius, uint32 maxPoints, int8 layer)
+PyObject* Entity::pyGetRandomPoints(PyObject_ptr pyCenterPos, float maxRadius, PyObject* pyMaxPoints, int8 layer)
 {
+	// 导航采样和 Python 列表构造都在主线程完成，限制单次请求的工作量，不能只检查 uint32 溢出。
+	constexpr uint32 maxPointsPerQuery = 4096;
+	uint32 maxPoints;
+	if (!script::parseBoundedUnsigned(pyMaxPoints, maxPoints, maxPointsPerQuery, "maxPoints"))
+		return nullptr;
+
 	Position3D centerPos;
-
-	if (!PySequence_Check(pyCenterPos))
-	{
-		PyErr_Format(PyExc_TypeError, "%s::getRandomPoints: args1(position) not is PySequence!", scriptName());
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	if (PySequence_Size(pyCenterPos) != 3)
-	{
-		PyErr_Format(PyExc_TypeError, "%s::getRandomPoints: args1(position) invalid!", scriptName());
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	// 将坐标信息提取出来
-	script::ScriptVector3::convertPyObjectToVector3(centerPos, pyCenterPos);
+	if (!script::ScriptVector3::convertPyObjectToVector3(centerPos, pyCenterPos))
+		return nullptr;
 
 	std::vector<Position3D> outPoints;
 	getRandomPoints(outPoints, centerPos, maxRadius, maxPoints, layer);
-
-	PyObject* pyList = PyList_New(outPoints.size());
-
-	int i = 0;
-	std::vector<Position3D>::iterator iter = outPoints.begin();
-	for (; iter != outPoints.end(); ++iter)
-	{
-		script::ScriptVector3 *pos = new script::ScriptVector3(*iter);
-		PyList_SET_ITEM(pyList, i++, pos);
-	}
-
-	return pyList;
+	return script::ScriptVector3::toList(outPoints);
 }
 
 //-------------------------------------------------------------------------------------
-uint32 Entity::moveToPoint(const Position3D& destination, float velocity, float distance, PyObject* userData,
+uint32 Entity::moveToPoint(const Position3D& destination, float velocity, float distance, PyObject* userData, 
 						 bool faceMovement, bool moveVertically)
 {
 	stopMove();
@@ -2990,12 +3684,12 @@ uint32 Entity::moveToPoint(const Position3D& destination, float velocity, float 
 
 	KBEShared_ptr<Controller> p(new MoveController(this, NULL));
 
-	new MoveToPointHandler(p, layer(), destination, velocity,
+	new MoveToPointHandler(p, layer(), destination, velocity, 
 		distance, faceMovement, moveVertically, userData);
 
 	bool ret = pControllers_->add(p);
 	KBE_ASSERT(ret);
-
+	
 	pMoveController_ = p;
 	return p->id();
 }
@@ -3006,44 +3700,27 @@ PyObject* Entity::pyMoveToPoint(PyObject_ptr pyDestination, float velocity, floa
 {
 	if(!isReal())
 	{
-		PyErr_Format(PyExc_AssertionError, "%s::moveToPoint: not is real entity(%d).",
+		PyErr_Format(PyExc_AssertionError, "%s::moveToPoint: not is real entity(%d).", 
 			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	if(this->isDestroyed())
 	{
-		PyErr_Format(PyExc_AssertionError, "%s::moveToPoint: %d is destroyed!\n",
-			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		PyErr_Format(PyExc_AssertionError, "%s::moveToPoint: %d is destroyed!\n",		
+			scriptName(), id());		
+		return nullptr;
 	}
 
 	Position3D destination;
-
-	if(!PySequence_Check(pyDestination))
-	{
-		PyErr_Format(PyExc_TypeError, "%s::moveToPoint: args1(position) not is PySequence!", scriptName());
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	if(PySequence_Size(pyDestination) != 3)
-	{
-		PyErr_Format(PyExc_TypeError, "%s::moveToPoint: args1(position) invalid!", scriptName());
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	// 将坐标信息提取出来
-	script::ScriptVector3::convertPyObjectToVector3(destination, pyDestination);
+	if (!script::ScriptVector3::convertPyObjectToVector3(destination, pyDestination))
+		return nullptr;
 
 	return PyLong_FromLong(moveToPoint(destination, velocity, distance, userData, faceMovement > 0, moveVertically > 0));
 }
 
 //-------------------------------------------------------------------------------------
-uint32 Entity::moveToEntity(ENTITY_ID targetID, float velocity, float distance, PyObject* userData,
+uint32 Entity::moveToEntity(ENTITY_ID targetID, float velocity, float distance, PyObject* userData, 
 						 bool faceMovement, bool moveVertically, const Position3D& offsetPos)
 {
 	stopMove();
@@ -3057,31 +3734,28 @@ uint32 Entity::moveToEntity(ENTITY_ID targetID, float velocity, float distance, 
 
 	bool ret = pControllers_->add(p);
 	KBE_ASSERT(ret);
-
+	
 	pMoveController_ = p;
 	return p->id();
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* Entity::__py_pyMoveToEntity(PyObject* self, PyObject* args)
+PyObject* Entity::__py_pyMoveToEntity(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t currargsSize = PyTuple_Size(args);
 	Entity* pobj = static_cast<Entity*>(self);
 
 	if (!pobj->isReal())
 	{
 		PyErr_Format(PyExc_AssertionError, "%s::MoveToEntity: not is real entity(%d).",
 			pobj->scriptName(), pobj->id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	if (pobj->isDestroyed())
 	{
 		PyErr_Format(PyExc_AssertionError, "%s::moveToEntity: %d is destroyed!\n",
 			pobj->scriptName(), pobj->id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	ENTITY_ID targetID = 0;
@@ -3089,33 +3763,14 @@ PyObject* Entity::__py_pyMoveToEntity(PyObject* self, PyObject* args)
 	PyObject* userData = NULL, *pyOffset = NULL;
 	int32 faceMovement = 0, moveVertically = 0;
 
-	if (currargsSize == 6)
-	{
-		if (!PyArg_ParseTuple(args, "iffOii", &targetID, &velocity, &distance, &userData, &faceMovement, &moveVertically))
-		{
-			PyErr_Format(PyExc_TypeError, "%s::moveToEntity: args error! entity(%d)",
-				pobj->scriptName(), pobj->id());
-			PyErr_PrintEx(0);
-			return 0;
-		}
-	}
-	else if (currargsSize == 7)
-	{
-		if (!PyArg_ParseTuple(args, "iffOiiO", &targetID, &velocity, &distance, &userData, &faceMovement, &moveVertically, &pyOffset))
-		{
-			PyErr_Format(PyExc_TypeError, "%s::moveToEntity: args error! entity(%d)",
-				pobj->scriptName(), pobj->id());
-			PyErr_PrintEx(0);
-			return 0;
-		}
-	}
+	if (!args.parse(script::sig::moveToEntity, &targetID, &velocity, &distance, &userData,
+		&faceMovement, &moveVertically, &pyOffset))
+		return nullptr;
 
-	Position3D offsetPos;
-	if (pyOffset && pyOffset != Py_None)
-	{
-		// 将坐标信息提取出来
-		script::ScriptVector3::convertPyObjectToVector3(offsetPos, pyOffset);
-	}
+	Position3D offsetPos(0.f, 0.f, 0.f);
+	if (pyOffset && pyOffset != Py_None &&
+		!script::ScriptVector3::convertPyObjectToVector3(offsetPos, pyOffset))
+		return nullptr;
 
 	return PyLong_FromLong(pobj->moveToEntity(targetID, velocity, distance, userData, faceMovement > 0, moveVertically > 0, offsetPos));
 }
@@ -3132,6 +3787,11 @@ void Entity::onMove(uint32 controllerId, int layer, const Position3D& oldPos, Py
 		Py_BuildValue(const_cast<char*>("(IO)"), controllerId, userarg));
 }
 
+void Entity::onNavigationBlockChanged(const char* change, int layer)
+{
+	bufferOrExeCallback("onNavigationBlockChanged", Py_BuildValue("(si)", change, layer));
+}
+
 //-------------------------------------------------------------------------------------
 void Entity::onMoveOver(uint32 controllerId, int layer, const Position3D& oldPos, PyObject* userarg)
 {
@@ -3140,7 +3800,7 @@ void Entity::onMoveOver(uint32 controllerId, int layer, const Position3D& oldPos
 
 	if(pMoveController_ == NULL)
 		return;
-
+	
 	pMoveController_->destroy();
 	pMoveController_.reset();
 
@@ -3158,7 +3818,7 @@ void Entity::onMoveFailure(uint32 controllerId, PyObject* userarg)
 
 	if(pMoveController_ == NULL)
 		return;
-
+	
 	pMoveController_->destroy();
 	pMoveController_.reset();
 
@@ -3197,7 +3857,6 @@ float Entity::accelerate(const char* type, float acceleration)
 	{
 		PyErr_Format(PyExc_AssertionError, "%s::accelerate: %d type error! only support[\"Movement\",\"Turn\"]\n",
 			scriptName(), id());
-		PyErr_PrintEx(0);
 		return 0.f;
 	}
 
@@ -3211,19 +3870,18 @@ PyObject* Entity::pyAccelerate(const_charptr type, float acceleration)
 	{
 		PyErr_Format(PyExc_AssertionError, "%s::accelerate: not is real entity(%d).",
 			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	if (this->isDestroyed())
 	{
 		PyErr_Format(PyExc_AssertionError, "%s::accelerate: %d is destroyed!\n",
 			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
-	return PyFloat_FromDouble(accelerate(type, acceleration));
+	const float velocity = accelerate(type, acceleration);
+	return PyErr_Occurred() ? nullptr : PyFloat_FromDouble(velocity);
 }
 
 //-------------------------------------------------------------------------------------
@@ -3255,16 +3913,14 @@ PyObject* Entity::pyAddYawRotator(float yaw, float velocity, PyObject* userData)
 	{
 		PyErr_Format(PyExc_AssertionError, "%s::addYawRotator: not is real entity(%d).",
 			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	if (this->isDestroyed())
 	{
 		PyErr_Format(PyExc_AssertionError, "%s::addYawRotator: %d is destroyed!\n",
 			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	return PyLong_FromLong(addYawRotator(yaw, velocity, userData));
@@ -3292,7 +3948,7 @@ void Entity::debugView()
 		Cellapp::getSingleton().getScript().pyPrint(fmt::format("{}::debugView: {} has no witness!", scriptName(), this->id()));
 		return;
 	}
-
+	
 	int pending = 0;
 	Witness::VIEW_ENTITIES::iterator iter = pWitness_->viewEntities().begin();
 	for (; iter != pWitness_->viewEntities().end(); ++iter)
@@ -3306,7 +3962,7 @@ void Entity::debugView()
 		}
 	}
 
-	Cellapp::getSingleton().getScript().pyPrint(fmt::format("{}::debugView: {} size={}, Seen={}, Pending={}, viewRadius={}, viewHyst={}", scriptName(), this->id(),
+	Cellapp::getSingleton().getScript().pyPrint(fmt::format("{}::debugView: {} size={}, Seen={}, Pending={}, viewRadius={}, viewHyst={}", scriptName(), this->id(), 
 		pWitness_->viewEntitiesMap().size(), pWitness_->viewEntitiesMap().size() - pending, pending, pWitness_->viewRadius(), pWitness_->viewHysteresisArea()));
 
 	iter = pWitness_->viewEntities().begin();
@@ -3323,8 +3979,8 @@ void Entity::debugView()
 			dist = KBEVec3Length(&distvec);
 		}
 
-		Cellapp::getSingleton().getScript().pyPrint(fmt::format("{7}::debugView: {0} {1}({2}), position({3}.{4}.{5}), dist={6}, Seen={8}",
-			this->id(),
+		Cellapp::getSingleton().getScript().pyPrint(fmt::format("{7}::debugView: {0} {1}({2}), position({3}.{4}.{5}), dist={6}, Seen={8}", 
+			this->id(), 
 			(pEntity != NULL ? pEntity->scriptName() : "unknown"),
 			(*iter)->id(),
 			epos.x, epos.y, epos.z,
@@ -3338,18 +3994,16 @@ PyObject* Entity::pyDebugView()
 {
 	if(!isReal())
 	{
-		PyErr_Format(PyExc_AssertionError, "%s::debugView: not is real entity(%d).",
+		PyErr_Format(PyExc_AssertionError, "%s::debugView: not is real entity(%d).", 
 			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	if (!hasFlags(ENTITY_FLAGS_DESTROYING) && this->isDestroyed())
 	{
-		PyErr_Format(PyExc_AssertionError, "%s::debugView: %d is destroyed!\n",
-			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		PyErr_Format(PyExc_AssertionError, "%s::debugView: %d is destroyed!\n",		
+			scriptName(), id());		
+		return nullptr;
 	}
 
 	debugView();
@@ -3357,25 +4011,13 @@ PyObject* Entity::pyDebugView()
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* Entity::__py_pyEntitiesInView(PyObject* self, PyObject* args)
+PyObject* Entity::__py_pyEntitiesInView(PyObject* self, const script::Args& args)
 {
 	Entity* pobj = static_cast<Entity*>(self);
 
-	Py_ssize_t argCount = PyTuple_Size(args);
-	if (argCount > 1)
-	{
-		PyErr_Format(PyExc_TypeError, "%s::entitiesInView(): args error!", pobj->scriptName());
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	bool pending = false;
-	if (!PyArg_ParseTuple(args, "|b", &pending))
-	{
-		PyErr_Format(PyExc_TypeError, "%s::entitiesInView(): args error!", pobj->scriptName());
-		PyErr_PrintEx(0);
-		return 0;
-	}
+	unsigned char pending = 0;
+	if (!args.parse(script::sig::entitiesInView, &pending))
+		return nullptr;
 
 	return pobj->entitiesInView(pending);
 }
@@ -3383,38 +4025,31 @@ PyObject* Entity::__py_pyEntitiesInView(PyObject* self, PyObject* args)
 //-------------------------------------------------------------------------------------
 PyObject* Entity::entitiesInView(bool pending)
 {
-	if(!isReal())
+	if (!isReal())
 	{
 		PyErr_Format(PyExc_AssertionError, "%s::entitiesInView: not is real entity(%d).",
 			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
-	if(this->isDestroyed())
+	if (this->isDestroyed())
 	{
 		PyErr_Format(PyExc_AssertionError, "%s::entitiesInView: %d is destroyed!\n",
 			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	if (!pWitness_)
-	{
-		PyErr_Format(PyExc_AssertionError, "%s::entitiesInView: %d has no witness!\n",
-			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
-	}
+		return serverView_ ? serverView_->entities() : PyList_New(0);
 
 	PyObject* pyList = PyList_New(0);
 	Witness::VIEW_ENTITIES::iterator iter = pWitness_->viewEntities().begin();
 
-	for(; iter != pWitness_->viewEntities().end(); ++iter)
+	for (; iter != pWitness_->viewEntities().end(); ++iter)
 	{
 		Entity* pEntity = (*iter)->pEntity();
 
-		if(pEntity && (pending || (pEntity->flags() & ENTITYREF_FLAG_ENTER_CLIENT_PENDING) <= 0))
+		if (pEntity && (pending || ((*iter)->flags() & ENTITYREF_FLAG_ENTER_CLIENT_PENDING) == 0))
 		{
 			PyList_Append(pyList, pEntity);
 		}
@@ -3424,17 +4059,15 @@ PyObject* Entity::entitiesInView(bool pending)
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* Entity::__py_pyEntitiesInRange(PyObject* self, PyObject* args)
+PyObject* Entity::__py_pyEntitiesInRange(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t currargsSize = PyTuple_Size(args);
 	Entity* pobj = static_cast<Entity*>(self);
 
 	if (!pobj->isReal())
 	{
 		PyErr_Format(PyExc_AssertionError, "%s::entitiesInRange: not is real entity(%d).",
 			pobj->scriptName(), pobj->id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	PyObject* pyPosition = NULL, *pyEntityType = NULL;
@@ -3444,71 +4077,15 @@ PyObject* Entity::__py_pyEntitiesInRange(PyObject* self, PyObject* args)
 	{
 		PyErr_Format(PyExc_TypeError, "%s::entitiesInRange: entity(%d) is destroyed!",
 			pobj->scriptName(), pobj->id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
-	if (currargsSize == 1)
+	if (!args.parse(script::sig::entitiesInRange, &radius, &pyEntityType, &pyPosition))
+		return nullptr;
+	if (pyEntityType && pyEntityType != Py_None && !PyUnicode_Check(pyEntityType))
 	{
-		if (!PyArg_ParseTuple(args, "f", &radius))
-		{
-			PyErr_Format(PyExc_TypeError, "%s::entitiesInRange: args error! entity(%d)",
-				pobj->scriptName(), pobj->id());
-			PyErr_PrintEx(0);
-			return 0;
-		}
-	}
-	else if (currargsSize == 2)
-	{
-		if (!PyArg_ParseTuple(args, "fO", &radius, &pyEntityType))
-		{
-			PyErr_Format(PyExc_TypeError, "%s::entitiesInRange: args error! entity(%d)",
-				pobj->scriptName(), pobj->id());
-			PyErr_PrintEx(0);
-			return 0;
-		}
-
-		if (pyEntityType && pyEntityType != Py_None && !PyUnicode_Check(pyEntityType))
-		{
-			PyErr_Format(PyExc_TypeError, "%s::entitiesInRange: args(entityType) error! entity(%d)",
-				pobj->scriptName(), pobj->id());
-			PyErr_PrintEx(0);
-			return 0;
-		}
-
-	}
-	else if (currargsSize == 3)
-	{
-		if (!PyArg_ParseTuple(args, "fOO", &radius, &pyEntityType, &pyPosition))
-		{
-			PyErr_Format(PyExc_TypeError, "%s::entitiesInRange: args error! entity(%d)",
-				pobj->scriptName(), pobj->id());
-			PyErr_PrintEx(0);
-			return 0;
-		}
-
-		if (pyEntityType && pyEntityType != Py_None && !PyUnicode_Check(pyEntityType))
-		{
-			PyErr_Format(PyExc_TypeError, "%s::entitiesInRange: args(entityType) error! entity(%d)",
-				pobj->scriptName(), pobj->id());
-			PyErr_PrintEx(0);
-			return 0;
-		}
-
-		if (pyPosition != Py_None && (!PySequence_Check(pyPosition) || PySequence_Size(pyPosition) < 3))
-		{
-			PyErr_Format(PyExc_TypeError, "%s::entitiesInRange: args(position) error! entity(%d)",
-				pobj->scriptName(), pobj->id());
-			PyErr_PrintEx(0);
-			return 0;
-		}
-	}
-	else
-	{
-		PyErr_Format(PyExc_TypeError, "%s::entitiesInRange: args error! entity(%d)",
-			pobj->scriptName(), pobj->id());
-		PyErr_PrintEx(0);
-		return 0;
+		PyErr_SetString(PyExc_TypeError, "entitiesInRange entityType must be a string or None");
+		return nullptr;
 	}
 
 	const char* pEntityType = NULL;
@@ -3517,7 +4094,8 @@ PyObject* Entity::__py_pyEntitiesInRange(PyObject* self, PyObject* args)
 	// 将坐标信息提取出来
 	if (pyPosition && pyPosition != Py_None)
 	{
-		script::ScriptVector3::convertPyObjectToVector3(originpos, pyPosition);
+		if (!script::ScriptVector3::convertPyObjectToVector3(originpos, pyPosition))
+			return nullptr;
 	}
 	else
 	{
@@ -3527,6 +4105,8 @@ PyObject* Entity::__py_pyEntitiesInRange(PyObject* self, PyObject* args)
 	if (pyEntityType && pyEntityType != Py_None)
 	{
 		pEntityType = PyUnicode_AsUTF8AndSize(pyEntityType, NULL);
+		if (!pEntityType)
+			return nullptr;
 	}
 
 	int entityUType = -1;
@@ -3545,7 +4125,9 @@ PyObject* Entity::__py_pyEntitiesInRange(PyObject* self, PyObject* args)
 	std::vector<Entity*> findentities;
 
 	// 用户总是期望在entity附近搜寻， 因此我们从身边搜索
-	EntityCoordinateNode::entitiesInRange(findentities, pobj->pEntityCoordinateNode(), originpos, radius, entityUType);
+	const auto& filter = pobj->aoiFilter();
+	EntityCoordinateNode::entitiesInRange(findentities, pobj->pEntityCoordinateNode(),
+		originpos, radius, entityUType, filter.all() ? nullptr : &filter);
 
 	PyObject* pyList = PyList_New(findentities.size());
 
@@ -3581,68 +4163,30 @@ PyObject* Entity::pyTeleport(PyObject* nearbyMBRef, PyObject* pyposition, PyObje
 {
 	if(!isReal())
 	{
-		PyErr_Format(PyExc_AssertionError, "%s::teleport: not is real entity(%d).",
+		PyErr_Format(PyExc_AssertionError, "%s::teleport: not is real entity(%d).", 
 			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	if(this->isDestroyed())
 	{
-		PyErr_Format(PyExc_AssertionError, "%s::teleport: %d is destroyed!\n",
-			scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		PyErr_Format(PyExc_AssertionError, "%s::teleport: %d is destroyed!\n",		
+			scriptName(), id());		
+		return nullptr;
 	}
 
-	SpaceMemory* currspace = SpaceMemorys::findSpace(this->spaceID());
+	Space* currspace = Spaces::findSpace(this->spaceID());
 	if(currspace == NULL || !currspace->isGood())
 	{
 		PyErr_Format(PyExc_Exception, "%s::teleport: %d, current space has been destroyed!\n", scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
-
-	if(!PySequence_Check(pyposition) || PySequence_Size(pyposition) != 3)
-	{
-		PyErr_Format(PyExc_Exception, "%s::teleport: %d position not is Sequence!\n", scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	if(!PySequence_Check(pydirection) || PySequence_Size(pydirection) != 3)
-	{
-		PyErr_Format(PyExc_Exception, "%s::teleport: %d direction not is Sequence!\n", scriptName(), id());
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
+	
 	Position3D pos;
 	Direction3D dir;
-
-	PyObject* pyitem = PySequence_GetItem(pyposition, 0);
-	pos.x = (float)PyFloat_AsDouble(pyitem);
-	Py_DECREF(pyitem);
-
-	pyitem = PySequence_GetItem(pyposition, 1);
-	pos.y = (float)PyFloat_AsDouble(pyitem);
-	Py_DECREF(pyitem);
-
-	pyitem = PySequence_GetItem(pyposition, 2);
-	pos.z = (float)PyFloat_AsDouble(pyitem);
-	Py_DECREF(pyitem);
-
-	pyitem = PySequence_GetItem(pydirection, 0);
-	dir.roll((float)PyFloat_AsDouble(pyitem));
-	Py_DECREF(pyitem);
-
-	pyitem = PySequence_GetItem(pydirection, 1);
-	dir.pitch((float)PyFloat_AsDouble(pyitem));
-	Py_DECREF(pyitem);
-
-	pyitem = PySequence_GetItem(pydirection, 2);
-	dir.yaw((float)PyFloat_AsDouble(pyitem));
-	Py_DECREF(pyitem);
+	if (!script::ScriptVector3::convertPyObjectToVector3(pos, pyposition) ||
+		!script::ScriptVector3::convertPyObjectToVector3(dir.dir, pydirection))
+		return nullptr;
 
 	teleport(nearbyMBRef, pos, dir);
 	S_Return;
@@ -3659,9 +4203,10 @@ void Entity::teleportRefEntity(Entity* entity, Position3D& pos, Direction3D& dir
 		onTeleportFailure();
 		return;
 	}
-
+	EntityPtr target(entity);
+	
 	SPACE_ID lastSpaceID = this->spaceID();
-
+	
 	/* 即使entity已经销毁， 但内存未释放时spaceID应该是正确的， 所以理论可以找到space
 	if(entity->isDestroyed())
 	{
@@ -3690,20 +4235,30 @@ void Entity::teleportRefEntity(Entity* entity, Position3D& pos, Direction3D& dir
 	else
 	{
 		// 否则为当前cellapp上的space， 那么我们也能够直接执行操作
-		SpaceMemory* currspace = SpaceMemorys::findSpace(this->spaceID());
-		SpaceMemory* space = SpaceMemorys::findSpace(spaceID);
+		Space* currspace = Spaces::findSpace(this->spaceID());
+		Space* space = Spaces::findSpace(spaceID);
 
 		// 如果要跳转的space不存在或者引用的entity是这个space的创建者且已经销毁， 那么都应该是跳转失败
-		if(space == NULL || !space->isGood() || entity->isDestroyed())
+		if (!currspace || !currspace->isGood())
+		{
+			onTeleportFailure();
+			return;
+		}
+		if (space == NULL || !space->canAcceptNewEntities() || entity->isDestroyed())
 		{
 			if (entity->isDestroyed())
 			{
 				PyErr_Format(PyExc_Exception, "%s::teleport: %d, nearbyEntityRef has been destroyed!\n", scriptName(), id());
 				PyErr_PrintEx(0);
 			}
+			else if (space != NULL && space->isGood())
+			{
+				WARNING_MSG(fmt::format("{}::teleport: target space({}) is not accepting new entities, entity={}.\n",
+					scriptName(), spaceID, id()));
+			}
 			else
 			{
-				PyErr_Format(PyExc_Exception, "%s::teleport: %d, not found space(%d)!\n", scriptName(), id() % spaceID);
+				PyErr_Format(PyExc_Exception, "%s::teleport: %d, not found space(%u)!\n", scriptName(), id(), spaceID);
 				PyErr_PrintEx(0);
 			}
 
@@ -3711,12 +4266,29 @@ void Entity::teleportRefEntity(Entity* entity, Position3D& pos, Direction3D& dir
 			return;
 		}
 
-		currspace->removeEntity(this);
-		this->setPositionAndDirection(pos, dir);
-		space->addEntityAndEnterWorld(this);
+		auto& app = Cellapp::getSingleton();
+		if (app.spacePartitioningEnabled() && baseEntityCall())
+		{
+			if (!app.prepareLocalTeleport(*this, spaceID, pos, dir, *entity) && !isDestroyed())
+				onTeleportFailure();
+			return;
+		}
 
-		onTeleportSuccess(entity, lastSpaceID);
+		TransferMeasurement transfer;
+		transfer.begin(app.teleportMetrics());
+		moveToLocalSpace(*currspace, *space, pos, dir);
+		transfer.finish(!isDestroyed() && this->spaceID() == spaceID);
+		if (!isDestroyed())
+			onTeleportSuccess(entity, lastSpaceID);
 	}
+}
+
+void Entity::moveToLocalSpace(Space& source, Space& target, const Position3D& pos, const Direction3D& dir)
+{
+	clearNavigationBlockCollider();
+	source.removeEntity(this);
+	setPositionAndDirection(pos, dir);
+	target.addEntityAndEnterWorld(this);
 }
 
 //-------------------------------------------------------------------------------------
@@ -3724,20 +4296,35 @@ void Entity::teleportRefEntityCall(EntityCall* nearbyMBRef, Position3D& pos, Dir
 {
 	if(hasFlags(ENTITY_FLAGS_TELEPORT_START))
 	{
-		PyErr_Format(PyExc_Exception, "%s::teleport: %d, In transit!\n",
-			scriptName(), id());
-
-		PyErr_PrintEx(0);
+		// BaseApp 尚未确认上一次迁移时，当前 Cell 仍是协议状态的一部分；继续迁移会让旧完成包命中已销毁的 Entity。
+		WARNING_MSG(fmt::format("{}::teleport: entity={} rejected while migration is in progress.\n",
+			scriptName(), id()));
 
 		onTeleportFailure();
+		return;
 	}
 
+	if (nearbyMBRef == NULL || nearbyMBRef->componentID() == 0 ||
+		nearbyMBRef->componentID() == g_componentID)
+	{
+		// teleport() 仅在本地查不到目标实体后才进入此分支；若 EntityCall 仍指向当前
+		// CellApp，它已经陈旧。继续执行会把 authoritative Entity 改成指向自身的 Ghost，
+		// 后续所有 RPC 都会被 GhostManager 丢弃且无法自动恢复。
+		WARNING_MSG(fmt::format("{}::teleport: entity={} rejected stale local target EntityCall, "
+			"targetEntity={}, targetCellapp={}.\n",
+			scriptName(), id(), nearbyMBRef != NULL ? nearbyMBRef->id() : 0,
+			nearbyMBRef != NULL ? nearbyMBRef->componentID() : 0));
+
+		onTeleportFailure();
+		return;
+	}
+	
 	if (!nearbyMBRef->isCellReal())
 	{
 		char buf[1024];
 		nearbyMBRef->c_str(buf, 1024);
 
-		PyErr_Format(PyExc_Exception, "%s::teleport: %d, nearbyRef error, not is cellEntityCall! curr=%s\n",
+		PyErr_Format(PyExc_Exception, "%s::teleport: %d, nearbyRef error, not is cellEntityCall! curr=%s\n", 
 			scriptName(), id(), buf);
 
 		PyErr_PrintEx(0);
@@ -3746,86 +4333,126 @@ void Entity::teleportRefEntityCall(EntityCall* nearbyMBRef, Position3D& pos, Dir
 		return;
 	}
 
-	// 如果这个entity有base部分， 假如是本进程级别的传送，那么相关操作按照正常的执行
-	// 如果是跨cellapp的传送， 那么我们可以先设置entity为ghost并立即序列化entity发往目的cellapp
-	// 如果期间有base的消息发送过来， entity的ghost机制能够转到real上去， 因此传送之前不需要对base
-	// 做一些设置，传送成功后先设置base的关系base在被改变关系后仍然有0.1秒的时间收到包继续发往ghost，
-	// 如果一直有包则一直刷新时间直到没有任何包需要广播并且超时0.1秒之后的包才会直接发往real）, 这样做的好处是传送并不需要非常谨慎的与base耦合
-	// 传送过程中有任何错误也不会影响到base部分，base部分的包也能够按照秩序送往real。
-	if(this->baseEntityCall() != NULL)
+	auto* target = nearbyMBRef->getChannel();
+	if (!target || target->isDestroyed() || target->condemn() != 0)
 	{
-		// 如果有base部分, 我们还需要调用一下备份功能。
-		// 由于ghost功能会addCellDataToStream一次数据流，并且在传送失败时能重用该实体
-		// 因此这里不需要进行备份
-		// this->backupCellData();
-
-		Network::Channel* pBaseChannel = baseEntityCall()->getChannel();
-		if(pBaseChannel)
+		WARNING_MSG(fmt::format("{}::teleport: target CellApp {} is not connected, entity={}.\n",
+			scriptName(), nearbyMBRef->componentID(), id()));
+		onTeleportFailure();
+		return;
+	}
+	if (auto* base = baseEntityCall())
+	{
+		auto* channel = base->getChannel();
+		if (!channel || channel->isDestroyed() || channel->condemn() != 0)
 		{
-			// 同时需要通知base暂存发往cellapp的消息，因为后面如果跳转成功需要切换cellEntityCall映射关系到新的cellapp
-			// 为了避免在切换的一瞬间消息次序发生混乱(旧的cellapp消息也会转到新的cellapp上)， 因此需要在传送前进行
-			// 暂存， 传送成功后通知旧的cellapp销毁entity之后同时通知baseapp改变映射关系。
-			Network::Bundle* pBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
-			(*pBundle).newMessage(BaseappInterface::onMigrationCellappStart);
-			(*pBundle) << id();
-			(*pBundle) << g_componentID;
-			(*pBundle) << nearbyMBRef->componentID();
-			pBaseChannel->send(pBundle);
-		}
-		else
-		{
-			PyErr_Format(PyExc_Exception, "%s::teleport: %d, nearbyRef error, not found baseapp!\n", scriptName(), id());
-			PyErr_PrintEx(0);
+			WARNING_MSG(fmt::format("{}::teleport: BaseApp {} is not connected, entity={}.\n",
+				scriptName(), base->componentID(), id()));
 			onTeleportFailure();
 			return;
 		}
 	}
 
-	onTeleportRefEntityCall(nearbyMBRef, pos, dir);
+	auto& app = Cellapp::getSingleton();
+	const bool started = app.spacePartitioningEnabled() && baseEntityCall() ?
+		app.requestTeleportDispatch(*this, *nearbyMBRef, pos, dir) :
+		dispatchTeleport(nearbyMBRef->id(), nearbyMBRef->componentID(), pos, dir);
+	if (!started && !isDestroyed())
+		onTeleportFailure();
 }
 
 //-------------------------------------------------------------------------------------
-void Entity::onTeleportRefEntityCall(EntityCall* nearbyMBRef, Position3D& pos, Direction3D& dir)
+bool Entity::dispatchTeleport(ENTITY_ID targetEntity, COMPONENT_ID target, const Position3D& pos,
+	const Direction3D& dir, uint64 epoch, uint64 targetProcess)
 {
-	// 我们需要将entity打包发往目的cellapp
+	auto* channel = Components::getSingleton().findComponentChannel(CELLAPP_TYPE, target);
+	if (!channel || channel->isDestroyed() || channel->condemn() != 0)
+		return false;
+	const uint64 session = channel->sessionEpoch();
+	const uint64 serializeStart = scriptStageStartStamps();
 	Network::Bundle* pBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
 	(*pBundle).newMessage(CellappInterface::reqTeleportToCellApp);
 	(*pBundle) << id();
-	(*pBundle) << nearbyMBRef->id();
+	(*pBundle) << targetEntity;
 	(*pBundle) << spaceID();
 	(*pBundle) << pScriptModule()->getUType();
 	(*pBundle) << pos.x << pos.y << pos.z;
 	(*pBundle) << dir.roll() << dir.pitch() << dir.yaw();
+	// 即使目标未创建实体，也能按 BaseApp 和本轮编号返回失败。
+	(*pBundle) << (baseEntityCall() != NULL ? baseEntityCall()->componentID() : COMPONENT_ID(0));
 	(*pBundle) << g_componentID;
+	const bool staged = baseEntityCall() && Cellapp::getSingleton().spacePartitioningEnabled();
 
 	MemoryStream* s = MemoryStream::createPoolObject(OBJECTPOOL_POINT);
+	EntityPtr held(this);
+	Entity::bufferCallback(true);
 
 	try
 	{
-		changeToGhost(nearbyMBRef->componentID(), *s);
+		size_t snapshotLimit = MemoryStream::MAX_SIZE;
+		if (staged)
+		{
+			// 目标尚未入场。用指定的目标坐标生成恢复备份，不在目标阶段启动脚本或定时器。
+			auto backup = MemoryStream::createSmartPoolObj(OBJECTPOOL_POINT);
+			addTeleportBackupToStream(*backup->get(), pos, dir);
+			const auto length = backup->get()->length();
+			if (!targetProcess || !length || length > CellRecovery::MAX_STAGED_BACKUP_BYTES)
+			{
+				MemoryStream::reclaimPoolObject(s);
+				Network::Bundle::reclaimPoolObject(pBundle);
+				Entity::bufferCallback(false);
+				return false;
+			}
+			CellRecovery::BackupDigest digest{};
+			KBE_SHA1 sha;
+			sha.Input(backup->get()->data(), length);
+			sha.Result(digest.data());
+			(*pBundle) << CellRecovery::recoveryProcessID() << targetProcess << static_cast<uint32>(length);
+			CellRecovery::writeBackupDigest(*pBundle, digest);
+			pBundle->append(*backup->get());
+			// 接收端按完整消息组包，给显式传送头和恢复备份留出空间。
+			snapshotLimit = CellRecovery::MAX_STAGED_BACKUP_BYTES - length;
+		}
+		changeToGhost(target, *s, epoch, false, snapshotLimit);
 	}
 	catch (MemoryStreamWriteOverflow & err)
 	{
-		ERROR_MSG(fmt::format("{}::onTeleportRefEntityCall({}): {}\n",
+		ERROR_MSG(fmt::format("{}::dispatchTeleport({}): {}\n",
 			scriptName(), id(), err.what()));
 
 		MemoryStream::reclaimPoolObject(s);
 		Network::Bundle::reclaimPoolObject(pBundle);
-		return;
+		scriptStageMetrics().record(SCRIPT_STAGE_MIGRATION_SERIALIZE,
+			scriptStageDurationNanos(serializeStart), true, scriptName());
+		Entity::bufferCallback(false);
+		return false;
 	}
 
 	(*pBundle).append(s);
+	scriptStageMetrics().record(SCRIPT_STAGE_MIGRATION_SERIALIZE,
+		scriptStageDurationNanos(serializeStart), true, scriptName());
+
+	const uint64 forwardStart = scriptStageStartStamps();
+	channel = Components::getSingleton().findComponentChannel(CELLAPP_TYPE, target);
+	const bool sent = channel && !channel->isDestroyed() && channel->condemn() == 0 &&
+		channel->sessionEpoch() == session;
+	if (!sent)
+	{
+		Network::Bundle::reclaimPoolObject(pBundle);
+		changeToReal(0, *s);
+		restoreProximitys();
+	}
+	else
+	{
+		channel->send(pBundle);
+		Cellapp::getSingleton().trackTeleportSource(*this, target, session, *s);
+	}
 	MemoryStream::reclaimPoolObject(s);
+	scriptStageMetrics().record(SCRIPT_STAGE_MIGRATION_FORWARD,
+		scriptStageDurationNanos(forwardStart), true, scriptName());
 
-	// 暂时不销毁这个entity, 等那边成功创建之后再回来销毁
-	// 此期间的消息可以通过ghost转发给real
-	// 如果未能正确传输过去则可以从当前cell继续恢复entity.
-	// Cellapp::getSingleton().destroyEntity(id(), false);
-
-	nearbyMBRef->sendCall(pBundle);
-
-	// 序列化后将entity先停止移动， 如果传送失败了则可以根据序列化的内容进行恢复
-	stopMove();
+	Entity::bufferCallback(false);
+	return sent;
 }
 
 //-------------------------------------------------------------------------------------
@@ -3835,7 +4462,7 @@ void Entity::teleportLocal(PyObject_ptr nearbyMBRef, Position3D& pos, Direction3
 	SPACE_ID lastSpaceID = this->spaceID();
 
 	// 先要从CoordinateSystem中删除entity节点
-	SpaceMemory* currspace = SpaceMemorys::findSpace(this->spaceID());
+	Space* currspace = Spaces::findSpace(this->spaceID());
 	this->uninstallCoordinateNodes(currspace->pCoordinateSystem());
 
 	// 此时不会扰动ranglist
@@ -3846,7 +4473,7 @@ void Entity::teleportLocal(PyObject_ptr nearbyMBRef, Position3D& pos, Direction3
 		// 通知位置强制改变
 		Network::Bundle* pSendBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
 		NETWORK_ENTITY_MESSAGE_FORWARD_CLIENT_BEGIN(id(), (*pSendBundle));
-
+		
 		ENTITY_MESSAGE_FORWARD_CLIENT_BEGIN(pSendBundle, ClientInterface::onSetEntityPosAndDir, setEntityPosAndDir);
 		(*pSendBundle) << id();
 		(*pSendBundle) << pos.x << pos.y << pos.z;
@@ -3858,7 +4485,7 @@ void Entity::teleportLocal(PyObject_ptr nearbyMBRef, Position3D& pos, Direction3
 
 	currspace->addEntityToNode(this);
 
-	std::list<ENTITY_ID>::iterator witer = witnesses_.begin();
+	WITNESS_IDS::iterator witer = witnesses_.begin();
 	for (; witer != witnesses_.end(); ++witer)
 	{
 		Entity* pEntity = Cellapp::getSingleton().findEntity((*witer));
@@ -3881,7 +4508,7 @@ void Entity::teleportLocal(PyObject_ptr nearbyMBRef, Position3D& pos, Direction3
 		// 通知位置强制改变
 		Network::Bundle* pSendBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
 		NETWORK_ENTITY_MESSAGE_FORWARD_CLIENT_BEGIN(pEntity->id(), (*pSendBundle));
-
+		
 		ENTITY_MESSAGE_FORWARD_CLIENT_BEGIN(pSendBundle, ClientInterface::onSetEntityPosAndDir, setEntityPosAndDir);
 		(*pSendBundle) << id();
 		(*pSendBundle) << pos.x << pos.y << pos.z;
@@ -3895,8 +4522,32 @@ void Entity::teleportLocal(PyObject_ptr nearbyMBRef, Position3D& pos, Direction3
 }
 
 //-------------------------------------------------------------------------------------
+bool Entity::finishRecoveryActivation()
+{
+	activatingRecovery_ = hasDeferredRecoveryTeleport();
+	return activatingRecovery_;
+}
+
+void Entity::resumeRecoveryTeleport()
+{
+	activatingRecovery_ = false;
+	auto pending = std::move(deferredRecoveryTeleport_);
+	const auto* space = Spaces::findSpace(spaceID());
+	if (pending && !isDestroyed() && isReal() && space && space->isGood())
+		executeTeleport(pending->nearby.get(), pending->pos, pending->dir);
+	else if (pending && !isDestroyed() && isReal())
+		onTeleportFailure();
+}
+
 void Entity::teleport(PyObject_ptr nearbyMBRef, Position3D& pos, Direction3D& dir)
 {
+	// 当前目标仍在等 BaseApp 确认，不能先行离开本次交接的 Space。
+	if (isCellHandoffTarget() || (Cellapp::getSingleton().spacePartitioningEnabled() &&
+		hasFlags(ENTITY_FLAGS_TELEPORT_START)))
+	{
+		onTeleportFailure();
+		return;
+	}
 	/*
 		1: 任何形式的teleport都被认为是瞬间移动的（可突破空间限制进入到任何空间）， 哪怕是在当前位置只移动了0.1米, 这就造成如果当前entity
 			刚好在某个trap中， teleport向前移动0.1米但是没有出trap， 因为这是瞬间移动的特性我们目前认为
@@ -3904,204 +4555,202 @@ void Entity::teleport(PyObject_ptr nearbyMBRef, Position3D& pos, Direction3D& di
 
 		2: 如果是当前space上跳转则立即进行移动操作
 
-		3: 如果是跳转到其他space上, 但是那个space也在当前cellapp上的情况时， 立即执行跳转操作(因为不需要进行任何其他关系的维护， 直接切换就好了)。
-
+		3: 同 CellApp 跨 Space 时，有 Base 的分区模式实体等待快照校验后再换图；其他实体直接切换。
+		
 		4: 如果要跳转的目标space在另一个cellapp上：
 			4.1: 当前entity没有base部分， 不考虑维护base部分的关系， 但是还是要考虑意外情况导致跳转失败， 那么此时应该返回跳转失败回调并且继续
 			正常存在于当前space上。
-
+		
 			4.2: 当前entity有base部分， 那么我们需要改变base所映射的cell部分(并且在未正式切换关系时baseapp上所有送达cell的消息都应该不被丢失)， 为了安全我们需要做一些工作
 	*/
 
-	Py_INCREF(this);
-
-	// 传送前回调，脚本层可以返回False来拒绝传送
+	EntityPtr held(this);
+	// 前置回调是同步决策点，必须在任何本地移动或跨进程迁移状态变更之前执行一次。
 	if (!onTeleport())
 	{
-		onTeleportFailure();
-		Py_DECREF(this);
+		// 回调可能已经销毁实体；此时不得再次进入失败回调访问已销毁的脚本状态。
+		if (!isDestroyed())
+			onTeleportFailure();
+
 		return;
 	}
 
-	// 如果为None则是entity自己想在本space上跳转到某位置
-	if(nearbyMBRef == Py_None)
+	executeTeleport(nearbyMBRef, pos, dir);
+}
+
+void Entity::executeTeleport(PyObject* nearbyMBRef, Position3D& pos, Direction3D& dir)
+{
+	if (nearbyMBRef == Py_None)
 	{
-		// 直接执行操作
 		teleportLocal(nearbyMBRef, pos, dir);
+		return;
 	}
+
+	Entity* nearby = nullptr;
+	EntityCall* mailbox = nullptr;
+	if (PyObject_TypeCheck(nearbyMBRef, Entity::getScriptType()))
+		nearby = static_cast<Entity*>(nearbyMBRef);
+	else if (PyObject_TypeCheck(nearbyMBRef, EntityCall::getScriptType()))
+	{
+		mailbox = static_cast<EntityCall*>(nearbyMBRef);
+		nearby = Cellapp::getSingleton().findEntity(mailbox->id());
+	}
+	if (activatingRecovery_ && (nearby || mailbox) && (!nearby || nearby->spaceID() != spaceID()))
+	{
+		// Base 确认激活前仍持有原 Space 路由，换图必须等它解除等待。
+		if (!deferredRecoveryTeleport_)
+			deferredRecoveryTeleport_ = std::make_unique<RecoveryTeleport>(RecoveryTeleport{PyObjectPtr(nearbyMBRef), pos, dir});
+		else
+			onTeleportFailure();
+		return;
+	}
+	if (nearby)
+		teleportRefEntity(nearby, pos, dir);
+	else if (mailbox)
+		teleportRefEntityCall(mailbox, pos, dir);
 	else
 	{
-		//EntityCall* mb = NULL;
-
-		// 如果是entity则一定是在本cellapp上， 可以直接进行操作
-		if(PyObject_TypeCheck(nearbyMBRef, Entity::getScriptType()))
-		{
-			teleportRefEntity(static_cast<Entity*>(nearbyMBRef), pos, dir);
-		}
-		else
-		{
-			// 如果是entityCall, 先检查本cell上是否能够通过这个entityCall的ID找到entity
-			// 如果能找到则也是在本cellapp上可直接进行操作
-			if(PyObject_TypeCheck(nearbyMBRef, EntityCall::getScriptType()))
-			{
-				EntityCall* mb = static_cast<EntityCall*>(nearbyMBRef);
-				Entity* entity = Cellapp::getSingleton().findEntity(mb->id());
-
-				if(entity)
-				{
-					teleportRefEntity(entity, pos, dir);
-				}
-				else
-				{
-					teleportRefEntityCall(mb, pos, dir);
-				}
-			}
-			else
-			{
-				// 如果不是entity， 也不是entityCall同时也不是None? 那肯定是输入错误
-				PyErr_Format(PyExc_Exception, "%s::teleport: %d, nearbyRef error!\n", scriptName(), id());
-				PyErr_PrintEx(0);
-
-				onTeleportFailure();
-			}
-		}
+		PyErr_Format(PyExc_Exception, "%s::teleport: %d, nearbyRef error!\n", scriptName(), id());
+		PyErr_PrintEx(0);
+		onTeleportFailure();
 	}
-
-	Py_DECREF(this);
 }
 
 //-------------------------------------------------------------------------------------
 bool Entity::onTeleport()
 {
-	// 在所有检测通过后，真正开始传送前调用。
-	// base.teleport和cell.teleport都会触发此回调。
-	// 脚本层可以返回False来拒绝传送，默认为True（允许传送）。
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
+	const uint64 callbackStart = scriptStageStartStamps();
 
-	bool result = true;
+	bool allowed = true;
+
+	// 此回调必须同步返回拒绝结果，不能进入普通回调缓冲或异步协程提交路径。
+	Py_INCREF(this);
 
 	PyObject* pyCallable = PyObject_GetAttrString(this, const_cast<char*>("onTeleport"));
-
 	if (pyCallable)
 	{
-		Py_INCREF(this);
 		PyObject* pyResult = PyObject_CallObject(pyCallable, NULL);
 		Py_DECREF(pyCallable);
 
 		if (pyResult)
 		{
-			if (PyBool_Check(pyResult))
-				result = (pyResult == Py_True);
-			else
-				Py_DECREF(pyResult);
+			// 仅显式 False 拒绝传送；None 和其他返回值保持旧脚本的默认允许行为。
+			allowed = !PyBool_Check(pyResult) || pyResult == Py_True;
+			Py_DECREF(pyResult);
 		}
 		else
 		{
 			PyErr_PrintEx(0);
 		}
-
-		Py_DECREF(this);
 	}
 	else
 	{
 		PyErr_Clear();
 	}
 
-	// 通知组件，任一组件返回False则拒绝传送
-	if (result)
+	// owner 回调可能销毁实体，销毁后不得继续解析组件对象。
+	if (isDestroyed())
+		allowed = false;
+
+	if (allowed)
 	{
-		ScriptDefModule::COMPONENTDESCRIPTION_MAP& componentDescrs =
-			pScriptModule_->getComponentDescrs();
-
-		ScriptDefModule::COMPONENTDESCRIPTION_MAP::iterator comps_iter =
-			componentDescrs.begin();
-
-		for (; comps_iter != componentDescrs.end(); ++comps_iter)
+		ScriptDefModule::COMPONENTDESCRIPTION_MAP& componentDescrs = pScriptModule_->getComponentDescrs();
+		for (ScriptDefModule::COMPONENTDESCRIPTION_MAP::iterator iter = componentDescrs.begin();
+			iter != componentDescrs.end(); ++iter)
 		{
-			if (!comps_iter->second->hasCell())
+			if (!iter->second->hasCell())
 				continue;
 
-			PyObject* pyCompObj =
-				PyObject_GetAttrString(this, comps_iter->first.c_str());
-
-			if (!pyCompObj)
+			PyObject* pyComponent = PyObject_GetAttrString(this, iter->first.c_str());
+			if (!pyComponent)
 			{
 				SCRIPT_ERROR_CHECK();
 				continue;
 			}
 
-			PyObject* pyCompCallable =
-				PyObject_GetAttrString(pyCompObj, const_cast<char*>("onTeleport"));
-
-			if (!pyCompCallable)
+			PyObject* pyComponentCallable = PyObject_GetAttrString(
+				pyComponent, const_cast<char*>("onTeleport"));
+			if (!pyComponentCallable)
 			{
 				PyErr_Clear();
-				Py_DECREF(pyCompObj);
+				Py_DECREF(pyComponent);
 				continue;
 			}
 
-			PyObject* pyCompResult =
-				PyObject_CallObject(pyCompCallable, NULL);
+			PyObject* pyComponentResult = PyObject_CallObject(pyComponentCallable, NULL);
+			Py_DECREF(pyComponentCallable);
+			Py_DECREF(pyComponent);
 
-			Py_DECREF(pyCompCallable);
-
-			if (pyCompResult)
+			if (pyComponentResult)
 			{
-				if (PyBool_Check(pyCompResult))
-				{
-					if (pyCompResult != Py_True)
-					{
-						Py_DECREF(pyCompResult);
-						Py_DECREF(pyCompObj);
-						result = false;
-						break;
-					}
-				}
-				Py_DECREF(pyCompResult);
+				allowed = !PyBool_Check(pyComponentResult) || pyComponentResult == Py_True;
+				Py_DECREF(pyComponentResult);
 			}
 			else
 			{
 				PyErr_PrintEx(0);
 			}
 
-			Py_DECREF(pyCompObj);
+			// 任一组件拒绝或销毁实体都立即停止，避免产生部分决策或访问失效组件。
+			if (!allowed || isDestroyed())
+			{
+				allowed = false;
+				break;
+			}
 		}
 	}
 
-	return result;
+	Py_DECREF(this);
+	scriptStageMetrics().record(SCRIPT_STAGE_MIGRATION_CALLBACK,
+		scriptStageDurationNanos(callbackStart), true, "onTeleport");
+	return allowed;
 }
 
 //-------------------------------------------------------------------------------------
 void Entity::onTeleportFailure()
 {
-	ERROR_MSG(fmt::format("{}::onTeleportFailure(): entityID={}\n",
+	const uint64 callbackStart = scriptStageStartStamps();
+	// 失败回调本身是正常控制流；各拒绝点负责记录可操作的具体原因，避免重复 ERROR 放大日志和质量指标。
+	DEBUG_MSG(fmt::format("{}::onTeleportFailure(): entityID={}\n",
 		this->scriptName(), id()));
 
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 
 	bufferOrExeCallback(const_cast<char*>("onTeleportFailure"), NULL);
+	scriptStageMetrics().record(SCRIPT_STAGE_MIGRATION_CALLBACK,
+		scriptStageDurationNanos(callbackStart), true, "onTeleportFailure");
 }
 
 //-------------------------------------------------------------------------------------
-void Entity::onTeleportSuccess(PyObject* nearbyEntity, SPACE_ID lastSpaceID)
+void Entity::onTeleportSuccess(PyObject* nearbyEntity, SPACE_ID lastSpaceID, bool notifyBase)
 {
+	const uint64 callbackStart = scriptStageStartStamps();
+	const uint64 callbackSetupStart = scriptStageStartStamps();
+	const uint64 baseNotifyStart = scriptStageStartStamps();
 	EntityCall* mb = this->baseEntityCall();
-	if(mb)
+	if(mb && notifyBase)
 	{
 		_sendBaseTeleportResult(this->id(), mb->componentID(), this->spaceID(), lastSpaceID, true);
 	}
+	scriptStageMetrics().record(SCRIPT_STAGE_MIGRATION_BASE_NOTIFY,
+		scriptStageDurationNanos(baseNotifyStart), true, "onTeleportSuccess");
 
 	// 如果身上有trap等触发器还得重新添加进去
-	restoreProximitys();
+	restoreProximitys(true);
+	scriptStageMetrics().record(SCRIPT_STAGE_MIGRATION_CALLBACK_SETUP,
+		scriptStageDurationNanos(callbackSetupStart), true, "onTeleportSuccess");
 
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 
 	bufferOrExeCallback(const_cast<char*>("onTeleportSuccess"),
-		Py_BuildValue(const_cast<char*>("(O)"), nearbyEntity));
+		Py_BuildValue(const_cast<char*>("(O)"), nearbyEntity), true, true);
+	scriptStageMetrics().record(SCRIPT_STAGE_MIGRATION_CALLBACK,
+		scriptStageDurationNanos(callbackStart), true, "onTeleportSuccess");
 }
 
 //-------------------------------------------------------------------------------------
-void Entity::onEnterSpace(SpaceMemory* pSpace)
+void Entity::onEnterSpace(Space* pSpace)
 {
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 
@@ -4109,7 +4758,7 @@ void Entity::onEnterSpace(SpaceMemory* pSpace)
 }
 
 //-------------------------------------------------------------------------------------
-void Entity::onLeaveSpace(SpaceMemory* pSpace)
+void Entity::onLeaveSpace(Space* pSpace)
 {
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 
@@ -4121,7 +4770,7 @@ void Entity::onEnteredCell()
 {
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 
-	bufferOrExeCallback(const_cast<char*>("onEnteredCell"), NULL);
+	bufferOrExeCallback("onEnteredCell", NULL, true, false, true);
 }
 
 //-------------------------------------------------------------------------------------
@@ -4167,25 +4816,52 @@ bool Entity::_reload(bool fullReload)
 //-------------------------------------------------------------------------------------
 void Entity::onUpdateGhostPropertys(KBEngine::MemoryStream& s)
 {
-	ENTITY_PROPERTY_UID utype;
-	s >> utype;
+	ENTITY_PROPERTY_UID componentPropertyUID = 0;
+	ENTITY_PROPERTY_UID propertyUID = 0;
+	s >> componentPropertyUID >> propertyUID;
 
-	PropertyDescription* pPropertyDescription = pScriptModule()->findCellPropertyDescription(utype);
+	// Ghost 更新与客户端 2.8 更新统一采用父/子属性 ID；父 ID 为零时直接更新实体属性。
+	EntityDef::context().currComponentType = g_componentType;
+	PropertyDescription* pPropertyDescription = NULL;
+	PyObject* setToObj = this;
+
+	if(componentPropertyUID == 0)
+	{
+		pPropertyDescription = pScriptModule()->findCellPropertyDescription(propertyUID);
+	}
+	else
+	{
+		PropertyDescription* pComponentPropertyDescription =
+			pScriptModule()->findCellPropertyDescription(componentPropertyUID);
+
+		if(pComponentPropertyDescription &&
+			pComponentPropertyDescription->getDataType()->type() == DATA_TYPE_ENTITY_COMPONENT)
+		{
+			setToObj = PyObject_GetAttrString(this, pComponentPropertyDescription->getName());
+			if(setToObj && PyObject_TypeCheck(setToObj, EntityComponent::getScriptType()))
+				pPropertyDescription = static_cast<EntityComponent*>(setToObj)->getProperty(propertyUID);
+		}
+	}
+
 	if(pPropertyDescription == NULL)
 	{
-		ERROR_MSG(fmt::format("{}::onUpdateGhostPropertys: not found propertyID({}), entityID({})\n",
-			scriptName(), utype, id()));
+		Py_XDECREF(setToObj == static_cast<PyObject*>(this) ? NULL : setToObj);
+		ERROR_MSG(fmt::format("{}::onUpdateGhostPropertys: property not found, parent={}, child={}, entityID={}\n",
+			scriptName(), componentPropertyUID, propertyUID, id()));
 
 		s.done();
 		return;
 	}
 
-	DEBUG_MSG(fmt::format("{}::onUpdateGhostPropertys: property({}), entityID({})\n",
-		scriptName(), pPropertyDescription->getName(), id()));
+	DEBUG_MSG(fmt::format("{}::onUpdateGhostPropertys: property({}), parent={}, entityID({})\n",
+		scriptName(), pPropertyDescription->getName(), componentPropertyUID, id()));
 
 	PyObject* pyVal = pPropertyDescription->createFromStream(&s);
 	if(pyVal == NULL)
 	{
+		if(setToObj != static_cast<PyObject*>(this))
+			Py_DECREF(setToObj);
+
 		ERROR_MSG(fmt::format("{}::onUpdateGhostPropertys: entityID={}, create({}) error!\n",
 			scriptName(), id(), pPropertyDescription->getName()));
 
@@ -4193,60 +4869,213 @@ void Entity::onUpdateGhostPropertys(KBEngine::MemoryStream& s)
 		return;
 	}
 
-	PyObject_SetAttrString(static_cast<PyObject*>(this),
+	PyObject_SetAttrString(setToObj,
 				pPropertyDescription->getName(), pyVal);
 
 	Py_DECREF(pyVal);
+	if(setToObj != static_cast<PyObject*>(this))
+		Py_DECREF(setToObj);
+}
+
+//-------------------------------------------------------------------------------------
+bool Entity::writeBoundaryGhostProperties(MemoryStream& stream, size_t limit)
+{
+	const auto previousContext = EntityDef::context();
+	EntityDef::context().currComponentType = CELLAPP_TYPE;
+	EntityDef::context().currEntityID = id();
+
+	bool valid = true;
+	auto write = [&](PyObject* object, ENTITY_PROPERTY_UID parent, PropertyDescription& property)
+	{
+		if ((property.getFlags() & ENTITY_BROADCAST_CELL_FLAGS) == 0)
+			return true;
+		PyObject* value = PyObject_GetAttrString(object, property.getName());
+		if (!value)
+			return false;
+		PyObjectPtr retained(value, PyObjectPtr::STEAL_REF);
+		stream << parent << property.getUType();
+		property.addToStream(&stream, value);
+		return stream.length() <= limit && !PyErr_Occurred();
+	};
+
+	try
+	{
+		for (const auto& item : pScriptModule()->getCellPropertyDescriptions())
+		{
+			auto& property = *item.second;
+			if (property.getDataType()->type() == DATA_TYPE_ENTITY_COMPONENT)
+			{
+				PyObject* value = PyObject_GetAttrString(this, property.getName());
+				PyObjectPtr retained(value, PyObjectPtr::STEAL_REF);
+				if (!value || !PyObject_TypeCheck(value, EntityComponent::getScriptType()))
+				{
+					valid = false;
+					break;
+				}
+				auto* component = static_cast<EntityComponent*>(value);
+				for (const auto& child : component->pComponentScriptDefModuleDescrs()->getCellPropertyDescriptions())
+				{
+					if (!write(component, property.getUType(), *child.second))
+					{
+						valid = false;
+						break;
+					}
+				}
+			}
+			else
+				valid = write(this, 0, property);
+			if (!valid)
+				break;
+		}
+	}
+	catch (const MemoryStreamWriteOverflow&)
+	{
+		valid = false;
+	}
+
+	EntityDef::context() = previousContext;
+	if (PyErr_Occurred())
+	{
+		SCRIPT_ERROR_CHECK();
+		return false;
+	}
+	return valid;
+}
+
+//-------------------------------------------------------------------------------------
+bool Entity::initBoundaryGhostProperties(MemoryStream& stream)
+{
+	const auto previousContext = EntityDef::context();
+	EntityDef::context().currComponentType = CELLAPP_TYPE;
+	EntityDef::context().currEntityID = id();
+	initProperty();
+	EntityDef::context() = previousContext;
+	while (stream.length() > 0)
+		if (!applyBoundaryGhostProperty(stream, false))
+			return false;
+	removeFlags(ENTITY_FLAGS_INITING);
+	return true;
+}
+
+//-------------------------------------------------------------------------------------
+bool Entity::applyBoundaryGhostProperty(MemoryStream& stream, bool notify)
+{
+	ENTITY_PROPERTY_UID parent = 0, uid = 0;
+	BoundedStreamReader header(stream);
+	if (!header.read(parent) || !header.read(uid))
+		return false;
+	stream.rpos(stream.rpos() + sizeof(parent) + sizeof(uid));
+
+	PyObject* object = this;
+	PyObjectPtr retained;
+	EntityComponent* component = NULL;
+	PropertyDescription* property = NULL;
+	if (parent == 0)
+		property = pScriptModule()->findCellPropertyDescription(uid);
+	else
+	{
+		const auto* definition = pScriptModule()->findCellPropertyDescription(parent);
+		if (!definition || definition->getDataType()->type() != DATA_TYPE_ENTITY_COMPONENT)
+			return false;
+		PyObject* value = PyObject_GetAttrString(this, definition->getName());
+		retained = PyObjectPtr(value, PyObjectPtr::STEAL_REF);
+		if (!value || !PyObject_TypeCheck(value, EntityComponent::getScriptType()))
+		{
+			PyErr_Clear();
+			return false;
+		}
+		object = value;
+		component = static_cast<EntityComponent*>(object);
+		property = component->getProperty(uid);
+	}
+
+	if (!property || !(property->getFlags() & ENTITY_BROADCAST_CELL_FLAGS) ||
+		property->getDataType()->type() == DATA_TYPE_ENTITY_COMPONENT)
+		return false;
+
+	const auto previousContext = EntityDef::context();
+	EntityDef::context().currComponentType = CELLAPP_TYPE;
+	EntityDef::context().currEntityID = id();
+	bool applied = false;
+	addFlags(ENTITY_FLAGS_APPLYING_GHOST_PROPERTY);
+	try
+	{
+		PyObject* value = property->createFromStream(&stream);
+		PyObjectPtr retainedValue(value, PyObjectPtr::STEAL_REF);
+		if (value && (!notify || stream.length() == 0) &&
+			PyObject_SetAttrString(object, property->getName(), value) == 0)
+		{
+			applied = true;
+			if (notify)
+				onDefDataChangedImpl(component, property, value, true);
+		}
+	}
+	catch (const MemoryStreamException&)
+	{
+		applied = false;
+	}
+	removeFlags(ENTITY_FLAGS_APPLYING_GHOST_PROPERTY);
+	EntityDef::context() = previousContext;
+	SCRIPT_ERROR_CHECK();
+	return applied;
 }
 
 //-------------------------------------------------------------------------------------
 void Entity::onRemoteRealMethodCall(KBEngine::MemoryStream& s)
 {
+	ScriptStageMetrics& stageMetrics = scriptStageMetrics();
+	const bool sampleStages = stageMetrics.beginRpcCall();
+	const uint64 lookupStart = sampleStages ? timestamp() : 0;
+
 	ENTITY_PROPERTY_UID componentPropertyUID = 0;
 	s >> componentPropertyUID;
 
 	ENTITY_METHOD_UID utype = 0;
 	s >> utype;
 
-	ScriptDefModule* pCurrScriptModule = pScriptModule();
-
+	ScriptDefModule* pCallScriptModule = pScriptModule();
 	PropertyDescription* pComponentPropertyDescription = NULL;
 	if (componentPropertyUID > 0)
 	{
-		pComponentPropertyDescription = pCurrScriptModule->findCellPropertyDescription(componentPropertyUID);
+		pComponentPropertyDescription = pCallScriptModule->findCellPropertyDescription(componentPropertyUID);
+		if (pComponentPropertyDescription == NULL ||
+			pComponentPropertyDescription->getDataType()->type() != DATA_TYPE_ENTITY_COMPONENT)
+		{
+			ERROR_MSG(fmt::format("{}::onRemoteRealMethodCall: can't find EntityComponent({}), methodUID={}, entityID={}.\n",
+				scriptName(), componentPropertyUID, utype, id()));
+			s.done();
+			return;
+		}
+
+		pCallScriptModule = static_cast<EntityComponentType*>(
+			pComponentPropertyDescription->getDataType())->pScriptDefModule();
 	}
 
-	if (pComponentPropertyDescription)
-	{
-		DataType* pDataType = pComponentPropertyDescription->getDataType();
-		KBE_ASSERT(pDataType->type() == DATA_TYPE_ENTITY_COMPONENT);
-
-		pCurrScriptModule = static_cast<EntityComponentType*>(pDataType)->pScriptDefModule();
-	}
-
-	MethodDescription* pMethodDescription = pCurrScriptModule->findCellMethodDescription(utype);
+	MethodDescription* pMethodDescription = pCallScriptModule->findCellMethodDescription(utype);
 	if(pMethodDescription == NULL)
 	{
-		ERROR_MSG(fmt::format("{}::onRemoteRealMethodCall: not found {} method({}), entityID({})\n",
-			scriptName(), (pComponentPropertyDescription ? (std::string("component[") +
-				std::string(pCurrScriptModule->getName()) + "] ") : ""), utype, id()));
+		ERROR_MSG(fmt::format("{}::onRemoteRealMethodCall: can't find {}method({}), entityID({}).\n",
+			scriptName(), pComponentPropertyDescription ? "component " : "", utype, id()));
 
 		s.done();
 		return;
 	}
 
-	onRemoteMethodCall_(pComponentPropertyDescription, pMethodDescription, id(), s);
+	const uint64 lookupNanos = sampleStages ? scriptStageDurationNanos(lookupStart) : 0;
+	onRemoteMethodCall_(pComponentPropertyDescription, pMethodDescription, id(), s,
+		sampleStages, lookupNanos);
 }
 
 //-------------------------------------------------------------------------------------
 void Entity::onUpdateGhostVolatileData(KBEngine::MemoryStream& s)
 {
-	DEBUG_MSG(fmt::format("{}::onUpdateGhostVolatileData: entityID({})\n",
+	DEBUG_MSG(fmt::format("{}::onUpdateGhostVolatileData: entityID({})\n", 
 		scriptName(), id()));
 }
 
 //-------------------------------------------------------------------------------------
-void Entity::changeToGhost(COMPONENT_ID realCell, KBEngine::MemoryStream& s)
+void Entity::changeToGhost(COMPONENT_ID realCell, KBEngine::MemoryStream& s, uint64 epoch, bool handoff,
+	size_t snapshotLimit)
 {
 	// 一个entity要转变为ghost
 	// 首先需要设置自身的realCell
@@ -4254,25 +5083,51 @@ void Entity::changeToGhost(COMPONENT_ID realCell, KBEngine::MemoryStream& s)
 	// 序列化controller并停止所有的controller(timer, navigate, trap,...)
 	// 卸载witness， 并且序列化
 	KBE_ASSERT(isReal() == true && "Entity::changeToGhost(): not is real.\n");
-	KBE_ASSERT(realCell_ != g_componentID);
+	KBE_ASSERT(realCell > 0 && realCell != g_componentID);
+
+	const uint64 latestEpoch = std::max(routingEpoch_, cellHandoffEpoch_);
+	const uint64 nextEpoch = epoch ? epoch :
+		(latestEpoch == std::numeric_limits<uint64>::max() ? 1 : latestEpoch + 1);
+	// 快照完整后再停止源实体；写入失败不能改变路由或取消控制器。
+	addToStream(s, nextEpoch, handoff);
+	if (s.wpos() >= snapshotLimit)
+		throw MemoryStreamWriteOverflow(0, s.wpos(), snapshotLimit);
+
+	handoffSource_ = handoff;
+	if (handoff)
+		realCell_ = realCell;
+	// 交接提交前保留旧副本，回滚时还能继续使用；提交时源端再通知它们转向新 Real。
+	if (!handoff && Cellapp::getSingleton().spacePartitioningEnabled())
+	{
+		auto* space = Spaces::findSpace(spaceID());
+		if (space && space->hasManagedCell())
+			space->boundaryGhosts().remove(*space, *this);
+	}
 
 	realCell_ = realCell;
 	ghostCell_ = 0;
-
+	migrationRelayCell_ = 0;
+	routingEpoch_ = nextEpoch;
+	
 	GhostManager* gm = Cellapp::getSingleton().pGhostManager();
 	if(gm)
 	{
 		gm->addRoute(id(), realCell_);
 	}
 
-	DEBUG_MSG(fmt::format("{}::changeToGhost(): {}, realCell={}, spaceID={}, position=({},{},{}).\n",
+	DEBUG_MSG(fmt::format("{}::changeToGhost(): {}, realCell={}, spaceID={}, position=({},{},{}).\n", 
 		scriptName(), id(), realCell_, spaceID_, position().x, position().y, position().z));
-
-	// 必须放在前面
-	addToStream(s);
+	
+	migrationSource_ = true;
+	stopMove();
 
 	//witnesses_.clear();
 	//witnesses_count_ = 0;
+
+	if (handoff)
+	{
+		EntityEvents::clear(this);
+	}
 
 	if(pControllers_)
 	{
@@ -4286,32 +5141,102 @@ void Entity::changeToGhost(COMPONENT_ID realCell, KBEngine::MemoryStream& s)
 		Witness::reclaimPoolObject(pWitness_);
 		pWitness_ = NULL;
 	}
+	serverView_.reset();
 
 	scriptTimers_.cancelAll();
 	pyCallbackMgr_.finalise();
 }
 
 //-------------------------------------------------------------------------------------
-void Entity::changeToReal(COMPONENT_ID ghostCell, KBEngine::MemoryStream& s)
+void Entity::retainCellHandoffGhost()
 {
-	// 一个entity要转变为real
-	// 首先需要设置自身的ghostCell
-	// 将所有def数据添加进流
-	// 反序列化controller并恢复所有的controller(timer, navigate, trap,...)
-	// 反序列化安装witness
+	KBE_ASSERT(isCellHandoffSource() && isMigrationSource() && !isReal());
+
+	// 已提交的源副本不能回退成 Real，也不能持有 Base/客户端调用权限或阻塞 Space 退役。
+	setBoundaryGhost(realCell());
+	// 下次在本 Cell 晋升是新的脚本进入周期，旧 Real 的退场定时器不再拥有这个 ID。
+	witnessedCallbackActive_ = false;
+	if (auto* timeout = Cellapp::getSingleton().pWitnessedTimeoutHandler())
+		timeout->delWitnessed(this);
+	boundaryGhostSnapshot(0);
+	migrationSource_ = false;
+	handoffSource_ = false;
+	removeFlags(ENTITY_FLAGS_TELEPORT_START);
+	S_RELEASE(controlledBy_);
+	S_RELEASE(clientEntityCall_);
+	S_RELEASE(baseEntityCall_);
+}
+
+//-------------------------------------------------------------------------------------
+void Entity::changeToReal(COMPONENT_ID ghostCell, KBEngine::MemoryStream& s, bool handoff)
+{
+	promoteGhost(ghostCell);
+	createFromStream(s, handoff);
+}
+
+void Entity::promoteGhost(COMPONENT_ID ghostCell)
+{
 	KBE_ASSERT(isReal() == false && "Entity::changeToReal(): not is ghost.\n");
 
 	ghostCell_ = ghostCell;
 	realCell_ = 0;
+	migrationRelayCell_ = 0;
+	migrationSource_ = false;
+	handoffSource_ = false;
 
 	DEBUG_MSG(fmt::format("{}::changeToReal(): {}, ghostCell={}, spaceID={}, position=({},{},{}).\n",
 		scriptName(), id(), ghostCell_, spaceID_, position().x, position().y, position().z));
-
-	createFromStream(s);
 }
 
 //-------------------------------------------------------------------------------------
-void Entity::addToStream(KBEngine::MemoryStream& s)
+void Entity::beginCellHandoffTarget(COMPONENT_ID source, std::unique_ptr<CellHandoff::CopyReservation> copies)
+{
+	handoffCopies_ = std::move(copies);
+	handoffTarget_ = true;
+	destroyAfterCellHandoff_ = false;
+	migrationRelayCell(source);
+	addFlags(ENTITY_FLAGS_TELEPORT_START);
+}
+
+//-------------------------------------------------------------------------------------
+void Entity::completeCellHandoff()
+{
+	if (auto* space = Spaces::findSpace(spaceID()))
+		space->boundaryGhosts().prepareHandoffCopies(*space, *this, handoffCopies_->peers);
+	handoffTarget_ = false;
+	// 有待执行的销毁时，先执行进入回调，但禁止回调发起下一轮迁移。
+	if (!destroyAfterCellHandoff_)
+		removeFlags(ENTITY_FLAGS_TELEPORT_START);
+	onEnteredCell();
+}
+
+//-------------------------------------------------------------------------------------
+void Entity::finishCellHandoffEntry()
+{
+	handoffCopies_.reset();
+	if (destroyAfterCellHandoff_)
+	{
+		destroyAfterCellHandoff_ = false;
+		removeFlags(ENTITY_FLAGS_TELEPORT_START);
+		if (!isDestroyed())
+			destroyEntity();
+	}
+	// 快慢副本及本地 AOI 的变化合并到进入回调之后；销毁或已失去权威的实体无需激活。
+	else if (!isDestroyed() && isReal() && isWitnessed())
+		onFirstWitnessed();
+}
+
+//-------------------------------------------------------------------------------------
+uint64 Entity::reserveRoutingEpoch()
+{
+	const uint64 previous = std::max(routingEpoch_, cellHandoffEpoch_);
+	if (previous == std::numeric_limits<uint64>::max())
+		return 0;
+	return cellHandoffEpoch_ = previous + 1;
+}
+
+//-------------------------------------------------------------------------------------
+void Entity::addToStream(KBEngine::MemoryStream& s, uint64 epoch, bool handoff)
 {
 	COMPONENT_ID baseEntityCallComponentID = 0;
 	if(baseEntityCall_)
@@ -4321,9 +5246,9 @@ void Entity::addToStream(KBEngine::MemoryStream& s)
 
 	bool hasCustomVolatileinfo = (pCustomVolatileinfo_ != NULL);
 	ENTITY_ID controlledByID = (controlledBy_ != NULL ? controlledBy_->id() : 0);
-
-	s << pScriptModule_->getUType() << spaceID_ << isDestroyed_ <<
-		isOnGround_ << topSpeed_ << topSpeedY_ <<
+		
+	s << pScriptModule_->getUType() << epoch << spaceID_ << isDestroyed_ <<
+		isOnGround_ << topSpeed_ << topSpeedY_ << 
 		layer_ << baseEntityCallComponentID << hasCustomVolatileinfo << controlledByID;
 
 	s << persistentDigest_[0] << persistentDigest_[1] << persistentDigest_[2] << persistentDigest_[3] << persistentDigest_[4];
@@ -4332,25 +5257,441 @@ void Entity::addToStream(KBEngine::MemoryStream& s)
 		pCustomVolatileinfo_->addToStream(s);
 
 	addCellDataToStream(CELLAPP_TYPE, ENTITY_CELL_DATA_FLAGS, &s);
-
+	
 	addMovementHandlerToStream(s);
 	addControllersToStream(s);
-	addWitnessToStream(s);
+	addWitnessToStream(s, handoff);
 	addTimersToStream(s);
-	addEventsToStream(s);
+	EntityEvents::addToStream(this, s);
 
 	pyCallbackMgr_.addToStream(s);
+
+	// 只有同 Space 交接继承碰撞体；显式跨 Space 传送不迁移旧地图的注册配置。
+	const bool serverView = !pWitness_ && pendingViewRadiusSet_;
+	const bool collider = handoff && navigationCollider_.mode != NavigationCollider::None;
+	const uint8 aoiFlags = (aoiFilterOverride_ ? 1 : 0) | (serverView ? 2 : 0) | (collider ? 4 : 0);
+	if (aoiFlags)
+	{
+		s << aoiFlags;
+		if (aoiFilterOverride_)
+		{
+			s << aoiFilterOverride_->all() << static_cast<uint16>(aoiFilterOverride_->types().size());
+			for (auto type : aoiFilterOverride_->types())
+				s << type;
+		}
+		if (serverView)
+			s << pendingViewRadius_ << pendingViewHysteresisArea_;
+		if (collider)
+			navigationCollider_.write(s);
+	}
+}
+
+namespace
+{
+struct SavedAOIState
+{
+	std::optional<AOIFilter> filter;
+	std::optional<std::pair<float, float>> view;
+	NavigationCollider collider;
+};
+
+bool readCellExtensions(MemoryStream& s, SavedAOIState& state, bool handoff)
+{
+	if (!s.length())
+		return true;
+
+	uint8 flags;
+	s >> flags;
+	if (!flags || (flags & ~(handoff ? 7 : 3)))
+		return false;
+	if (flags & 1)
+	{
+		uint8 all;
+		uint16 count;
+		s >> all >> count;
+		if (all > 1 || (all && count) || count > s.length() / sizeof(ENTITY_SCRIPT_UID))
+			return false;
+		AOIFilter::Types types;
+		types.reserve(count);
+		for (uint16 i = 0; i < count; ++i)
+		{
+			ENTITY_SCRIPT_UID type;
+			s >> type;
+			auto* module = EntityDef::findScriptModule(type);
+			if (!module || module->isComponentModule())
+				return false;
+			types.push_back(type);
+		}
+		if (all)
+			state.filter.emplace();
+		else
+			state.filter.emplace(std::move(types));
+	}
+	if (flags & 2)
+	{
+		float radius, hysteresis;
+		s >> radius >> hysteresis;
+		if (radius < 0.f || hysteresis < 0.f || !std::isfinite(radius + hysteresis) ||
+			(Cellapp::getSingleton().spacePartitioningEnabled() &&
+				radius + hysteresis > g_kbeSrvConfig.getCellApp().ghostDistance))
+			return false;
+		state.view.emplace(radius, hysteresis);
+	}
+	if ((flags & 4) && !state.collider.read(s))
+		return false;
+	return !s.length();
+}
+
+struct SavedCellScriptTimer
+{
+	ScriptID id;
+	uint32 time;
+	uint32 interval;
+	int32 userData;
+};
+
+SavedCellScriptTimer readCellScriptTimer(MemoryStream& s)
+{
+	SavedCellScriptTimer timer{};
+	s >> timer.id >> timer.time >> timer.interval >> timer.userData;
+	return timer;
+}
+
+void installCellScriptTimer(Entity& entity, ScriptTimers& timers, const SavedCellScriptTimer& saved)
+{
+	auto* handler = new EntityScriptTimerHandler(&entity);
+	auto handle = Cellapp::getSingleton().timers().add(saved.time, saved.interval,
+		handler, reinterpret_cast<void*>(static_cast<intptr_t>(saved.userData)));
+	timers.directAddTimer(saved.id, handle);
+}
+
+bool deferredHandoffProperty(DATATYPE type)
+{
+	switch (type)
+	{
+	case DATA_TYPE_FIXEDARRAY:
+	case DATA_TYPE_FIXEDDICT:
+	case DATA_TYPE_ENTITYCALL:
+	case DATA_TYPE_PYTHON:
+	case DATA_TYPE_PYDICT:
+	case DATA_TYPE_PYTUPLE:
+	case DATA_TYPE_PYLIST:
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool skipHandoffProperty(DataType& type, MemoryStream& s, unsigned depth = 0)
+{
+	if (depth == 64)
+		return false;
+	switch (type.type())
+	{
+	case DATA_TYPE_FIXEDARRAY:
+	{
+		const auto count = s.read<ArraySize>();
+		if (count > s.length())
+			return false;
+		auto& itemType = *static_cast<FixedArrayType&>(type).getDataType();
+		for (ArraySize i = 0; i < count; ++i)
+			if (!skipHandoffProperty(itemType, s, depth + 1))
+				return false;
+		return true;
+	}
+	case DATA_TYPE_FIXEDDICT:
+		for (const auto& field : static_cast<FixedDictType&>(type).getKeyTypes())
+			if (!skipHandoffProperty(*field.second->dataType, s, depth + 1))
+				return false;
+		return true;
+	case DATA_TYPE_ENTITYCALL:
+		s.read_skip(sizeof(ENTITY_ID) + sizeof(COMPONENT_ID) + sizeof(uint16) + sizeof(ENTITY_SCRIPT_UID));
+		return true;
+	case DATA_TYPE_BLOB:
+	case DATA_TYPE_UNICODE:
+	case DATA_TYPE_PYTHON:
+	case DATA_TYPE_PYDICT:
+	case DATA_TYPE_PYTUPLE:
+	case DATA_TYPE_PYLIST:
+		s.read_skip(s.read<ArraySize>());
+		return true;
+	case DATA_TYPE_STRING:
+	{
+		BoundedStreamReader reader(s);
+		if (!reader.skipString(s.length(), true))
+			return false;
+		s.read_skip(s.length() - reader.remaining());
+		return true;
+	}
+	case DATA_TYPE_DIGIT:
+	case DATA_TYPE_VECTOR2:
+	case DATA_TYPE_VECTOR3:
+	case DATA_TYPE_VECTOR4:
+		return bool(PyObjectPtr(type.createFromStream(&s), PyObjectPtr::STEAL_REF));
+	default:
+		return false;
+	}
+}
+}
+
+struct Entity::PreparedCellHandoff
+{
+	struct DeferredProperty
+	{
+		DataTypePtr type;
+		std::string name;
+		PyObject* destination;
+		size_t offset;
+		size_t end;
+	};
+
+	uint64 routeVersion;
+	COMPONENT_ID base;
+	ENTITY_ID controller;
+	bool onGround;
+	float topSpeed;
+	float topSpeedY;
+	int8 layer;
+	uint32 persistentDigest[5];
+	PyObjectPtr volatileInfo;
+	PyObjectPtr cellData;
+	std::vector<DeferredProperty> properties;
+	std::unique_ptr<Controllers> controllers;
+	KBEShared_ptr<MoveController> move;
+	KBEShared_ptr<TurnController> turn;
+	std::unique_ptr<MoveToPointHandler> moveHandler;
+	std::unique_ptr<RotatorHandler> turnHandler;
+	std::string moveArg;
+	std::string turnArg;
+	std::optional<Witness::HandoffView> view;
+	std::vector<SavedCellScriptTimer> timers;
+	EntityEvents::MigratedEvents events;
+	PY_CALLBACKMGR::SavedCallbacks callbacks;
+	SavedAOIState aoi;
+};
+
+std::shared_ptr<Entity::PreparedCellHandoff> Entity::prepareCellHandoff(MemoryStream& s)
+{
+	return readMigrationSnapshot(s, *pScriptModule(), id(), spaceID(), this);
+}
+
+bool Entity::validateTeleportSnapshot(MemoryStream& s, ScriptDefModule& module, ENTITY_ID id,
+	SPACE_ID origin, COMPONENT_ID base)
+{
+	const auto offset = s.rpos();
+	const auto previousContext = EntityDef::context();
+	std::shared_ptr<PreparedCellHandoff> prepared;
+	try
+	{
+		prepared = readMigrationSnapshot(s, module, id, origin, nullptr);
+	}
+	catch (const MemoryStreamException&)
+	{
+	}
+	s.rpos(offset);
+	EntityDef::context() = previousContext;
+	SCRIPT_ERROR_CHECK();
+	return prepared && prepared->base == base;
+}
+
+std::shared_ptr<Entity::PreparedCellHandoff> Entity::readMigrationSnapshot(MemoryStream& s,
+	ScriptDefModule& module, ENTITY_ID id, SPACE_ID origin, Entity* handoffTarget)
+{
+	auto prepared = std::make_shared<PreparedCellHandoff>();
+	ENTITY_SCRIPT_UID type;
+	SPACE_ID space;
+	bool destroyed, customVolatile, hasMove, hasTurn, hasControllers, hasWitness;
+	s >> type >> prepared->routeVersion >> space >> destroyed >> prepared->onGround >>
+		prepared->topSpeed >> prepared->topSpeedY >> prepared->layer >> prepared->base >>
+		customVolatile >> prepared->controller;
+	if (destroyed || space != origin || type != module.getUType() || !prepared->base)
+		return {};
+
+	for (auto& digest : prepared->persistentDigest)
+		s >> digest;
+	if (customVolatile)
+	{
+		auto* info = new VolatileInfo();
+		prepared->volatileInfo = PyObjectPtr(info, PyObjectPtr::STEAL_REF);
+		info->createFromStream(s);
+	}
+
+	const CellDataValueReader readValue = [&](PropertyDescription& property, MemoryStream& stream, PyObject* target)
+		-> PyObject*
+	{
+		const auto offset = stream.rpos();
+		const auto type = property.getDataType()->type();
+		if (deferredHandoffProperty(type))
+		{
+			// 自定义解码、实体引用和容器工厂可能依赖当前 Real。只校验字节边界，激活前不执行它们。
+			if (!skipHandoffProperty(*property.getDataType(), stream))
+				return nullptr;
+			prepared->properties.push_back({DataTypePtr(property.getDataType()), property.getName(), target,
+				offset, stream.rpos()});
+			Py_RETURN_NONE;
+		}
+		if (type == DATA_TYPE_BLOB || type == DATA_TYPE_UNICODE || type == DATA_TYPE_STRING)
+		{
+			if (!skipHandoffProperty(*property.getDataType(), stream))
+				return nullptr;
+			stream.rpos(offset);
+		}
+		return property.createFromStream(&stream);
+	};
+	prepared->cellData = PyObjectPtr(readCellDataFromStream(&s, module, id, true, &readValue), PyObjectPtr::STEAL_REF);
+	if (!prepared->cellData)
+		return {};
+
+	s >> hasMove;
+	if (hasMove)
+	{
+		prepared->move.reset(new MoveController(handoffTarget));
+		prepared->moveHandler = prepared->move->readHandler(s, &prepared->moveArg);
+		if (!prepared->move->id())
+			return {};
+	}
+	s >> hasTurn;
+	if (hasTurn)
+	{
+		prepared->turn.reset(new TurnController(handoffTarget));
+		prepared->turnHandler = prepared->turn->readHandler(s, &prepared->turnArg);
+		if (!prepared->turn->id() || (hasMove && prepared->turn->id() == prepared->move->id()))
+			return {};
+	}
+	s >> hasControllers;
+	if (hasMove || hasTurn || hasControllers)
+		prepared->controllers = std::make_unique<Controllers>(id);
+	if (hasMove)
+		prepared->controllers->add(prepared->move);
+	if (hasTurn)
+		prepared->controllers->add(prepared->turn);
+	if (hasControllers)
+		prepared->controllers->readFromStream(s, handoffTarget, true);
+
+	uint32 observers;
+	s >> observers;
+	// 同 Space 交接保留 Ghost 上的观察关系；显式传送快照仍会携带源端观察者编号。
+	if ((handoffTarget && observers) || observers > s.length() / sizeof(ENTITY_ID))
+		return {};
+	s.read_skip(observers * sizeof(ENTITY_ID));
+	s >> hasWitness;
+	if (hasWitness)
+	{
+		if (handoffTarget)
+			prepared->view = Witness::readHandoffView(s);
+		else
+		{
+			float radius, hysteresis;
+			uint16 aliases;
+			uint32 entries;
+			s >> radius >> hysteresis >> aliases >> entries;
+			// 显式换图重新建立客户端视野，同版本发送端不会迁移旧的视野别名。
+			if (aliases || entries)
+				return {};
+		}
+	}
+
+	uint32 timerCount;
+	s >> timerCount;
+	for (uint32 i = 0; i < timerCount; ++i)
+	{
+		const auto timer = readCellScriptTimer(s);
+		// 源端按定时器编号写入，重复编号会留下无法取消的已排队定时器。
+		if (!timer.id || (!prepared->timers.empty() && timer.id <= prepared->timers.back().id))
+			return {};
+		prepared->timers.push_back(timer);
+	}
+	if (!EntityEvents::readMigratedEvents(s, prepared->events))
+		return {};
+	if (s.length() < sizeof(CALLBACK_ID) + sizeof(uint32))
+		return {};
+	prepared->callbacks = PY_CALLBACKMGR::readCallbacks(s);
+	return readCellExtensions(s, prepared->aoi, handoffTarget != nullptr) ? prepared : nullptr;
+}
+
+bool Entity::activateCellHandoff(PreparedCellHandoff& prepared, MemoryStream& snapshot)
+{
+	promoteGhost(0);
+	routingEpoch_ = prepared.routeVersion;
+	isOnGround_ = prepared.onGround;
+	topSpeed_ = prepared.topSpeed;
+	topSpeedY_ = prepared.topSpeedY;
+	layer_ = prepared.layer;
+	applyNavigationCollider(prepared.aoi.collider);
+	aoiFilterOverride_ = prepared.aoi.filter ?
+		std::make_unique<AOIFilter>(std::move(*prepared.aoi.filter)) : nullptr;
+	pendingViewRadiusSet_ = prepared.aoi.view.has_value();
+	if (prepared.aoi.view)
+	{
+		pendingViewRadius_ = prepared.aoi.view->first;
+		pendingViewHysteresisArea_ = prepared.aoi.view->second;
+	}
+	std::copy_n(prepared.persistentDigest, 5, persistentDigest_);
+	if (prepared.volatileInfo)
+	{
+		S_RELEASE(pCustomVolatileinfo_);
+		pCustomVolatileinfo_ = static_cast<VolatileInfo*>(prepared.volatileInfo.get());
+		Py_INCREF(pCustomVolatileinfo_);
+	}
+	restoreSnapshotCalls(prepared.base, prepared.controller);
+
+	EntityDef::context().currComponentType = CELLAPP_TYPE;
+	EntityDef::context().currEntityID = id();
+	for (const auto& property : prepared.properties)
+	{
+		snapshot.rpos(property.offset);
+		PyObjectPtr value(property.type->createFromStream(&snapshot), PyObjectPtr::STEAL_REF);
+		if (!value || snapshot.rpos() != property.end ||
+			PyDict_SetItemString(property.destination, property.name.c_str(), value.get()) != 0)
+			return false;
+	}
+	createNamespace(prepared.cellData.get());
+	removeFlags(ENTITY_FLAGS_INITING);
+
+	if (prepared.move || prepared.turn)
+		stopMove();
+	if (prepared.controllers)
+	{
+		// 属性安装也可能通过脚本创建控制器；保留它们并恢复快照中的控制器编号。
+		if (pControllers_ && !pControllers_->objects().empty())
+			pControllers_->installPrepared(*prepared.controllers);
+		else
+		{
+			SAFE_RELEASE(pControllers_);
+			pControllers_ = prepared.controllers.release();
+		}
+	}
+	if (prepared.move)
+	{
+		prepared.moveHandler->restoreUserArg(prepared.moveArg);
+		prepared.move->activateHandler(std::move(prepared.moveHandler));
+		pMoveController_ = prepared.move;
+		prepared.move->bindHandlerController(pMoveController_);
+	}
+	if (prepared.turn)
+	{
+		prepared.turnHandler->restoreUserArg(prepared.turnArg);
+		pTurnController_ = prepared.turn;
+		prepared.turn->activateHandler(std::move(prepared.turnHandler), pTurnController_);
+	}
+	if (prepared.view)
+		createRestoredWitness()->restoreHandoffView(*prepared.view);
+	for (const auto& timer : prepared.timers)
+		installCellScriptTimer(*this, scriptTimers_, timer);
+	EntityEvents::installMigratedEvents(this, prepared.events);
+	pyCallbackMgr_.installCallbacks(prepared.callbacks);
+	return true;
 }
 
 //-------------------------------------------------------------------------------------
-void Entity::createFromStream(KBEngine::MemoryStream& s)
+void Entity::createFromStream(KBEngine::MemoryStream& s, bool handoff)
 {
 	ENTITY_SCRIPT_UID scriptUType;
 	COMPONENT_ID baseEntityCallComponentID;
 	bool hasCustomVolatileinfo;
 	ENTITY_ID controlledByID;
 
-	s >> scriptUType >> spaceID_ >> isDestroyed_ >> isOnGround_ >> topSpeed_ >>
+	s >> scriptUType >> routingEpoch_ >> spaceID_ >> isDestroyed_ >> isOnGround_ >> topSpeed_ >>
 		topSpeedY_ >> layer_ >> baseEntityCallComponentID >> hasCustomVolatileinfo >> controlledByID;
 
 	s >> persistentDigest_[0] >> persistentDigest_[1] >> persistentDigest_[2] >> persistentDigest_[3] >> persistentDigest_[4];
@@ -4365,14 +5706,57 @@ void Entity::createFromStream(KBEngine::MemoryStream& s)
 
 	// 此时强制设置为不在地面，无法判定其是否在地面，角色需要客户端上报是否在地面
 	// 而服务端的NPC则与移动后是否在地面来判定。
-	isOnGround_ = false;
+	if (!handoff)
+		isOnGround_ = false;
 
 	this->pScriptModule_ = EntityDef::findScriptModule(scriptUType);
 
 	KBE_ASSERT(this->pScriptModule_);
 
-	// 设置entity的baseEntityCall
-	if(baseEntityCallComponentID > 0)
+	restoreSnapshotCalls(baseEntityCallComponentID, controlledByID);
+
+	PyObject* cellData = createCellDataFromStream(&s);
+	createNamespace(cellData);
+	Py_XDECREF(cellData);
+
+	removeFlags(ENTITY_FLAGS_INITING);
+
+	createMovementHandlerFromStream(s);
+	createControllersFromStream(s);
+	createWitnessFromStream(s, handoff);
+	createTimersFromStream(s);
+	if (!EntityEvents::createFromStream(this, s))
+	{
+		WARNING_MSG(fmt::format(
+			"{}::createFromStream: failed to restore migrated event subscriptions for entity {}.\n",
+			scriptName(), id()));
+	}
+
+	pyCallbackMgr_.createFromStream(s);
+	SavedAOIState aoi;
+	if (readCellExtensions(s, aoi, handoff))
+	{
+		if (handoff)
+			applyNavigationCollider(aoi.collider);
+		aoiFilterOverride_ = aoi.filter ? std::make_unique<AOIFilter>(std::move(*aoi.filter)) : nullptr;
+		pendingViewRadiusSet_ = aoi.view.has_value();
+		if (aoi.view)
+		{
+			pendingViewRadius_ = aoi.view->first;
+			pendingViewHysteresisArea_ = aoi.view->second;
+		}
+	}
+}
+
+void Entity::restoreSnapshotCalls(COMPONENT_ID baseEntityCallComponentID, ENTITY_ID controlledByID)
+{
+	// 目标端要创建引用；源端回滚时保留原引用，避免覆盖并泄漏。
+	if (baseEntityCall_ != NULL && baseEntityCall_->componentID() != baseEntityCallComponentID)
+	{
+		S_RELEASE(clientEntityCall_);
+		S_RELEASE(baseEntityCall_);
+	}
+	if (baseEntityCallComponentID > 0 && baseEntityCall_ == NULL)
 		baseEntityCall(new EntityCall(pScriptModule(), NULL, baseEntityCallComponentID, id_, ENTITYCALL_TYPE_BASE));
 
 	// 如果传送前的控制者是系统或自己的客户端，则继续保持
@@ -4390,20 +5774,6 @@ void Entity::createFromStream(KBEngine::MemoryStream& s)
 		else
 			setControlledBy(baseEntityCall());
 	}
-
-	PyObject* cellData = createCellDataFromStream(&s);
-	createNamespace(cellData);
-	Py_XDECREF(cellData);
-
-	removeFlags(ENTITY_FLAGS_INITING);
-
-	createMovementHandlerFromStream(s);
-	createControllersFromStream(s);
-	createWitnessFromStream(s);
-	createTimersFromStream(s);
-	createEventsFromStream(s);
-
-	pyCallbackMgr_.createFromStream(s);
 }
 
 //-------------------------------------------------------------------------------------
@@ -4413,10 +5783,8 @@ void Entity::addControllersToStream(KBEngine::MemoryStream& s)
 	{
 		s << true;
 
-		// 必须先清理移动相关的Controllers
-		stopMove();
-
-		pControllers_->addToStream(s);
+		// 移动和转向已单独写入，序列化时不取消正在运行的控制器。
+		pControllers_->addToStream(s, true);
 	}
 	else
 	{
@@ -4440,21 +5808,22 @@ void Entity::createControllersFromStream(KBEngine::MemoryStream& s)
 }
 
 //-------------------------------------------------------------------------------------
-void Entity::addWitnessToStream(KBEngine::MemoryStream& s)
+void Entity::addWitnessToStream(KBEngine::MemoryStream& s, bool handoff)
 {
-	uint32 size = static_cast<uint32>(witnesses_count_);
+	KBE_ASSERT(witnesses_count_ <= static_cast<size_t>(std::numeric_limits<uint32>::max()));
+	const uint32 size = handoff ? 0 : static_cast<uint32>(witnesses_count_);
 	s << size;
 
-	std::list<ENTITY_ID>::iterator iter = witnesses_.begin();
-	for(; iter != witnesses_.end(); ++iter)
+	if (!handoff)
 	{
-		s << (*iter);
+		for (ENTITY_ID id : witnesses_)
+			s << id;
 	}
 
 	if(pWitness())
 	{
 		s << true;
-		pWitness()->addToStream(s);
+		pWitness()->addToStream(s, handoff);
 	}
 	else
 	{
@@ -4463,18 +5832,27 @@ void Entity::addWitnessToStream(KBEngine::MemoryStream& s)
 }
 
 //-------------------------------------------------------------------------------------
-void Entity::createWitnessFromStream(KBEngine::MemoryStream& s)
+void Entity::createWitnessFromStream(KBEngine::MemoryStream& s, bool handoff)
 {
 	uint32 size;
 	s >> size;
 
-	if (witnesses_count_ > 0)
+	if (handoff)
+	{
+		// 被谁观察由本地坐标节点决定。目标 Ghost 上已有的观察关系不能用源端列表覆盖。
+		for (uint32 i = 0; i < size; ++i)
+		{
+			ENTITY_ID id;
+			s >> id;
+		}
+	}
+	else if (witnesses_count_ > 0)
 	{
 		WARNING_MSG(fmt::format("{}::createWitnessFromStream: witnesses_count({}/{}) != 0! entityID={}, isReal={}\n",
 			scriptName(), witnesses_.size(), witnesses_count_, id(), isReal()));
 
 		/*
-		std::list<ENTITY_ID>::iterator it = witnesses_.begin();
+		WITNESS_IDS::iterator it = witnesses_.begin();
 		for (; it != witnesses_.end(); ++it)
 		{
 			Entity *ent = Cellapp::getSingleton().findEntity((*it));
@@ -4507,7 +5885,7 @@ void Entity::createWitnessFromStream(KBEngine::MemoryStream& s)
 
 		KBE_ASSERT(witnesses_count_ == 0);
 		*/
-
+		
 		for (uint32 i = 0; i < size; ++i)
 		{
 			ENTITY_ID entityID;
@@ -4516,6 +5894,7 @@ void Entity::createWitnessFromStream(KBEngine::MemoryStream& s)
 	}
 	else
 	{
+		witnesses_.reserve(witnesses_.size() + size);
 		for (uint32 i = 0; i < size; ++i)
 		{
 			ENTITY_ID entityID;
@@ -4534,19 +5913,22 @@ void Entity::createWitnessFromStream(KBEngine::MemoryStream& s)
 	s >> hasWitness;
 
 	if(hasWitness)
+		createRestoredWitness()->createFromStream(s, handoff);
+}
+
+Witness* Entity::createRestoredWitness()
+{
+	if (clientEntityCall() == NULL)
 	{
 		PyObject* clientMB = PyObject_GetAttrString(baseEntityCall(), "client");
 		KBE_ASSERT(clientMB != Py_None);
-
-		EntityCall* client = static_cast<EntityCall*>(clientMB);
-		clientEntityCall(client);
-
-		// 不要使用setWitness，因为此时不需要走onAttach流程，客户端不需要重新enterworld。
-		// setWitness(Witness::createPoolObject());
-		pWitness_ = Witness::createPoolObject(OBJECTPOOL_POINT);
-		pWitness_->pEntity(this);
-		pWitness_->createFromStream(s);
+		clientEntityCall(static_cast<EntityCall*>(clientMB));
 	}
+
+	// 迁移保留原客户端会话，不经过会再次发送 enterWorld 的 attach。
+	pWitness_ = Witness::createPoolObject(OBJECTPOOL_POINT);
+	pWitness_->pEntity(this);
+	return pWitness_;
 }
 
 //-------------------------------------------------------------------------------------
@@ -4561,7 +5943,7 @@ void Entity::addMovementHandlerToStream(KBEngine::MemoryStream& s)
 	{
 		s << false;
 	}
-
+	
 	if(pTurnController_)
 	{
 		s << true;
@@ -4570,7 +5952,7 @@ void Entity::addMovementHandlerToStream(KBEngine::MemoryStream& s)
 	else
 	{
 		s << false;
-	}
+	}	
 }
 
 //-------------------------------------------------------------------------------------
@@ -4582,12 +5964,16 @@ void Entity::createMovementHandlerFromStream(KBEngine::MemoryStream& s)
 	if(hasMoveHandler)
 	{
 		stopMove();
+		if (!pControllers_)
+			pControllers_ = new Controllers(id());
 
 		pMoveController_ = KBEShared_ptr<Controller>(new MoveController(this));
 		pMoveController_->createFromStream(s);
+		// 控制器必须先完成流恢复，再把同一个共享所有权交还给移动处理器。
+		static_cast<MoveController*>(pMoveController_.get())->bindHandlerController(pMoveController_);
 		pControllers_->add(pMoveController_);
 	}
-
+	
 	bool hasTurnHandler;
 	s >> hasTurnHandler;
 
@@ -4595,11 +5981,15 @@ void Entity::createMovementHandlerFromStream(KBEngine::MemoryStream& s)
 	{
 		if(!hasMoveHandler)
 			stopMove();
-
-		pTurnController_ = KBEShared_ptr<Controller>(new TurnController(this));
-		pTurnController_->createFromStream(s);
+		if (!pControllers_)
+			pControllers_ = new Controllers(id());
+		
+		auto turn = std::make_shared<TurnController>(this);
+		auto handler = turn->readHandler(s);
+		pTurnController_ = turn;
+		turn->activateHandler(std::move(handler), pTurnController_);
 		pControllers_->add(pTurnController_);
-	}
+	}	
 }
 
 //-------------------------------------------------------------------------------------
@@ -4615,21 +6005,37 @@ void Entity::onTimer(ScriptID timerID, int useraAgs)
 void Entity::addTimersToStream(KBEngine::MemoryStream& s)
 {
 	ScriptTimers::Map& map = scriptTimers_.map();
-	uint32 size = static_cast<uint32>(map.size());
+	KBE_ASSERT(map.size() <= static_cast<size_t>(std::numeric_limits<uint32>::max()));
+
+	// 取消回调通常会同步移除 ScriptTimers 条目，但迁移序列化不能依赖该时序。
+	// getTimerInfo() 对已取消句柄返回 false 且不初始化输出；先计数再写流，既避免
+	// 未定义数据，也确保条目数与实际载荷一致。
+	uint32 size = 0;
+	for (ScriptTimers::Map::const_iterator iter = map.begin(); iter != map.end(); ++iter)
+	{
+		uint32 time = 0;
+		uint32 interval = 0;
+		void* pUser = NULL;
+		if (Cellapp::getSingleton().timers().getTimerInfo(iter->second, time, interval, pUser))
+			++size;
+	}
+
 	s << size;
 
 	ScriptTimers::Map::const_iterator iter = map.begin();
 	while (iter != map.end())
 	{
-		// timerID
+		uint32 time = 0;
+		uint32 interval = 0;
+		void* pUser = NULL;
+		if (!Cellapp::getSingleton().timers().getTimerInfo(iter->second, time, interval, pUser))
+		{
+			++iter;
+			continue;
+		}
+
+		const int32 userData = int32(uintptr(pUser));
 		s << iter->first;
-
-		uint32 time;
-		uint32 interval;
-		void* pUser;
-
-		Cellapp::getSingleton().timers().getTimerInfo(iter->second, time, interval, pUser);
-		int32 userData = static_cast<int32>(uintptr(pUser));
 		s << time << interval << userData;
 		++iter;
 	}
@@ -4642,178 +6048,7 @@ void Entity::createTimersFromStream(KBEngine::MemoryStream& s)
 	s >> size;
 
 	for(uint32 i=0; i<size; ++i)
-	{
-		ScriptID tid;
-		uint32 time;
-		uint32 interval;
-		int32 userData = 0;
-
-		s >> tid >> time >> interval >> userData;
-
-		EntityScriptTimerHandler* pEntityScriptTimerHandler = new EntityScriptTimerHandler(this);
-
-		TimerHandle timerHandle = Cellapp::getSingleton().timers().add(
-				time, interval,
-				pEntityScriptTimerHandler, (void *)(intptr_t)userData);
-
-		scriptTimers_.directAddTimer(tid, timerHandle);
-	}
-}
-
-//-------------------------------------------------------------------------------------
-void Entity::addEventsToStream(KBEngine::MemoryStream& s)
-{
-	ENTITY_EVENTS& eventsMap = events();
-
-	int eventNameSize = static_cast<int>(eventsMap.size());
-	s << eventNameSize;
-
-	ENTITY_EVENTS::const_iterator mapiter = eventsMap.begin();
-	for (; mapiter != eventsMap.end(); ++mapiter)
-	{
-		int eventSize = static_cast<int>(mapiter->second.size());
-		s << mapiter->first << eventSize;
-
-		std::vector<PyObjectPtr>::const_iterator vecIter = mapiter->second.begin();
-		for (; vecIter != mapiter->second.end(); ++vecIter)
-		{
-			PyObject* pyObj = PyObject_GetAttrString((*vecIter).get(), "__qualname__");
-
-			if (!pyObj)
-			{
-				SCRIPT_ERROR_CHECK();
-
-				ERROR_MSG(fmt::format("{}::addEventsToStream: get info error! eventName={}\n",
-					scriptName(), mapiter->first));
-
-				continue;
-			}
-
-			const char* ccattr = PyUnicode_AsUTF8AndSize(pyObj, NULL);
-
-			const char *pClass = NULL;
-			const char *pMethod = NULL;
-
-			std::vector<std::string>  vec;
-			std::string str(ccattr);
-			strutil::kbe_split(str, '.', vec);
-
-			if (vec.size() == 1)
-			{
-				pMethod = vec[0].c_str();
-			}
-			else if (vec.size() == 2)
-			{
-				pClass = vec[0].c_str();
-				pMethod = vec[1].c_str();
-			}
-			else
-			{
-				pMethod = ccattr;
-			}
-
-			ScriptDefModule* pScriptDefModule = EntityDef::findScriptModule(pClass);
-
-			if (!pMethod || !pScriptDefModule || !PyObject_HasAttrString((PyObject*)pScriptDefModule->getScriptType(), pMethod))
-			{
-				ERROR_MSG(fmt::format("{}::addEventsToStream: not found [{}] in Entity or EntityComponent, will ignore packing it! eventName={}\n",
-					scriptName(), ccattr, mapiter->first));
-
-				s << "None";
-			}
-			else
-			{
-				if (pScriptDefModule->isComponentModule())
-				{
-					PyObject* objSelf = PyMethod_Self((*vecIter).get());
-					if (!objSelf)
-					{
-						ERROR_MSG(fmt::format("{}::addEventsToStream: not found Self[{}], will ignore packing it! eventName={}\n",
-							scriptName(), ccattr, mapiter->first));
-
-						s << "None";
-					}
-					else
-					{
-						PyObject* pyObj1 = PyObject_GetAttrString(objSelf, "name");
-
-						if (!pyObj1)
-						{
-							SCRIPT_ERROR_CHECK();
-
-							ERROR_MSG(fmt::format("{}::addEventsToStream: get EntityComponent name error! eventName={}\n",
-								scriptName(), mapiter->first));
-
-							s << "None";
-						}
-						else
-						{
-							const char* ccattr1 = PyUnicode_AsUTF8AndSize(pyObj1, NULL);
-							s << fmt::format("{}.{}", ccattr1, pMethod);
-							S_RELEASE(pyObj1);
-						}
-					}
-				}
-				else
-				{
-					s << pMethod;
-				}
-			}
-
-			S_RELEASE(pyObj);
-		}
-	}
-}
-
-//-------------------------------------------------------------------------------------
-void Entity::createEventsFromStream(KBEngine::MemoryStream& s)
-{
-	ENTITY_EVENTS& eventsMap = events();
-	eventsMap.clear();
-
-	int eventNameSize;
-	s >> eventNameSize;
-
-	while(eventNameSize-- > 0)
-	{
-		std::string eventName;
-		s >> eventName;
-
-		int eventSize;
-		s >> eventSize;
-
-		while (eventSize-- > 0)
-		{
-			std::string callbackName;
-			s >> callbackName;
-
-			if (callbackName == "None")
-				continue;
-
-			std::vector<std::string> callBackNameVec;
-
-			KBEngine::strutil::kbe_split(callbackName, '.', callBackNameVec);
-
-			PyObject* pyCallback = NULL;
-
-			if (callBackNameVec.size() >= 2)
-			{
-				PyObject* pyObj = PyObject_GetAttrString(this, callBackNameVec[0].c_str());
-				KBE_ASSERT(pyObj);
-
-				pyCallback = PyObject_GetAttrString(pyObj, callBackNameVec[1].c_str());
-				Py_DECREF(pyObj);
-			}
-			else
-			{
-				pyCallback = PyObject_GetAttrString(this, callBackNameVec[0].c_str());
-			}
-
-			KBE_ASSERT(pyCallback);
-			registerEvent(eventName, pyCallback);
-			Py_DECREF(pyCallback);
-		}
-	}
+		installCellScriptTimer(*this, scriptTimers_, readCellScriptTimer(s));
 }
 
 //-------------------------------------------------------------------------------------

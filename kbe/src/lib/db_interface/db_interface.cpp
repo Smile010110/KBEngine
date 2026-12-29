@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "db_interface.h"
@@ -13,50 +31,77 @@
 
 #include <cctype>
 
-namespace KBEngine {
+namespace KBEngine { 
 KBE_SINGLETON_INIT(DBUtil);
 
 DBUtil g_DBUtil;
 
 DBUtil::DBThreadPoolMap DBUtil::pThreadPoolMaps_;
 
-static bool isCommandBoundary(char c)
+namespace
 {
-	return !std::isalnum(static_cast<unsigned char>(c)) && c != '_';
+bool isRawCommandBoundary(char value)
+{
+	return !std::isalnum(static_cast<unsigned char>(value)) && value != '_';
 }
 
-static bool rawDatabaseCommandHitBlacklist(const std::string& command,
+bool findBlacklistedRawCommand(const std::string& command,
 	const std::vector<std::string>& blacklist, std::string& hitWord)
 {
 	if (command.empty() || blacklist.empty())
 		return false;
 
-	std::string lowerCommand = strutil::toLower(command);
-
+	const std::string normalizedCommand = strutil::toLower(command);
 	for (std::vector<std::string>::const_iterator iter = blacklist.begin(); iter != blacklist.end(); ++iter)
 	{
 		const std::string& word = *iter;
 		if (word.empty())
 			continue;
 
-		std::string::size_type pos = 0;
-		while ((pos = lowerCommand.find(word, pos)) != std::string::npos)
+		std::string::size_type position = 0;
+		while ((position = normalizedCommand.find(word, position)) != std::string::npos)
 		{
-			bool leftOk = pos == 0 || isCommandBoundary(lowerCommand[pos - 1]);
-			std::string::size_type end = pos + word.size();
-			bool rightOk = end >= lowerCommand.size() || isCommandBoundary(lowerCommand[end]);
-
-			if (leftOk && rightOk)
+			const std::string::size_type end = position + word.size();
+			const bool leftBoundary = position == 0 || isRawCommandBoundary(normalizedCommand[position - 1]);
+			const bool rightBoundary = end == normalizedCommand.size() || isRawCommandBoundary(normalizedCommand[end]);
+			if (leftBoundary && rightBoundary)
 			{
 				hitWord = word;
 				return true;
 			}
 
-			++pos;
+			++position;
 		}
 	}
 
 	return false;
+}
+
+bool validateSystemTables(EntityTables& entityTables, const std::string& dbInterfaceName)
+{
+	// DBTask 将这些表视为后端初始化不变量，因此应在任务线程使用前统一失败。
+	// DBTask treats these tables as backend initialization invariants, so fail before worker tasks can use them.
+	const char* requiredSystemTables[] =
+	{
+		KBE_TABLE_PERFIX "_accountinfos",
+		KBE_TABLE_PERFIX "_entitylog",
+		KBE_TABLE_PERFIX "_email_verification",
+		KBE_TABLE_PERFIX "_serverlog"
+	};
+
+	for (size_t i = 0; i < sizeof(requiredSystemTables) / sizeof(requiredSystemTables[0]); ++i)
+	{
+		if (entityTables.findKBETable(requiredSystemTables[i]) == NULL)
+		{
+			ERROR_MSG(fmt::format(
+				"DBUtil::initInterface: missing system table, dbInterface={}, table={}\n",
+				dbInterfaceName, requiredSystemTables[i]));
+			return false;
+		}
+	}
+
+	return true;
+}
 }
 
 //-------------------------------------------------------------------------------------
@@ -65,19 +110,15 @@ bool DBInterface::checkRawDatabaseCommandAllowed(const std::string& command, std
 	if (!g_kbeSrvConfig.enableRawDatabaseCommandBlacklist())
 		return true;
 
-	const std::vector<std::string>& blacklist = g_kbeSrvConfig.rawDatabaseCommandBlacklist(dbType());
-	if (blacklist.empty())
-		return true;
-
 	std::string hitWord;
-
-	if (command.empty() || !rawDatabaseCommandHitBlacklist(command, blacklist, hitWord))
+	if (!findBlacklistedRawCommand(command, g_kbeSrvConfig.rawDatabaseCommandBlacklist(dbType()), hitWord))
 		return true;
 
 	error = fmt::format("executeRawDatabaseCommand blocked by blacklist: dbInterface={}, dbType={}, hit={}",
 		name(), dbType(), hitWord);
-
-	WARNING_MSG(fmt::format("{}, command={}.\n", error, command));
+	// 不记录完整命令，避免账号、令牌或业务数据通过安全日志再次泄露。
+	// Do not log the full command because credentials, tokens, or business data could be leaked again through the security log.
+	WARNING_MSG(fmt::format("{}.\n", error));
 	return false;
 }
 
@@ -107,22 +148,10 @@ bool DBUtil::initializeWatcher()
 bool DBUtil::initThread(const std::string& dbinterfaceName)
 {
 	DBInterfaceInfo* pDBInfo = g_kbeSrvConfig.dbInterface(dbinterfaceName);
+	if (!pDBInfo)
+		return false;
 	if (strcmp(pDBInfo->db_type, "mysql") == 0)
-	{
-		// MySQL 客户端库需要每个数据库线程初始化线程上下文。
-		if (!mysql_thread_safe()) 
-		{
-			KBE_ASSERT(false);
-		}
-		else
-		{
-			mysql_thread_init();
-		}
-	}
-	else if (strcmp(pDBInfo->db_type, "postgresql") == 0)
-	{
-		// libpq 本身可跨线程使用，PGconn 不共享；KBE 每个 DB 线程持有自己的连接。
-	}
+		return mysql_thread_safe() && mysql_thread_init() == 0;
 	
 	return true;
 }
@@ -133,12 +162,7 @@ bool DBUtil::finiThread(const std::string& dbinterfaceName)
 	DBInterfaceInfo* pDBInfo = g_kbeSrvConfig.dbInterface(dbinterfaceName);
 	if (strcmp(pDBInfo->db_type, "mysql") == 0)
 	{
-		// 释放 MySQL 当前线程上下文。
 		mysql_thread_end();
-	}
-	else if (strcmp(pDBInfo->db_type, "postgresql") == 0)
-	{
-		// PostgreSQL 连接资源跟随 PGconn 生命周期释放。
 	}
 
 	return true;
@@ -219,7 +243,8 @@ DBInterface* DBUtil::createInterface(const std::string& name, bool showinfo)
 
 	if (strcmp(pDBInfo->db_type, "mysql") == 0)
 	{
-		dbinterface = new DBInterfaceMysql(name.c_str(), pDBInfo->db_unicodeString_characterSet, pDBInfo->db_unicodeString_collation);
+		dbinterface = new DBInterfaceMysql(name.c_str(), pDBInfo->db_unicodeString_characterSet,
+			pDBInfo->db_unicodeString_collation, pDBInfo->db_mysqlTLS);
 	}
 	else if (strcmp(pDBInfo->db_type, "mongodb") == 0)
 	{
@@ -227,7 +252,8 @@ DBInterface* DBUtil::createInterface(const std::string& name, bool showinfo)
 	}
 	else if (strcmp(pDBInfo->db_type, "postgresql") == 0)
 	{
-		dbinterface = new DBInterfacePostgresql(name.c_str(), pDBInfo->db_unicodeString_characterSet, pDBInfo->db_unicodeString_collation);
+		dbinterface = new DBInterfacePostgresql(name.c_str(), pDBInfo->db_unicodeString_characterSet,
+			pDBInfo->db_unicodeString_collation);
 	}
 
 	if(dbinterface == NULL)
@@ -244,15 +270,8 @@ DBInterface* DBUtil::createInterface(const std::string& name, bool showinfo)
 	kbe_snprintf(dbinterface->db_username_, MAX_BUF, "%s", pDBInfo->db_username);
 	dbinterface->db_numConnections_ = pDBInfo->db_numConnections;
 	kbe_snprintf(dbinterface->db_password_, MAX_BUF * 10, "%s", pDBInfo->db_password);
-
-
-	dbinterface->db_mysql_ssl_ = pDBInfo->db_mysql_ssl;
-	if (dbinterface->db_mysql_ssl_)
-	{
-		dbinterface->db_mysql_caPath_ = pDBInfo->db_mysql_caPath;
-		dbinterface->db_mysql_clientCertPath_ = pDBInfo->db_mysql_clientCertPath;
-		dbinterface->db_mysql_clientKeyPath_ = pDBInfo->db_mysql_clientKeyPath;
-	}
+	kbe_snprintf(dbinterface->db_authSource_, MAX_BUF, "%s", pDBInfo->db_authSource);
+	kbe_snprintf(dbinterface->db_replicaSet_, MAX_BUF, "%s", pDBInfo->db_replicaSet);
 
 	if (!dbinterface->attach(pDBInfo->db_name))
 	{
@@ -311,9 +330,14 @@ bool DBUtil::initInterface(DBInterface* pdbi)
 
 	if (!pThreadPool->isInitialize())
 	{
-		if (!pThreadPool->createThreadPool(pDBInfo->db_numConnections,
-			pDBInfo->db_numConnections, pDBInfo->db_numConnections))
+		const uint32 workers = pDBInfo->db_numConnections;
+		if (!workers || !pThreadPool->createThreadPool(0, workers, workers))
+		{
+			ERROR_MSG(fmt::format("DBUtil::initInterface: interface({}) worker pool startup failed, "
+				"numConnections={}; startup also requires one initialization connection.\n",
+				pdbi->name(), workers));
 			return false;
+		}
 	}
 
 	EntityTables& entityTables = EntityTables::findByInterfaceName(pdbi->name());
@@ -334,6 +358,9 @@ bool DBUtil::initInterface(DBInterface* pdbi)
 		if (!pDBInfo->isPure)
 			ret = entityTables.syncToDB(pdbi);
 	}
+
+	if (ret)
+		ret = validateSystemTables(entityTables, pdbi->name());
 
 	return ret;
 }

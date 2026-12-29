@@ -1,12 +1,30 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "datatypes.h"
 #include "entitydef.h"
 #include "property.h"
-#include "entity_component.h"
 #include "pyscript/vector2.h"
 #include "pyscript/vector3.h"
 #include "pyscript/vector4.h"
+#include "pyscript/vector_arguments.h"
 #include "pyscript/copy.h"
 
 #ifndef CODE_INLINE
@@ -18,38 +36,17 @@ namespace KBEngine{
 
 uint32 PropertyDescription::propertyDescriptionCount_ = 0;
 
-
 //-------------------------------------------------------------------------------------
-PropertyDescription::PropertyDescription(ENTITY_PROPERTY_UID utype,
-	std::string dataTypeName,
-	std::string name, uint32 flags,
-	bool isPersistent,
-	DataType* dataType,
-	bool isIdentifier,
-	std::string indexType,
-	uint32 databaseLength,
-	std::string defaultStr,
-	DETAIL_TYPE detailLevel) :
-	PropertyDescription(utype, dataTypeName, name, flags, isPersistent,
-		dataType, isIdentifier, indexType, databaseLength, defaultStr, detailLevel, "")
-{
-	
-}
-
-
-
-//-------------------------------------------------------------------------------------
-PropertyDescription::PropertyDescription(ENTITY_PROPERTY_UID utype,
-	std::string dataTypeName,
-	std::string name, uint32 flags,
-	bool isPersistent,
-	DataType* dataType,
-	bool isIdentifier,
-	std::string indexType,
-	uint32 databaseLength,
-	std::string defaultStr,
-	DETAIL_TYPE detailLevel,
-	std::string descriptionStr) :
+PropertyDescription::PropertyDescription(ENTITY_PROPERTY_UID utype, 
+										std::string dataTypeName, 
+										std::string name, uint32 flags, 
+										bool isPersistent, 
+										DataType* dataType, 
+										bool isIdentifier, 
+										std::string indexType,
+										uint32 databaseLength, 
+										std::string defaultStr, 
+										DETAIL_TYPE detailLevel):
 	name_(name),
 	dataTypeName_(dataTypeName),
 	flags_(flags),
@@ -61,13 +58,12 @@ PropertyDescription::PropertyDescription(ENTITY_PROPERTY_UID utype,
 	defaultValStr_(defaultStr),
 	detailLevel_(detailLevel),
 	aliasID_(-1),
-	indexType_(indexType),
-	descriptionStr_(descriptionStr)
+	indexType_(indexType)
 {
 	dataType_->incRef();
 
-	// entityCall 无法保存
-	if (isPersistent && strcmp(dataType_->getName(), "ENTITYCALL") == 0)
+	// entitycall 无法保存
+	if(isPersistent && strcmp(dataType_->getName(), "ENTITYCALL") == 0)
 	{
 		isPersistent_ = false;
 	}
@@ -87,30 +83,17 @@ PropertyDescription::PropertyDescription(ENTITY_PROPERTY_UID utype,
 
 	PropertyDescription::propertyDescriptionCount_++;
 
-	if (dataType == NULL)
+	if(dataType == NULL)
 	{
 		ERROR_MSG(fmt::format("PropertyDescription::PropertyDescription: {} DataType is NULL, in property[{}].\n",
 			dataTypeName.c_str(), name_.c_str()));
 	}
 }
 
-
 //-------------------------------------------------------------------------------------
 PropertyDescription::~PropertyDescription()
 {
 	dataType_->decRef();
-}
-
-//-------------------------------------------------------------------------------------
-bool PropertyDescription::isSameType(PyObject* pyValue)
-{
-	return dataType_->isSameType(pyValue);
-}
-
-//-------------------------------------------------------------------------------------
-bool PropertyDescription::isSamePersistentType(PyObject* pyValue)
-{
-	return dataType_->isSameType(pyValue);
 }
 
 //-------------------------------------------------------------------------------------
@@ -122,6 +105,8 @@ void PropertyDescription::addToStream(MemoryStream* mstream, PyObject* pyValue)
 //-------------------------------------------------------------------------------------
 PyObject* PropertyDescription::createFromStream(MemoryStream* mstream)
 {
+	if (dataType_->type() == DATA_TYPE_ENTITY_COMPONENT)
+		return static_cast<EntityComponentType*>(dataType_)->createFromStream(mstream, this);
 	return dataType_->createFromStream(mstream);
 }
 
@@ -153,17 +138,18 @@ PyObject* PropertyDescription::createFromPersistentStream(MemoryStream* mstream)
 }
 
 //-------------------------------------------------------------------------------------
-PropertyDescription* PropertyDescription::createDescription(ENTITY_PROPERTY_UID utype, 
-															const std::string& dataTypeName, 
-															const std::string& name, 
+PropertyDescription* PropertyDescription::createDescription(ENTITY_PROPERTY_UID utype,
+													std::string& dataTypeName,
+													std::string& name,
 															uint32 flags, 
 															bool isPersistent, 
 															DataType* dataType, 
 															bool isIdentifier, 
 															std::string indexType,
-															uint32 databaseLength, 
-															const std::string& defaultStr,
-															DETAIL_TYPE detailLevel, std::string descriptionStr)
+													uint32 databaseLength,
+													std::string& defaultStr,
+													DETAIL_TYPE detailLevel,
+													const std::string& descriptionStr)
 {
 	PropertyDescription* propertyDescription = NULL;
 	if(dataTypeName == "FIXED_DICT" || 
@@ -171,14 +157,14 @@ PropertyDescription* PropertyDescription::createDescription(ENTITY_PROPERTY_UID 
 	{
 		propertyDescription = new FixedDictDescription(utype, dataTypeName, name, flags, isPersistent, 
 														dataType, isIdentifier, indexType, databaseLength, 
-														defaultStr, detailLevel, descriptionStr);
+														defaultStr, detailLevel);
 	}
 	else if(dataTypeName == "ARRAY" ||
 		strcmp(dataType->getName(), "ARRAY") == 0)
 	{
 		propertyDescription = new ArrayDescription(utype, dataTypeName, name, flags, isPersistent, 
 														dataType, isIdentifier, indexType, databaseLength, 
-														defaultStr, detailLevel, descriptionStr);
+														defaultStr, detailLevel);
 		
 	}
 	else if(dataTypeName == "VECTOR2" || 
@@ -186,41 +172,38 @@ PropertyDescription* PropertyDescription::createDescription(ENTITY_PROPERTY_UID 
 	{
 		propertyDescription = new VectorDescription(utype, dataTypeName, name, flags, isPersistent, 
 														dataType, isIdentifier, indexType, databaseLength, 
-														defaultStr, detailLevel, 2, descriptionStr);
+														defaultStr, detailLevel, 2);
 	}
 	else if(dataTypeName == "VECTOR3" || 
 		strcmp(dataType->getName(), "VECTOR3") == 0)
 	{
 		propertyDescription = new VectorDescription(utype, dataTypeName, name, flags, isPersistent, 
 														dataType, isIdentifier, indexType, databaseLength, 
-														defaultStr, detailLevel, 3, descriptionStr);
+														defaultStr, detailLevel, 3);
 	}
 	else if(dataTypeName == "VECTOR4" || 
 		strcmp(dataType->getName(), "VECTOR4") == 0)
 	{
 		propertyDescription = new VectorDescription(utype, dataTypeName, name, flags, isPersistent, 
 														dataType, isIdentifier, indexType, databaseLength, 
-														defaultStr, detailLevel, 4, descriptionStr);
-	}
-	else if (dataTypeName == "EntityComponent" ||
-		strcmp(dataType->getName(), "EntityComponent") == 0)
-	{
-		propertyDescription = new EntityComponentDescription(utype, dataTypeName, name, flags, isPersistent,
-			dataType, isIdentifier, indexType, databaseLength,
-			defaultStr, detailLevel, descriptionStr);
+														defaultStr, detailLevel, 4);
 	}
 	else
 	{
 		propertyDescription = new PropertyDescription(utype, dataTypeName, name, flags, isPersistent, 
 														dataType, isIdentifier, indexType, databaseLength, 
-														defaultStr, detailLevel, descriptionStr);
+														defaultStr, detailLevel);
 	}
+
+	// 说明是存储层元数据，在统一工厂完成赋值可保持所有派生构造函数和现有调用点兼容。
+	// The description is storage metadata; assigning it in the common factory preserves every derived constructor and existing call site.
+	propertyDescription->descriptionStr_ = descriptionStr;
 
 	return propertyDescription;
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* PropertyDescription::newDefaultVal()
+PyObject* PropertyDescription::newDefaultVal(void)
 {
 	return dataType_->parseDefaultStr(defaultValStr_);
 }
@@ -239,24 +222,24 @@ PyObject* PropertyDescription::onSetValue(PyObject* parentObj, PyObject* value)
 }
 
 //-------------------------------------------------------------------------------------
-FixedDictDescription::FixedDictDescription(ENTITY_PROPERTY_UID utype,
-	std::string dataTypeName,
-	std::string name,
-	uint32 flags,
-	bool isPersistent,
-	DataType* dataType,
-	bool isIdentifier,
-	std::string indexType,
-	uint32 databaseLength,
-	std::string defaultStr,
-	DETAIL_TYPE detailLevel) :
-	PropertyDescription(utype, dataTypeName, name, flags, isPersistent,
+FixedDictDescription::FixedDictDescription(ENTITY_PROPERTY_UID utype, 
+											std::string dataTypeName,
+											std::string name, 
+											uint32 flags, 
+											bool isPersistent, 
+											DataType* dataType, 
+											bool isIdentifier, 
+											std::string indexType,
+											uint32 databaseLength, 
+											std::string defaultStr, 
+											DETAIL_TYPE detailLevel):
+	PropertyDescription(utype, dataTypeName, name, flags, isPersistent, 
 		dataType, isIdentifier, indexType, databaseLength, defaultStr, detailLevel)
 {
 	KBE_ASSERT(dataType->type() == DATA_TYPE_FIXEDDICT);
 
 	/*
-	FixedDictType::FIXEDDICT_KEYTYPE_MAP& keyTypes =
+	FixedDictType::FIXEDDICT_KEYTYPE_MAP& keyTypes = 
 		static_cast<FixedDictType*>(dataType)->getKeyTypes();
 
 	FixedDictType::FIXEDDICT_KEYTYPE_MAP::iterator iter = keyTypes.begin();
@@ -266,25 +249,6 @@ FixedDictDescription::FixedDictDescription(ENTITY_PROPERTY_UID utype,
 			std::string(iter->second->getName()), iter->first, flags, isPersistent, iter->second, false, 0, std::string(), detailLevel);
 	}
 	*/
-}
-
-//-------------------------------------------------------------------------------------
-FixedDictDescription::FixedDictDescription(ENTITY_PROPERTY_UID utype,
-	std::string dataTypeName,
-	std::string name,
-	uint32 flags,
-	bool isPersistent,
-	DataType* dataType,
-	bool isIdentifier,
-	std::string indexType,
-	uint32 databaseLength,
-	std::string defaultStr,
-	DETAIL_TYPE detailLevel,
-	std::string descriptionStr) :
-	PropertyDescription(utype, dataTypeName, name, flags, isPersistent,
-		dataType, isIdentifier, indexType, databaseLength, defaultStr, detailLevel, descriptionStr)
-{
-	KBE_ASSERT(dataType->type() == DATA_TYPE_FIXEDDICT);
 }
 
 //-------------------------------------------------------------------------------------
@@ -331,37 +295,19 @@ PyObject* FixedDictDescription::createFromPersistentStream(MemoryStream* mstream
 }
 
 //-------------------------------------------------------------------------------------
-ArrayDescription::ArrayDescription(ENTITY_PROPERTY_UID utype,
-	std::string dataTypeName,
-	std::string name,
-	uint32 flags,
-	bool isPersistent,
-	DataType* dataType,
-	bool isIdentifier,
-	std::string indexType,
-	uint32 databaseLength,
-	std::string defaultStr,
-	DETAIL_TYPE detailLevel) :
-	PropertyDescription(utype, dataTypeName, name, flags, isPersistent,
+ArrayDescription::ArrayDescription(ENTITY_PROPERTY_UID utype, 
+									std::string dataTypeName,
+									std::string name, 
+									uint32 flags, 
+									bool isPersistent, 
+									DataType* dataType, 
+									bool isIdentifier, 
+									std::string indexType,
+									uint32 databaseLength, 
+									std::string defaultStr, 
+									DETAIL_TYPE detailLevel):
+	PropertyDescription(utype, dataTypeName, name, flags, isPersistent, 
 		dataType, isIdentifier, indexType, databaseLength, defaultStr, detailLevel)
-{
-}
-
-//-------------------------------------------------------------------------------------
-ArrayDescription::ArrayDescription(ENTITY_PROPERTY_UID utype,
-	std::string dataTypeName,
-	std::string name,
-	uint32 flags,
-	bool isPersistent,
-	DataType* dataType,
-	bool isIdentifier,
-	std::string indexType,
-	uint32 databaseLength,
-	std::string defaultStr,
-	DETAIL_TYPE detailLevel,
-	std::string descriptionStr) :
-	PropertyDescription(utype, dataTypeName, name, flags, isPersistent,
-		dataType, isIdentifier, indexType, databaseLength, defaultStr, detailLevel, descriptionStr)
 {
 }
 
@@ -408,41 +354,20 @@ PyObject* ArrayDescription::createFromPersistentStream(MemoryStream* mstream)
 }
 
 //-------------------------------------------------------------------------------------
-VectorDescription::VectorDescription(ENTITY_PROPERTY_UID utype,
-	std::string dataTypeName,
-	std::string name,
-	uint32 flags,
-	bool isPersistent,
-	DataType* dataType,
-	bool isIdentifier,
-	std::string indexType,
-	uint32 databaseLength,
-	std::string defaultStr,
-	DETAIL_TYPE detailLevel,
-	uint8 elemCount) :
-	PropertyDescription(utype, dataTypeName, name, flags, isPersistent,
+VectorDescription::VectorDescription(ENTITY_PROPERTY_UID utype, 
+									std::string dataTypeName, 
+									std::string name, 
+									uint32 flags, 
+									bool isPersistent, 
+									DataType* dataType, 
+									bool isIdentifier, 
+									std::string indexType,
+									uint32 databaseLength, 
+									std::string defaultStr, 
+									DETAIL_TYPE detailLevel, 
+									uint8 elemCount):
+	PropertyDescription(utype, dataTypeName, name, flags, isPersistent, 
 		dataType, isIdentifier, indexType, databaseLength, defaultStr, detailLevel),
-	elemCount_(elemCount)
-{
-}
-
-
-//-------------------------------------------------------------------------------------
-VectorDescription::VectorDescription(ENTITY_PROPERTY_UID utype,
-	std::string dataTypeName,
-	std::string name,
-	uint32 flags,
-	bool isPersistent,
-	DataType* dataType,
-	bool isIdentifier,
-	std::string indexType,
-	uint32 databaseLength,
-	std::string defaultStr,
-	DETAIL_TYPE detailLevel,
-	uint8 elemCount,
-	std::string descriptionStr) :
-	PropertyDescription(utype, dataTypeName, name, flags, isPersistent,
-		dataType, isIdentifier, indexType, databaseLength, defaultStr, detailLevel, descriptionStr),
 	elemCount_(elemCount)
 {
 }
@@ -470,7 +395,13 @@ PyObject* VectorDescription::onSetValue(PyObject* parentObj, PyObject* value)
 					return NULL;
 
 				script::ScriptVector2* v = static_cast<script::ScriptVector2*>(pyobj);
-				v->__py_pySet(v, value);
+				PyObject* result = v->__py_pySet(v, { &value, 1, nullptr });
+				if (!result)
+				{
+					Py_DECREF(pyobj);
+					return nullptr;
+				}
+				Py_DECREF(result);
 				Py_XDECREF(pyobj);
 				return v;
 			}
@@ -489,8 +420,15 @@ PyObject* VectorDescription::onSetValue(PyObject* parentObj, PyObject* value)
 					return NULL;
 
 				script::ScriptVector3* v = static_cast<script::ScriptVector3*>(pyobj);
-				v->__py_pySet(v, value);
-				Py_XDECREF(pyobj);
+				Vector3 parsed;
+				if (!script::vectorArgs::read<3, script::ScriptVector3>(value, parsed, true))
+				{
+					Py_DECREF(pyobj);
+					return nullptr;
+				}
+				// 属性系统负责本次通知，不能再走 Python 公开的 set 回调。
+				v->setVector(parsed);
+				Py_DECREF(pyobj);
 				return v;
 			}
 		}
@@ -508,7 +446,13 @@ PyObject* VectorDescription::onSetValue(PyObject* parentObj, PyObject* value)
 					return NULL;
 
 				script::ScriptVector4* v = static_cast<script::ScriptVector4*>(pyobj);
-				v->__py_pySet(v, value);
+				PyObject* result = v->__py_pySet(v, { &value, 1, nullptr });
+				if (!result)
+				{
+					Py_DECREF(pyobj);
+					return nullptr;
+				}
+				Py_DECREF(result);
 				Py_XDECREF(pyobj);
 				return v;
 			}
@@ -519,119 +463,5 @@ PyObject* VectorDescription::onSetValue(PyObject* parentObj, PyObject* value)
 	return NULL;	
 }
 
-//-------------------------------------------------------------------------------------
-EntityComponentDescription::EntityComponentDescription(ENTITY_PROPERTY_UID utype,
-	std::string dataTypeName,
-	std::string name,
-	uint32 flags,
-	bool isPersistent,
-	DataType* dataType,
-	bool isIdentifier,
-	std::string indexType,
-	uint32 databaseLength,
-	std::string defaultStr,
-	DETAIL_TYPE detailLevel) :
-	PropertyDescription(utype, dataTypeName, name, flags, isPersistent,
-		dataType, isIdentifier, indexType, databaseLength, defaultStr, detailLevel)
-{
-}
 
-
-//-------------------------------------------------------------------------------------
-EntityComponentDescription::EntityComponentDescription(ENTITY_PROPERTY_UID utype,
-	std::string dataTypeName,
-	std::string name,
-	uint32 flags,
-	bool isPersistent,
-	DataType* dataType,
-	bool isIdentifier,
-	std::string indexType,
-	uint32 databaseLength,
-	std::string defaultStr,
-	DETAIL_TYPE detailLevel,
-	std::string descriptionStr) :
-	PropertyDescription(utype, dataTypeName, name, flags, isPersistent,
-		dataType, isIdentifier, indexType, databaseLength, defaultStr, detailLevel, descriptionStr)
-{
-}
-
-//-------------------------------------------------------------------------------------
-EntityComponentDescription::~EntityComponentDescription()
-{
-}
-
-//-------------------------------------------------------------------------------------
-PyObject* EntityComponentDescription::newDefaultVal()
-{
-	EntityComponent* pEntityComponent = static_cast<EntityComponent*>(PropertyDescription::newDefaultVal());
-	pEntityComponent->pPropertyDescription(this);
-	return pEntityComponent;
-}
-
-//-------------------------------------------------------------------------------------
-PyObject* EntityComponentDescription::onSetValue(PyObject* parentObj, PyObject* value)
-{
-	return PropertyDescription::onSetValue(parentObj, value);
-}
-
-//-------------------------------------------------------------------------------------
-bool EntityComponentDescription::isSamePersistentType(PyObject* pyValue)
-{
-	return ((EntityComponentType*)dataType_)->isSamePersistentType(pyValue);
-}
-
-//-------------------------------------------------------------------------------------
-void EntityComponentDescription::addPersistentToStream(MemoryStream* mstream, PyObject* pyValue)
-{
-	// 允许使用默认值来创建一个流
-	if (pyValue == NULL)
-	{
-		pyValue = newDefaultVal();
-		((EntityComponentType*)dataType_)->addPersistentToStream(mstream, pyValue);
-		Py_DECREF(pyValue);
-		return;
-	}
-
-	((EntityComponentType*)dataType_)->addPersistentToStream(mstream, pyValue);
-}
-
-//-------------------------------------------------------------------------------------
-void EntityComponentDescription::addPersistentToStreamTemplates(ScriptDefModule* pScriptModule, MemoryStream* mstream)
-{
-	((EntityComponentType*)dataType_)->addPersistentToStreamTemplates(pScriptModule, mstream);
-}
-
-//-------------------------------------------------------------------------------------
-PyObject* EntityComponentDescription::createFromPersistentStream(MemoryStream* mstream)
-{
-	EntityComponent* pEntityComponent = static_cast<EntityComponent*>(static_cast<EntityComponentType*>(dataType_)->createFromPersistentStream(NULL, mstream));
-	pEntityComponent->pPropertyDescription(this);
-	return pEntityComponent;
-}
-
-//-------------------------------------------------------------------------------------
-PyObject* EntityComponentDescription::createFromPersistentStream(ScriptDefModule* pScriptModule, MemoryStream* mstream)
-{
-	EntityComponent* pEntityComponent = static_cast<EntityComponent*>(static_cast<EntityComponentType*>(dataType_)->createFromPersistentStream(pScriptModule, mstream));
-	pEntityComponent->pPropertyDescription(this);
-	return pEntityComponent;
-}
-
-//-------------------------------------------------------------------------------------
-PyObject* EntityComponentDescription::createFromStream(MemoryStream* mstream)
-{
-	EntityComponent* pEntityComponent = static_cast<EntityComponent*>(PropertyDescription::createFromStream(mstream));
-	pEntityComponent->pPropertyDescription(this);
-	return pEntityComponent;
-}
-
-//-------------------------------------------------------------------------------------
-PyObject* EntityComponentDescription::parseDefaultStr(const std::string& defaultStr)
-{
-	EntityComponent* pEntityComponent = static_cast<EntityComponent*>(PropertyDescription::parseDefaultStr(defaultStr));
-	pEntityComponent->pPropertyDescription(this);
-	return pEntityComponent;
-}
-
-//-------------------------------------------------------------------------------------
 }

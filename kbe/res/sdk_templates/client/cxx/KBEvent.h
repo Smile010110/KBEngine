@@ -299,7 +299,8 @@ protected:
 	// 单个事件监听项。
 	struct EventObj
 	{
-		std::function<void(std::shared_ptr<UKBEventData>)> method;
+		using Callback = std::function<void(std::shared_ptr<UKBEventData>)>;
+		std::shared_ptr<Callback> method;
 		KBString funcName;
 		void* objPtr;
 	};
@@ -787,30 +788,5 @@ class UKBEventData_onStreamDataCompleted : public UKBEventData
 
 public:
 	int resID;
-};
-
-class UKBEventData_onImportClientSDK : public UKBEventData
-{
-
-public:
-	int remainingFiles;
-
-	int fileSize;
-
-	KBString fileName;
-
-	KBArray<uint8> fileDatas;
-};
-
-class UKBEventData_onImportClientSDKSuccessfully : public UKBEventData
-{
-public:
-
-};
-
-class UKBEventData_onDownloadSDK : public UKBEventData
-{
-public:
-	bool isDownload;
 };
 

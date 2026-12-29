@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #ifndef _FIXED_ARRAY_TYPE_H
@@ -45,15 +63,15 @@ public:
 	/** 
 		一下为一个list所需的操作接口 
 	*/
-	static PyObject* __py_append(PyObject* self, PyObject* args, PyObject* kwargs);	
-	static PyObject* __py_count(PyObject* self, PyObject* args, PyObject* kwargs);
-	static PyObject* __py_extend(PyObject* self, PyObject* args, PyObject* kwargs);	
-	static PyObject* __py_index(PyObject* self, PyObject* args, PyObject* kwargs);
-	static PyObject* __py_insert(PyObject* self, PyObject* args, PyObject* kwargs);	
-	static PyObject* __py_pop(PyObject* self, PyObject* args, PyObject* kwargs);
-	static PyObject* __py_remove(PyObject* self, PyObject* args, PyObject* kwargs);
-	static PyObject* __py_clear(PyObject* self, PyObject* args, PyObject* kwargs);
-	
+	static PyObject* __py_append(PyObject* self, const script::Args& args);
+	static PyObject* __py_count(PyObject* self, const script::Args& args);
+	static PyObject* __py_extend(PyObject* self, const script::Args& args);
+	static PyObject* __py_index(PyObject* self, const script::Args& args);
+	static PyObject* __py_insert(PyObject* self, const script::Args& args);
+	static PyObject* __py_pop(PyObject* self, const script::Args& args);
+	static PyObject* __py_remove(PyObject* self, const script::Args& args);
+	static PyObject* __py_clear(PyObject* self, PyObject* args);
+
 	bool isSameType(PyObject* pyValue);
 	bool isSameItemType(PyObject* pyValue);
 

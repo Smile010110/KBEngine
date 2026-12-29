@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "baseapp.h"
 #include "entity_autoloader.h"
@@ -7,6 +25,7 @@
 #include "network/channel.h"
 #include "entitydef/entitydef.h"
 #include "server/serverconfig.h"
+#include "server/asyncio_helper.h"
 
 #include "../../server/dbmgr/dbmgr_interface.h"
 
@@ -16,13 +35,14 @@ namespace KBEngine{
 
 //-------------------------------------------------------------------------------------
 EntityAutoLoader::EntityAutoLoader(Network::NetworkInterface & networkInterface, InitProgressHandler* pInitProgressHandler):
-networkInterface_(networkInterface),
 pInitProgressHandler_(pInitProgressHandler),
 entityTypes_(),
 start_(0),
 end_(0),
 querying_(false)
 {
+	(void)networkInterface;
+
 	ENGINE_COMPONENT_INFO& dbcfg = g_kbeSrvConfig.getDBMgr();
 
 	std::vector<DBInterfaceInfo>::iterator dbinfo_iter = dbcfg.dbInterfaceInfos.begin();
@@ -56,6 +76,17 @@ void EntityAutoLoader::onEntityAutoLoadCBFromDBMgr(Network::Channel* pChannel, M
 
 	int size = 0;
 	s >> size;
+	ENTITY_SCRIPT_UID entityType;
+	s >> entityType;
+	querying_ = false;
+	if (size < 0)
+	{
+		ERROR_MSG(fmt::format("EntityAutoLoader: query failed, dbInterface={}, entityType={}, start={}.\n",
+			dbInterfaceIndex, entityType, start_));
+		if (pInitProgressHandler_)
+			pInitProgressHandler_->setError();
+		return;
+	}
 
 	if(size >= LOAD_ENTITY_SIZE)
 	{
@@ -70,11 +101,6 @@ void EntityAutoLoader::onEntityAutoLoadCBFromDBMgr(Network::Channel* pChannel, M
 		(*entityTypes_.begin()).erase((*entityTypes_.begin()).begin());
 	}
 
-	querying_ = false;
-
-	ENTITY_SCRIPT_UID entityType;
-	s >> entityType;
-
 	for(int i=0; i<size; ++i)
 	{
 		DBID dbid;
@@ -88,7 +114,8 @@ void EntityAutoLoader::onEntityAutoLoadCBFromDBMgr(Network::Channel* pChannel, M
 												EntityDef::findScriptModule(entityType)->getName(),
 												dbid);
 
-			if(pyResult != NULL) {
+			if(pyResult != NULL)
+			{
 				AsyncioHelper::submitCoroutine(pyResult);
 				Py_DECREF(pyResult);
 			}
@@ -102,8 +129,13 @@ void EntityAutoLoader::onEntityAutoLoadCBFromDBMgr(Network::Channel* pChannel, M
 		}
 		else
 		{
-			Baseapp::getSingleton().createEntityAnywhereFromDBID(EntityDef::findScriptModule(entityType)->getName(), dbid, NULL, 
-				g_kbeSrvConfig.dbInterfaceIndex2dbInterfaceName(dbInterfaceIndex));
+			if (!Baseapp::getSingleton().createEntityAnywhereFromDBID(EntityDef::findScriptModule(entityType)->getName(),
+				dbid, nullptr, g_kbeSrvConfig.dbInterfaceIndex2dbInterfaceName(dbInterfaceIndex)))
+			{
+				SCRIPT_ERROR_CHECK();
+				if (pInitProgressHandler_)
+					pInitProgressHandler_->setError();
+			}
 		}
 	}
 }

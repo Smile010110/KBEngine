@@ -27,7 +27,7 @@ namespace KBEngine
 	public class KBEngineApp
 	{
 		public static KBEngineApp app = null;
-		private NetworkInterfaceBase _networkInterface = null;
+		private NetworkSession _networkSession = null;
 		
 		KBEngineArgs _args = null;
 		
@@ -73,7 +73,8 @@ namespace KBEngine
 		{
 			TCP = 0,
 			KCP = 1,
-			UNITY_WEB_SOCKET = 2,
+			CUSTOM = 2,
+			CUSTOM_ALL = 3,
 		}
 
 
@@ -130,8 +131,7 @@ namespace KBEngine
 		// 所有服务端错误码对应的错误描述
 		private ServerErrorDescrs _serverErrs = new ServerErrorDescrs(); 
 		
-		private System.DateTime _lastTickTime = System.DateTime.Now;
-		private System.DateTime _lastTickCBTime = System.DateTime.Now;
+		private readonly HeartbeatState _heartbeatState = new HeartbeatState();
 		private System.DateTime _lastUpdateToServerTime = System.DateTime.Now;
 		
 		//上传玩家信息到服务器间隔，单位毫秒
@@ -139,7 +139,7 @@ namespace KBEngine
 		private const int _1MS_TO_100NS = 10000;
 
 		//加密过滤器
-		private EncryptionFilter _filter = null;
+		private INetworkFrameCodec _filter = null;
 
 		// 玩家当前所在空间的id， 以及空间对应的资源
 		public UInt32 spaceID = 0;
@@ -151,13 +151,24 @@ namespace KBEngine
 		
 		public KBEngineApp(KBEngineArgs args)
 		{
+			if (args == null)
+				throw new ArgumentNullException(nameof(args));
 			if (app != null)
 				throw new Exception("Only one instance of KBEngineApp!");
 			
 			app = this;
-			Event.outEventsImmediately = !args.isMultiThreads;
-
-			initialize(args);
+			try
+			{
+				Event.outEventsImmediately = !args.isMultiThreads;
+				initialize(args);
+			}
+			catch
+			{
+				// 初始化失败不能留下一个不可用的全局实例，否则修正参数后也无法重新创建 SDK。
+				// Failed initialization must not leave a poisoned singleton that prevents retrying with corrected arguments.
+				app = null;
+				throw;
+			}
 		}
 
 		public static KBEngineApp getSingleton() 
@@ -172,6 +183,14 @@ namespace KBEngine
 
 		public virtual bool initialize(KBEngineArgs args)
 		{
+			if (args == null)
+				throw new ArgumentNullException(nameof(args));
+			if ((args.networkType == NETWORK_TYPE.CUSTOM || args.networkType == NETWORK_TYPE.CUSTOM_ALL) &&
+				args.customNetworkProviderFactory == null)
+			{
+				throw new InvalidOperationException("CUSTOM network mode requires customNetworkProviderFactory.");
+			}
+
 			_args = args;
 			_updatePlayerToServerPeroid = (float)_args.syncPlayerMS;
 
@@ -189,14 +208,103 @@ namespace KBEngine
 		{
 			_filter = null;
 			Messages.init();
-			if (_args.networkType is NETWORK_TYPE.TCP or NETWORK_TYPE.KCP)
+		}
+
+		private void connectSession(
+			NetworkConnectionRole role,
+			NetworkEndpoint endpoint,
+			Action<string, int, bool, object> callback)
+		{
+			int port = _args.networkType == NETWORK_TYPE.KCP && role == NetworkConnectionRole.Baseapp
+				? endpoint.UdpPort
+				: endpoint.TcpPort;
+
+			if (_networkSession != null)
 			{
-				_networkInterface = new NetworkInterfaceTCP();
-			}else if (_args.networkType is NETWORK_TYPE.UNITY_WEB_SOCKET)
-			{
-				_networkInterface = new NetworkInterfaceUnityWS();
+				_networkSession.Reset();
+				_networkSession = null;
 			}
-			
+
+			try
+			{
+				NetworkProviderContext context = new NetworkProviderContext(role, endpoint, _args, serverVersion);
+				int maximumMessageSize = _args.getMessageMaxSize();
+				if (maximumMessageSize <= 0)
+					throw new InvalidOperationException("MESSAGE_MAX must be greater than zero.");
+
+				INetworkProvider provider = createNetworkProvider(context);
+				NetworkSession session = new NetworkSession(
+					role,
+					endpoint,
+					provider,
+					maximumMessageSize,
+					onNetworkSessionClosed);
+				_networkSession = session;
+
+				session.Connect((success, closeInfo) =>
+				{
+					if (!Object.ReferenceEquals(session, _networkSession))
+						return;
+
+					if (!success && closeInfo != null)
+						KBELog.ERROR_MSG("KBEngine::connectSession(): " + closeInfo.Message +
+							(closeInfo.Exception == null ? string.Empty : " " + closeInfo.Exception));
+
+					Event.fireAll(EventOutTypes.onConnectionState, success);
+					callback?.Invoke(endpoint.Host, port, success, null);
+				});
+			}
+			catch (Exception exception)
+			{
+				KBELog.ERROR_MSG("KBEngine::connectSession(): provider creation failed: " + exception);
+				Event.fireAll(EventOutTypes.onConnectionState, false);
+				callback?.Invoke(endpoint.Host, port, false, null);
+			}
+		}
+
+		private INetworkProvider createNetworkProvider(NetworkProviderContext context)
+		{
+			switch (_args.networkType)
+			{
+				case NETWORK_TYPE.TCP:
+					return new TcpNetworkProvider(context);
+
+				case NETWORK_TYPE.KCP:
+					if (context.Role == NetworkConnectionRole.Loginapp)
+						return new TcpNetworkProvider(context);
+					if (context.Endpoint.UdpPort == 0)
+						throw new InvalidOperationException("KCP baseapp connection requires a non-zero UDP port.");
+					return new KcpNetworkProvider(context);
+
+				case NETWORK_TYPE.CUSTOM:
+					if (context.Role == NetworkConnectionRole.Loginapp)
+						return new TcpNetworkProvider(context);
+					return createCustomNetworkProvider(context);
+
+				case NETWORK_TYPE.CUSTOM_ALL:
+					return createCustomNetworkProvider(context);
+
+				default:
+					throw new InvalidOperationException("Unsupported network type: " + _args.networkType);
+			}
+		}
+
+		private INetworkProvider createCustomNetworkProvider(NetworkProviderContext context)
+		{
+			if (_args.customNetworkProviderFactory == null)
+				throw new InvalidOperationException("CUSTOM network mode requires customNetworkProviderFactory.");
+
+			INetworkProvider provider = _args.customNetworkProviderFactory.Create(context);
+			return provider ?? throw new InvalidOperationException("The custom network provider factory returned null.");
+		}
+
+		private void onNetworkSessionClosed(NetworkSession session, NetworkCloseInfo closeInfo)
+		{
+			if (closeInfo != null)
+				KBELog.ERROR_MSG("KBEngine::onNetworkSessionClosed(): " + closeInfo.Message +
+					(closeInfo.Exception == null ? string.Empty : " " + closeInfo.Exception));
+
+			Event.fireIn("_closeNetwork", new object[] { session });
 		}
 		
 		void installEvents()
@@ -232,9 +340,9 @@ namespace KBEngine
 			KBEngineApp.app = null;
 		}
 		
-		public NetworkInterfaceBase networkInterface()
+		public NetworkSession networkSession()
 		{
-			return _networkInterface;
+			return _networkSession;
 		}
 		
 		public byte[] serverdatas()
@@ -276,25 +384,18 @@ namespace KBEngine
 			_entityIDAliasIDList.Clear();
 			_bufferedCreateEntityMessages.Clear();
 			
-			_lastTickTime = System.DateTime.Now;
-			_lastTickCBTime = System.DateTime.Now;
+			resetHeartbeatState();
 			_lastUpdateToServerTime = System.DateTime.Now;
 			
 			spaceID = 0;
 			spaceResPath = "";
 			isLoadedGeometry = false;
 			
-			if (_networkInterface != null)
-				_networkInterface.reset();
+			if (_networkSession != null)
+				_networkSession.Reset();
 
+			_networkSession = null;
 			_filter = null;
-			if (_args.networkType is NETWORK_TYPE.TCP or NETWORK_TYPE.KCP)
-			{
-				_networkInterface = new NetworkInterfaceTCP();
-			}else if (_args.networkType is NETWORK_TYPE.UNITY_WEB_SOCKET)
-			{
-				_networkInterface = new NetworkInterfaceUnityWS();
-			}
 			
 			_spacedatas.Clear();
 		}
@@ -311,8 +412,8 @@ namespace KBEngine
 		public virtual void process()
 		{
 			// 处理网络
-			if (_networkInterface != null)
-				_networkInterface.process();
+			if (_networkSession != null)
+				_networkSession.Process();
 			
 			// 处理外层抛入的事件
 			Event.processInEvents();
@@ -333,9 +434,17 @@ namespace KBEngine
 			return null;
 		}
 
-		public void _closeNetwork(NetworkInterfaceBase networkInterface)
+		public void _closeNetwork(NetworkSession networkSession)
 		{
-			networkInterface.close();
+			// 迟到的旧 Session 事件只能静默释放，不能关闭后来建立的新连接。
+			// A late event from an old session may only release that session; it cannot close a newer connection.
+			if (!Object.ReferenceEquals(networkSession, _networkSession))
+			{
+				networkSession.Reset();
+				return;
+			}
+
+			networkSession.Close();
 		}
 		
 		/*
@@ -343,29 +452,28 @@ namespace KBEngine
 		*/
 		public void sendTick()
 		{
-			if(_networkInterface == null || _networkInterface.connected == false)
+			if(_networkSession == null || !_networkSession.Connected)
 				return;
 
-			TimeSpan span = DateTime.Now - _lastTickTime;
+			long now = HeartbeatState.timestamp();
 			
 			// 更新玩家的位置与朝向到服务端
 			updatePlayerToServer();
 			
-			if(_args.serverHeartbeatTick > 0 && span.Seconds > _args.serverHeartbeatTick)
+			if(_args.serverHeartbeatTick > 0 && _heartbeatState.isDue(now, _args.serverHeartbeatTick))
 			{
-				span = _lastTickCBTime - _lastTickTime;
-				
-				// 如果心跳回调接收时间小于心跳发送时间，说明没有收到回调
-				// 此时应该通知客户端掉线了
-				if(span.Seconds < 0)
+				// 显式 pending 状态避免使用墙钟时间隐式推断响应；系统时间跳变和超过 59 秒的间隔都不会改变超时语义。
+				// Explicit pending state avoids inferring replies from wall-clock timestamps, so clock changes and intervals above 59 seconds cannot alter timeout semantics.
+				if(_heartbeatState.replyPending)
 				{
 					KBELog.ERROR_MSG("sendTick: Receive appTick timeout!");
-					_networkInterface.close();
+					_networkSession.Close();
 					return;
 				}
 
 				Message Loginapp_onClientActiveTickMsg = null;
 				Message Baseapp_onClientActiveTickMsg = null;
+				bool heartbeatSent = false;
 				
 				Messages.messages.TryGetValue("Loginapp_onClientActiveTick", out Loginapp_onClientActiveTickMsg);
 				Messages.messages.TryGetValue("Baseapp_onClientActiveTick", out Baseapp_onClientActiveTickMsg);
@@ -376,7 +484,7 @@ namespace KBEngine
 					{
 						Bundle bundle = Bundle.createObject();
 						bundle.newMessage(Messages.messages["Loginapp_onClientActiveTick"]);
-						bundle.send(_networkInterface);
+						heartbeatSent = bundle.send(_networkSession);
 					}
 				}
 				else
@@ -385,12 +493,19 @@ namespace KBEngine
 					{
 						Bundle bundle = Bundle.createObject();
 						bundle.newMessage(Messages.messages["Baseapp_onClientActiveTick"]);
-						bundle.send(_networkInterface);
+						heartbeatSent = bundle.send(_networkSession);
 					}
 				}
 				
-				_lastTickTime = System.DateTime.Now;
+				_heartbeatState.markAttempt(now, heartbeatSent);
 			}
+		}
+
+		private void resetHeartbeatState()
+		{
+			// 连接切换和协议握手会重建网络接口；在新链路上不能继承旧链路尚未完成的心跳请求。
+			// Connection transitions and protocol handshakes rebuild the network interface, so a new link must not inherit an outstanding heartbeat from the old link.
+			_heartbeatState.reset(HeartbeatState.timestamp());
 		}
 
 		/*
@@ -398,7 +513,7 @@ namespace KBEngine
 		*/
 		public void Client_onAppActiveTickCB()
 		{
-			_lastTickCBTime = System.DateTime.Now;
+			_heartbeatState.markReply();
 		}
 
 		/*
@@ -416,15 +531,15 @@ namespace KBEngine
 
 			if (_args.networkEncryptType == NETWORK_ENCRYPT_TYPE.ENCRYPT_TYPE_BLOWFISH)
 			{
-				_filter = new BlowfishFilter();
-				_encryptedKey = ((BlowfishFilter)_filter).key();
-				_networkInterface.setFilter(null);
+				_filter = new BlowfishFrameCodec();
+				_encryptedKey = ((BlowfishFrameCodec)_filter).Key;
+				_networkSession.SetFrameCodec(null);
 			}
 
 			bundle.writeString(clientVersion);
 			bundle.writeString(clientScriptVersion);
 			bundle.writeBlob(_encryptedKey);
-			bundle.send(_networkInterface);
+			bundle.send(_networkSession);
 		}
 
 		/*
@@ -465,7 +580,7 @@ namespace KBEngine
 
 			if (_args.networkEncryptType == NETWORK_ENCRYPT_TYPE.ENCRYPT_TYPE_BLOWFISH)
 			{
-				_networkInterface.setFilter(_filter);
+				_networkSession.SetFrameCodec(_filter);
 				_filter = null;
 			}
 
@@ -505,23 +620,6 @@ namespace KBEngine
 			// 无需实现，已由插件生成静态代码
 		}
 
-		public void Client_onImportClientSDK(MemoryStream stream)
-		{
-			int remainingFiles = 0;
-			remainingFiles = stream.readInt32();
-
-			string fileName;
-			fileName = stream.readString();
-
-			int fileSize = 0;
-			fileSize = stream.readInt32();
-
-			byte[] fileDatas = new byte[0];
-			fileDatas = stream.readBlob();
-
-			Event.fireIn("onImportClientSDK", remainingFiles, fileName, fileSize, fileDatas);
-		}
-		
 		/*
 			引擎版本不匹配
 		*/
@@ -573,7 +671,10 @@ namespace KBEngine
 			if(noconnect)
 			{
 				reset();
-				_networkInterface.connectTo(_args.ip, _args.port, onConnectTo_loginapp_callback, null,_args.domainMapping,_args.portMapping);
+				connectSession(
+					NetworkConnectionRole.Loginapp,
+					new NetworkEndpoint(_args.ip, _args.port, 0),
+					onConnectTo_loginapp_callback);
 			}
 			else
 			{
@@ -584,13 +685,13 @@ namespace KBEngine
 				bundle.writeBlob(KBEngineApp.app._clientdatas);
 				bundle.writeString(username);
 				bundle.writeString(password);
-				bundle.send(_networkInterface);
+				bundle.send(_networkSession);
 			}
 		}
 		
 		private void onConnectTo_loginapp_callback(string ip, int port, bool success, object userData)
 		{
-			_lastTickCBTime = System.DateTime.Now;
+			resetHeartbeatState();
 			
 			if(!success)
 			{
@@ -608,7 +709,7 @@ namespace KBEngine
 		
 		private void onLogin_loginapp()
 		{
-			_lastTickCBTime = System.DateTime.Now;
+			resetHeartbeatState();
 			login_loginapp(false);
 		}
 		
@@ -620,25 +721,10 @@ namespace KBEngine
 			if(noconnect)
 			{
 				Event.fireOut(EventOutTypes.onLoginBaseapp);
-				
-				_networkInterface.reset();
-
-				if (_args.networkType is NETWORK_TYPE.TCP)
-				{
-					_networkInterface = new NetworkInterfaceTCP();
-					
-					_networkInterface.connectTo(baseappIP, baseappTcpPort, onConnectTo_baseapp_callback, null,_args.domainMapping,_args.portMapping);
-				}else if (_args.networkType is NETWORK_TYPE.KCP)
-				{
-					_networkInterface = new NetworkInterfaceKCP();
-					
-					_networkInterface.connectTo(baseappIP, baseappUdpPort, onConnectTo_baseapp_callback, null,_args.domainMapping,_args.portMapping);
-				}else if (_args.networkType is NETWORK_TYPE.UNITY_WEB_SOCKET)
-				{
-					_networkInterface = new NetworkInterfaceUnityWS();
-					_networkInterface.connectTo(baseappIP, baseappTcpPort, onConnectTo_baseapp_callback, null,_args.domainMapping,_args.portMapping);
-				}
-				
+				connectSession(
+					NetworkConnectionRole.Baseapp,
+					new NetworkEndpoint(baseappIP, baseappTcpPort, baseappUdpPort),
+					onConnectTo_baseapp_callback);
 			}
 			else
 			{
@@ -646,13 +732,13 @@ namespace KBEngine
 				bundle.newMessage(Messages.messages["Baseapp_loginBaseapp"]);
 				bundle.writeString(username);
 				bundle.writeString(password);
-				bundle.send(_networkInterface);
+				bundle.send(_networkSession);
 			}
 		}
 
 		private void onConnectTo_baseapp_callback(string ip, int port, bool success, object userData)
 		{
-			_lastTickCBTime = System.DateTime.Now;
+			resetHeartbeatState();
 			
 			if(!success)
 			{
@@ -670,7 +756,7 @@ namespace KBEngine
 		
 		private void onLogin_baseapp()
 		{
-			_lastTickCBTime = System.DateTime.Now;
+			resetHeartbeatState();
 			login_baseapp(false);
 		}
 		
@@ -680,31 +766,17 @@ namespace KBEngine
 		*/
 		public void reloginBaseapp()
 		{
-			_lastTickTime = System.DateTime.Now;
-			_lastTickCBTime = System.DateTime.Now;
+			resetHeartbeatState();
 
-			if(_networkInterface.valid())
+			if(_networkSession != null && _networkSession.Connected)
 				return;
 
 			Event.fireAll(EventOutTypes.onReloginBaseapp);
 
-			_networkInterface.reset();
-
-			if (_args.networkType is NETWORK_TYPE.TCP)
-			{
-				_networkInterface = new NetworkInterfaceTCP();
-				
-				_networkInterface.connectTo(baseappIP, baseappTcpPort, onReConnectTo_baseapp_callback, null,_args.domainMapping,_args.portMapping);
-			}else if (_args.networkType is NETWORK_TYPE.KCP)
-			{
-				_networkInterface = new NetworkInterfaceKCP();
-				
-				_networkInterface.connectTo(baseappIP, baseappUdpPort, onReConnectTo_baseapp_callback, null,_args.domainMapping,_args.portMapping);
-			}else if (_args.networkType is NETWORK_TYPE.UNITY_WEB_SOCKET)
-			{
-				_networkInterface = new NetworkInterfaceUnityWS();	
-				_networkInterface.connectTo(baseappIP, baseappTcpPort, onReConnectTo_baseapp_callback, null,_args.domainMapping,_args.portMapping);
-			}
+			connectSession(
+				NetworkConnectionRole.Baseapp,
+				new NetworkEndpoint(baseappIP, baseappTcpPort, baseappUdpPort),
+				onReConnectTo_baseapp_callback);
 		}
 
 		private void onReConnectTo_baseapp_callback(string ip, int port, bool success, object userData)
@@ -723,9 +795,9 @@ namespace KBEngine
 			bundle.writeString(password);
 			bundle.writeUint64(entity_uuid);
 			bundle.writeInt32(entity_id);
-			bundle.send(_networkInterface);
+			bundle.send(_networkSession);
 			
-			_lastTickCBTime = System.DateTime.Now;
+			resetHeartbeatState();
 		}
 
 		/*
@@ -737,7 +809,7 @@ namespace KBEngine
 			bundle.newMessage(Messages.messages["Baseapp_logoutBaseapp"]);
 			bundle.writeUint64(entity_uuid);
 			bundle.writeInt32(entity_id);
-			bundle.send(_networkInterface);
+			bundle.send(_networkSession);
 		}
 
 		/*
@@ -753,7 +825,7 @@ namespace KBEngine
 			KBELog.DEBUG_MSG("KBEngine::onOpenLoginapp_resetpassword: successfully!");
 			currserver = "loginapp";
 			currstate = "resetpassword";
-			_lastTickCBTime = System.DateTime.Now;
+			resetHeartbeatState();
 
 			resetpassword_loginapp(false);
 		}
@@ -775,20 +847,23 @@ namespace KBEngine
 			if(noconnect)
 			{
 				reset();
-				_networkInterface.connectTo(_args.ip, _args.port, onConnectTo_resetpassword_callback, null,_args.domainMapping,_args.portMapping);
+				connectSession(
+					NetworkConnectionRole.Loginapp,
+					new NetworkEndpoint(_args.ip, _args.port, 0),
+					onConnectTo_resetpassword_callback);
 			}
 			else
 			{
 				Bundle bundle = Bundle.createObject();
 				bundle.newMessage(Messages.messages["Loginapp_reqAccountResetPassword"]);
 				bundle.writeString(username);
-				bundle.send(_networkInterface);
+				bundle.send(_networkSession);
 			}
 		}
 
 		private void onConnectTo_resetpassword_callback(string ip, int port, bool success, object userData)
 		{
-			_lastTickCBTime = System.DateTime.Now;
+			resetHeartbeatState();
 			
 			if(!success)
 			{
@@ -823,7 +898,7 @@ namespace KBEngine
 			bundle.writeInt32(entity_id);
 			bundle.writeString(password);
 			bundle.writeString(emailAddress);
-			bundle.send(_networkInterface);
+			bundle.send(_networkSession);
 		}
 
 		public void Client_onReqAccountBindEmailCB(UInt16 failcode)
@@ -849,7 +924,7 @@ namespace KBEngine
 			bundle.writeInt32(entity_id);
 			bundle.writeString(old_password);
 			bundle.writeString(new_password);
-			bundle.send(_networkInterface);
+			bundle.send(_networkSession);
 		}
 
 		public void Client_onReqAccountNewPasswordCB(UInt16 failcode)
@@ -882,7 +957,10 @@ namespace KBEngine
 			if(noconnect)
 			{
 				reset();
-				_networkInterface.connectTo(_args.ip, _args.port, onConnectTo_createAccount_callback, null,_args.domainMapping,_args.portMapping);
+				connectSession(
+					NetworkConnectionRole.Loginapp,
+					new NetworkEndpoint(_args.ip, _args.port, 0),
+					onConnectTo_createAccount_callback);
 			}
 			else
 			{
@@ -891,7 +969,7 @@ namespace KBEngine
 				bundle.writeString(username);
 				bundle.writeString(password);
 				bundle.writeBlob(KBEngineApp.app._clientdatas);
-				bundle.send(_networkInterface);
+				bundle.send(_networkSession);
 			}
 		}
 
@@ -900,14 +978,14 @@ namespace KBEngine
 			KBELog.DEBUG_MSG("KBEngine::onOpenLoginapp_createAccount: successfully!");
 			currserver = "loginapp";
 			currstate = "createAccount";
-			_lastTickCBTime = System.DateTime.Now;
+			resetHeartbeatState();
 			
 			createAccount_loginapp(false);
 		}
 		
 		private void onConnectTo_createAccount_callback(string ip, int port, bool success, object userData)
 		{
-			_lastTickCBTime = System.DateTime.Now;
+			resetHeartbeatState();
 			
 			if(!success)
 			{
@@ -1108,6 +1186,14 @@ namespace KBEngine
 		public void Client_onUpdatePropertysOptimized(MemoryStream stream)
 		{
 			Int32 eid = getViewEntityIDFromStream(stream);
+			if(eid == 0)
+			{
+				// An unresolved alias is a stale update; never create a cache entry for entity 0.
+				// 别名无法解析时属于过期更新，不能为实体 0 创建缓存。
+				stream.done();
+				return;
+			}
+
 			onUpdatePropertys_(eid, stream);
 		}
 		
@@ -1129,14 +1215,17 @@ namespace KBEngine
 				MemoryStream entityMessage = null;
 				if(_bufferedCreateEntityMessages.TryGetValue(eid, out entityMessage))
 				{
-					KBELog.ERROR_MSG("KBEngine::Client_onUpdatePropertys: entity(" + eid + ") not found!");
+					// CellApp messages can converge before EnterWorld; retain every complete property payload in wire order.
+					// 多个 CellApp 消息可能在 EnterWorld 前汇聚，必须按线序保留每一条完整属性 payload。
+					entityMessage.append(stream.data(), (UInt32)stream.rpos, stream.length());
 					return;
 				}
 
 				MemoryStream stream1 = MemoryStream.createObject();
-				stream1.wpos = stream.wpos;
-				stream1.rpos = stream.rpos - 4;
-				Array.Copy(stream.data(), stream1.data(), stream.wpos);
+				// Normalize the cached header so optimized (1-byte alias) and normal (4-byte ID) updates replay identically.
+				// 统一缓存头部，确保优化消息（1 字节别名）与普通消息（4 字节 ID）回放行为一致。
+				stream1.writeInt32(eid);
+				stream1.append(stream.data(), (UInt32)stream.rpos, stream.length());
 				_bufferedCreateEntityMessages[eid] = stream1;
 				return;
 			}
@@ -1487,7 +1576,7 @@ namespace KBEngine
 				bundle.writeFloat((float)z);
 				bundle.writeUint8((Byte)(playerEntity.isOnGround == true ? 1 : 0));
 				bundle.writeUint32(spaceID);
-				bundle.send(_networkInterface);
+				bundle.send(_networkSession);
 			}
 
 			// 开始同步所有被控制了的entity的位置
@@ -1532,7 +1621,7 @@ namespace KBEngine
 					bundle.writeFloat((float)z);
 					bundle.writeUint8((Byte)(entity.isOnGround == true ? 1 : 0));
 					bundle.writeUint32(spaceID);
-					bundle.send(_networkInterface);
+					bundle.send(_networkSession);
 				}
 			}
 		}
@@ -2417,7 +2506,7 @@ namespace KBEngine
 		{
 
 			KBEngineApp app_;
-			public bool over = false;
+			public volatile bool over = false;
 			
 			public KBEThread(KBEngineApp app)
 			{
@@ -2453,7 +2542,7 @@ namespace KBEngine
 		private static float threadUpdatePeriod = 1000f / threadUpdateHZ;
 		
 		// 插件是否退出
-		private bool _isbreak = false;
+		private volatile bool _isbreak = false;
 		
 		private System.DateTime _lasttime = System.DateTime.Now;
 
@@ -2528,18 +2617,18 @@ namespace KBEngine
 		{
 			KBELog.WARNING_MSG("KBEngineAppThread::destroy()");
 			breakProcess();
-			
-			int i = 0;
-			while(!kbethread.over && i < 50)
+
+			if (_t != null)
 			{
-				Thread.Sleep(100);
-				i += 1;
+				// 线程只执行非阻塞 process 与短暂 Sleep，协作退出可避免 Thread.Abort 在现代 .NET 上直接抛出平台异常。
+				// The worker only performs nonblocking process calls and short sleeps, so cooperative exit avoids Thread.Abort platform failures on modern .NET.
+				if (_t != Thread.CurrentThread && !_t.Join(TimeSpan.FromSeconds(5)))
+					throw new TimeoutException("KBEngine worker thread did not stop within 5 seconds.");
+
+				// destroy 可能由工作线程事件回调触发；该路径不能 Join 自身，break 标记会让当前 process 返回后自然退出。
+				// destroy may run from a worker-thread event callback; that path cannot join itself, and the break flag exits naturally after the current process call returns.
+				_t = null;
 			}
-			
-			if(_t != null)
-				_t.Abort();
-			
-			_t = null;
 
 			base.destroy();
 		}

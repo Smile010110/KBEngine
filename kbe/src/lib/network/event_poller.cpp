@@ -1,20 +1,37 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "event_poller.h"
+#include "poller_epoll.h"
 #include "poller_iocp.h"
 #include "poller_kqueue.h"
 #include "poller_io_uring.h"
 #include "helper/profile.h"
+#include <cstdlib>
+#include <memory>
 
 namespace KBEngine { 
 namespace Network
 {
 	
-#if KBE_PLATFORM == PLATFORM_APPLE
-#define HAS_KQUEUE
-#endif
-
 //-------------------------------------------------------------------------------------
 EventPoller::EventPoller() : 
 	fdReadHandlers_(), 
@@ -29,7 +46,7 @@ EventPoller::~EventPoller()
 }
 
 //-------------------------------------------------------------------------------------
-bool EventPoller::registerForRead(int fd,
+bool EventPoller::registerForRead(KBESOCKET fd,
 		InputNotificationHandler * handler)
 {
 	if (!this->doRegisterForRead(fd))
@@ -43,7 +60,7 @@ bool EventPoller::registerForRead(int fd,
 }
 
 //-------------------------------------------------------------------------------------
-bool EventPoller::registerForWrite(int fd,
+bool EventPoller::registerForWrite(KBESOCKET fd,
 		OutputNotificationHandler * handler)
 {
 	if (!this->doRegisterForWrite(fd))
@@ -57,15 +74,15 @@ bool EventPoller::registerForWrite(int fd,
 }
 
 //-------------------------------------------------------------------------------------
-bool EventPoller::deregisterForRead(int fd)
+bool EventPoller::deregisterForRead(KBESOCKET fd, bool preserveWrites)
 {
 	fdReadHandlers_.erase(fd);
 
-	return this->doDeregisterForRead(fd);
+	return this->doDeregisterForRead(fd, preserveWrites);
 }
 
 //-------------------------------------------------------------------------------------
-bool EventPoller::deregisterForWrite(int fd)
+bool EventPoller::deregisterForWrite(KBESOCKET fd)
 {
 	fdWriteHandlers_.erase(fd);
 
@@ -73,7 +90,7 @@ bool EventPoller::deregisterForWrite(int fd)
 }
 
 //-------------------------------------------------------------------------------------
-bool EventPoller::triggerRead(int fd)	
+bool EventPoller::triggerRead(KBESOCKET fd)
 {
 	FDReadHandlers::iterator iter = fdReadHandlers_.find(fd);
 
@@ -88,7 +105,7 @@ bool EventPoller::triggerRead(int fd)
 }
 
 //-------------------------------------------------------------------------------------
-bool EventPoller::triggerWrite(int fd)	
+bool EventPoller::triggerWrite(KBESOCKET fd)
 {
 	FDWriteHandlers::iterator iter = fdWriteHandlers_.find(fd);
 
@@ -103,7 +120,7 @@ bool EventPoller::triggerWrite(int fd)
 }
 
 //-------------------------------------------------------------------------------------
-bool EventPoller::triggerError(int fd)
+bool EventPoller::triggerError(KBESOCKET fd)
 {
 	if (!this->triggerRead(fd))
 	{
@@ -113,15 +130,27 @@ bool EventPoller::triggerError(int fd)
 	return true;
 }
 
+void EventPoller::triggerWriteError(KBESOCKET fd, int errorCode)
+{
+	if (auto* handler = findForWrite(fd))
+		handler->handleOutputError(fd, errorCode);
+}
+
+void EventPoller::recordWriteProgress(KBESOCKET fd, size_t bytes)
+{
+	if (auto* handler = findForWrite(fd))
+		handler->recordOutputProgress(bytes);
+}
+
 //-------------------------------------------------------------------------------------
-bool EventPoller::isRegistered(int fd, bool isForRead) const
+bool EventPoller::isRegistered(KBESOCKET fd, bool isForRead) const
 {
 	return isForRead ? (fdReadHandlers_.find(fd) != fdReadHandlers_.end()) : 
 		(fdWriteHandlers_.find(fd) != fdWriteHandlers_.end());
 }
 
 //-------------------------------------------------------------------------------------
-InputNotificationHandler* EventPoller::findForRead(int fd)
+InputNotificationHandler* EventPoller::findForRead(KBESOCKET fd)
 {
 	FDReadHandlers::iterator iter = fdReadHandlers_.find(fd);
 	
@@ -132,7 +161,7 @@ InputNotificationHandler* EventPoller::findForRead(int fd)
 }
 
 //-------------------------------------------------------------------------------------
-OutputNotificationHandler* EventPoller::findForWrite(int fd)
+OutputNotificationHandler* EventPoller::findForWrite(KBESOCKET fd)
 {
 	FDWriteHandlers::iterator iter = fdWriteHandlers_.find(fd);
 	
@@ -149,50 +178,61 @@ int EventPoller::getFileDescriptor() const
 }
 
 //-------------------------------------------------------------------------------------
-bool EventPoller::takeAcceptedSocket(int fd, KBESOCKET& acceptedSocket)
+const char* EventPoller::ioModelName() const
 {
-	// 默认 poller 不保存 accept completion，保留接口给 completion adapter 覆盖。
+	return EventPoller::defaultIOModelName();
+}
+
+//-------------------------------------------------------------------------------------
+bool EventPoller::supportsCompletion() const
+{
+	return false;
+}
+
+// 这些默认实现刻意保持无操作，确保旧 select/epoll 后端在完成模型接入期间可以继续编译和运行。
+// These default implementations are intentionally no-ops so legacy select/epoll backends keep compiling and running while completion support is introduced.
+
+//-------------------------------------------------------------------------------------
+bool EventPoller::takeAcceptedSocket(KBESOCKET fd, KBESOCKET& acceptedSocket)
+{
 	(void)fd;
 	(void)acceptedSocket;
 	return false;
 }
 
 //-------------------------------------------------------------------------------------
-bool EventPoller::takeTcpReceivedData(int fd, std::vector<char>& data, bool& disconnected, int& errorCode)
+bool EventPoller::takeTcpReceivedData(KBESOCKET fd, std::vector<char>& data, bool& disconnected, int& errorCode)
 {
-	// 默认 poller 不保存 TCP completion，调用方会按旧同步路径处理。
 	(void)fd;
 	(void)data;
-	(void)disconnected;
-	(void)errorCode;
+	disconnected = false;
+	errorCode = 0;
 	return false;
 }
 
 //-------------------------------------------------------------------------------------
-bool EventPoller::takeUdpReceivedData(int fd, std::vector<char>& data, Address& srcAddr, int& errorCode)
+bool EventPoller::takeUdpReceivedData(KBESOCKET fd, std::vector<char>& data, Address& srcAddr, int& errorCode)
 {
-	// 默认 poller 不保存 UDP completion，调用方会按旧同步路径处理。
 	(void)fd;
 	(void)data;
 	(void)srcAddr;
-	(void)errorCode;
+	errorCode = 0;
 	return false;
 }
 
 //-------------------------------------------------------------------------------------
-bool EventPoller::queueTcpSend(int fd, const void* data, int len)
+bool EventPoller::queueTcpSend(KBESOCKET fd, const void* data, int len, size_t maxPendingBytes)
 {
-	// 默认 poller 不接管发送，返回 false 让调用方继续使用 EndPoint::send。
 	(void)fd;
 	(void)data;
 	(void)len;
+	(void)maxPendingBytes;
 	return false;
 }
 
 //-------------------------------------------------------------------------------------
-bool EventPoller::queueUdpSend(int fd, const void* data, int len, const Address& dstAddr)
+bool EventPoller::queueUdpSend(KBESOCKET fd, const void* data, int len, const Address& dstAddr)
 {
-	// 默认 poller 不接管发送，返回 false 让调用方继续使用 EndPoint::sendto。
 	(void)fd;
 	(void)data;
 	(void)len;
@@ -201,39 +241,103 @@ bool EventPoller::queueUdpSend(int fd, const void* data, int len, const Address&
 }
 
 //-------------------------------------------------------------------------------------
-bool EventPoller::hasPendingSend(int fd) const
+bool EventPoller::hasPendingSend(KBESOCKET fd) const
 {
-	// 默认 poller 没有内部发送队列。
 	(void)fd;
 	return false;
 }
 
 //-------------------------------------------------------------------------------------
-bool EventPoller::supportsCompletion() const
+uint32 EventPoller::pendingRearmCount() const
 {
-	// 只有 IOCP/io_uring/kqueue adapter 会声明自己完整接管 completion。
-	return false;
+	return 0;
 }
+
+//-------------------------------------------------------------------------------------
+uint64 EventPoller::rearmAttemptCount() const
+{
+	return 0;
+}
+
+//-------------------------------------------------------------------------------------
+uint64 EventPoller::rearmRetryCount() const
+{
+	return 0;
+}
+
+//-------------------------------------------------------------------------------------
+uint64 EventPoller::contextAllocationCount() const { return 0; }
+uint64 EventPoller::contextReuseCount() const { return 0; }
+uint64 EventPoller::contextOutstandingCount() const { return 0; }
+uint64 EventPoller::contextCachedCount() const { return 0; }
+uint64 EventPoller::contextPeakOutstandingCount() const { return 0; }
+uint64 EventPoller::contextOutstandingBytes() const { return 0; }
+uint64 EventPoller::contextCachedBytes() const { return 0; }
+uint64 EventPoller::tcpSendPendingBytes(KBESOCKET) const { return 0; }
+uint64 EventPoller::tcpSendLastProgressTime(KBESOCKET) const { return 0; }
+uint64 EventPoller::tcpSendOwnershipTransferCount() const { return 0; }
+uint64 EventPoller::tcpSendBatchCopyCount() const { return 0; }
+uint64 EventPoller::tcpSendBatchCopiedBytes() const { return 0; }
+uint64 EventPoller::tcpSendSubmissionCount() const { return 0; }
+uint64 EventPoller::tcpSendSubmittedBytes() const { return 0; }
+uint64 EventPoller::tcpSendMaxSubmissionBytes() const { return 0; }
+uint64 EventPoller::tcpSendInlineCompletionCount() const { return 0; }
+uint64 EventPoller::tcpSendBacklogBytes() const { return 0; }
+uint64 EventPoller::tcpSendBacklogPeakBytes() const { return 0; }
+uint64 EventPoller::tcpSendBackpressureCount() const { return 0; }
+uint64 EventPoller::tcpSendOversizedRejectCount() const { return 0; }
+uint64 EventPoller::tcpPartialSendCount() const { return 0; }
+uint64 EventPoller::receiveOwnershipTransferCount() const { return 0; }
+uint64 EventPoller::receiveOwnershipTransferredBytes() const { return 0; }
+uint64 EventPoller::udpSendBacklogBytes() const { return 0; }
+uint64 EventPoller::udpSendBacklogPeakBytes() const { return 0; }
+uint64 EventPoller::udpSendBackpressureCount() const { return 0; }
+uint64 EventPoller::completionProcessRounds() const { return 0; }
+uint64 EventPoller::completionProcessedCount() const { return 0; }
+uint64 EventPoller::completionLastBatchCount() const { return 0; }
+uint64 EventPoller::completionMaxBatchCount() const { return 0; }
+uint64 EventPoller::completionBudgetExhaustionCount() const { return 0; }
+uint64 EventPoller::completionConsecutiveBudgetExhaustions() const { return 0; }
+uint64 EventPoller::completionMaxConsecutiveBudgetExhaustions() const { return 0; }
+uint64 EventPoller::completionTimeBudgetExhaustionCount() const { return 0; }
+uint64 EventPoller::completionDequeueCallCount() const { return 0; }
+uint64 EventPoller::completionDequeuedCount() const { return 0; }
+uint64 EventPoller::completionMaxDequeuedBatchCount() const { return 0; }
+uint64 EventPoller::completionPendingLocalCount() const { return 0; }
+uint64 EventPoller::ioUringSubmitCallCount() const { return 0; }
+uint64 EventPoller::ioUringSubmitFailureCount() const { return 0; }
+uint64 EventPoller::ioUringSubmitPartialCount() const { return 0; }
+uint64 EventPoller::ioUringSqCapacityExhaustionCount() const { return 0; }
+uint64 EventPoller::ioUringSqDroppedCount() const { return 0; }
+uint64 EventPoller::ioUringCqOverflowCount() const { return 0; }
+uint64 EventPoller::ioUringCancelRequestCount() const { return 0; }
+uint64 EventPoller::ioUringCancelCompletionCount() const { return 0; }
+uint64 EventPoller::ioUringStaleCompletionCount() const { return 0; }
+uint64 EventPoller::ioUringUdpReceiveDepthDeficitCount() const { return 0; }
+uint64 EventPoller::ioUringUdpReceiveWouldBlockCount() const { return 0; }
+uint64 EventPoller::ioUringSqEntryCount() const { return 0; }
+uint64 EventPoller::ioUringCqEntryCount() const { return 0; }
 
 //-------------------------------------------------------------------------------------
 const char* EventPoller::defaultIOModelName()
 {
-	// 统一描述当前平台默认 IO 模型，启动日志和诊断代码都从这里取值。
 #if KBE_PLATFORM == PLATFORM_WIN32
-	return "IOCP completion";
+	return "iocp completion";
 #elif defined(__linux__)
 	return "io_uring completion";
 #elif defined(HAS_KQUEUE)
 	return "kqueue completion adapter";
+#elif defined(HAS_EPOLL)
+	return "epoll readiness";
 #else
-	return "unsupported completion";
-#endif
+	return "unsupported IO backend";
+#endif // KBE_PLATFORM == PLATFORM_WIN32
 }
 
 //-------------------------------------------------------------------------------------
-int EventPoller::maxFD() const
+KBESOCKET EventPoller::maxFD() const
 {
-	int readMaxFD = -1;
+	KBESOCKET readMaxFD = 0;
 
 	FDReadHandlers::const_iterator iFDReadHandler = fdReadHandlers_.begin();
 	while (iFDReadHandler != fdReadHandlers_.end())
@@ -246,7 +350,7 @@ int EventPoller::maxFD() const
 		++iFDReadHandler;
 	}
 
-	int writeMaxFD = -1;
+	KBESOCKET writeMaxFD = 0;
 
 	FDWriteHandlers::const_iterator iFDWriteHandler = fdWriteHandlers_.begin();
 	while (iFDWriteHandler != fdWriteHandlers_.end())
@@ -265,24 +369,37 @@ int EventPoller::maxFD() const
 //-------------------------------------------------------------------------------------
 EventPoller * EventPoller::create()
 {
-	static bool s_reportedIOModel = false;
-	if (!s_reportedIOModel)
-	{
-		// 每个进程只输出一次当前 IO 模型，避免多 dispatcher 组件重复刷启动日志。
-		INFO_MSG(fmt::format("EventPoller::create: using IO model: {}.\n", EventPoller::defaultIOModelName()));
-		s_reportedIOModel = true;
-	}
-
 #if KBE_PLATFORM == PLATFORM_WIN32
 	return new IocpPoller();
 #elif defined(__linux__)
-	return new IoUringPoller();
+	auto uring = std::make_unique<IoUringPoller>();
+	if (uring->getFileDescriptor() >= 0)
+		return uring.release();
+
+	const int error = uring->initializationError();
+	if (error == ENOSYS || error == EPERM || error == EACCES || error == ENOTSUP)
+	{
+		uring.reset();
+		WARNING_MSG(fmt::format("EventPoller: io_uring unavailable ({}, {}), using epoll.\n",
+			error, std::strerror(error)));
+		auto epoll = std::make_unique<EpollPoller>();
+		if (epoll->getFileDescriptor() >= 0)
+			return epoll.release();
+		const int epollError = errno;
+		ERROR_MSG(fmt::format("EventPoller: epoll initialization failed ({}, {}).\n",
+			epollError, std::strerror(epollError)));
+	}
+	else
+		ERROR_MSG(fmt::format("EventPoller: io_uring initialization failed ({}, {}).\n",
+			error, std::strerror(error)));
+	std::exit(EXIT_FAILURE);
 #elif defined(HAS_KQUEUE)
 	return new KqueuePoller();
 #else
-	ERROR_MSG("EventPoller::create: unsupported platform without completion poller.\n");
+	// 没有完成模型后端时明确失败，避免悄悄回退到已移除的 select。
+	// Fail explicitly when no completion backend exists instead of silently falling back to the removed select path.
 	return NULL;
-#endif
+#endif // KBE_PLATFORM == PLATFORM_WIN32
 }
 
 }

@@ -1,11 +1,7 @@
-# ---------------- 源文件 ----------------
-set(SRCS
-	threadpool.cpp
-	concurrency.cpp
+add_library(thread STATIC
+    concurrency.cpp
+    threadpool.cpp
 )
-# ---------------- 创建静态库 ----------------
-add_library(thread STATIC ${SRCS})
 
-
-target_link_libraries(thread PRIVATE fmt::fmt)
-
+kbe_configure_target(thread)
+target_link_libraries(thread PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)

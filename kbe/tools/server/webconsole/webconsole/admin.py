@@ -39,4 +39,3 @@ admin.site = custom_admin_site
 # admin.site.unregister(User)
 admin.site.register(User, UserAdmin)
 admin.site.register(Group, GroupAdmin)
-

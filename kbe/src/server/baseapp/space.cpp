@@ -1,35 +1,14 @@
 /*
 This source file is part of KBEngine
-For the latest info, see http://www.kbengine.org/
-
-Copyright (c) 2008-2018 KBEngine.
-
-KBEngine is free software: you can redistribute it and/or modify
-it under the terms of the GNU Lesser General Public License as published by
-the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
-
-KBEngine is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-GNU Lesser General Public License for more details.
- 
-You should have received a copy of the GNU Lesser General Public License
-along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "baseapp.h"
 #include "space.h"
-#include "profile.h"
 
-#ifndef CODE_INLINE
-#include "space.inl"
-#endif
-
-namespace KBEngine{
+namespace KBEngine
+{
 
 SCRIPT_METHOD_DECLARE_BEGIN(Space)
-//SCRIPT_METHOD_DECLARE("createCellEntityInNewSpace", createCellEntityInNewSpace, METH_VARARGS, 0)
 SCRIPT_METHOD_DECLARE_END()
 
 SCRIPT_MEMBER_DECLARE_BEGIN(Space)
@@ -43,67 +22,62 @@ BASE_SCRIPT_INIT(Space, 0, 0, 0, 0, 0)
 class CreateSpaceTimerHandler : public TimerHandler
 {
 public:
-	CreateSpaceTimerHandler(Space * entity) : pEntity_(entity)
+	explicit CreateSpaceTimerHandler(Space* entity) : pEntity_(entity)
 	{
 	}
 
 private:
-	virtual void handleTimeout(TimerHandle handle, void * pUser)
+	void handleTimeout(TimerHandle handle, void*) override
 	{
 		ScriptTimers* scriptTimers = &pEntity_->scriptTimers();
-		int id = ScriptTimersUtil::getIDForHandle(scriptTimers, handle);
+		const int timerID = ScriptTimersUtil::getIDForHandle(scriptTimers, handle);
+		KBE_ASSERT(timerID > 0);
 
-		KBE_ASSERT(id > 0);
-
-		PyObject* pyobj = PyObject_GetAttrString(pEntity_, "createToCellappIndex");
-		PyObject* pyretobj = pEntity_->createCellEntityInNewSpace(pyobj);
-		Py_XDECREF(pyretobj);
-		Py_XDECREF(pyobj);
+		PyObject* pyIndex = PyObject_GetAttrString(pEntity_, "createToCellappIndex");
+		PyObject* pyResult = pyIndex ? pEntity_->createCellEntityInNewSpace(pyIndex) : nullptr;
+		Py_XDECREF(pyIndex);
+		// 定时器没有 Python 调用方，异常在这里记录，不能泄漏给下一次脚本调用。
+		if (!pyResult)
+		{
+			SCRIPT_ERROR_CHECK();
+		}
+		else
+			Py_DECREF(pyResult);
 	}
 
-	virtual void onRelease(TimerHandle handle, void * /*pUser*/)
+	void onRelease(TimerHandle handle, void*) override
 	{
-		ScriptTimers* scriptTimers = &pEntity_->scriptTimers();
-		scriptTimers->releaseTimer(handle);
+		pEntity_->scriptTimers().releaseTimer(handle);
 		delete this;
 	}
 
 	Space* pEntity_;
 };
 
-
-//-------------------------------------------------------------------------------------
-Space::Space(ENTITY_ID id, const ScriptDefModule* pScriptModule):
-Entity(id, pScriptModule, getScriptType(), true),
-createToCellappIndex_(0)
+Space::Space(ENTITY_ID id, const ScriptDefModule* pScriptModule) :
+	Entity(id, pScriptModule, getScriptType(), true),
+	createToCellappIndex_(0)
 {
-	CreateSpaceTimerHandler* pHandler = new CreateSpaceTimerHandler(this);
-		ScriptTimers * pTimers = &scriptTimers_;
-
-	int rid = ScriptTimersUtil::addTimer(&pTimers,
-			0.1f, 0.f,
-			0, pHandler);	
-
-	KBE_ASSERT(rid > 0);
+	// 延迟到脚本初始化完成后创建 Cell 空间，确保脚本已写入完整的 cellData。
+	// Delay Cell space creation until script initialization has populated the complete cellData dictionary.
+	CreateSpaceTimerHandler* handler = new CreateSpaceTimerHandler(this);
+	ScriptTimers* timers = &scriptTimers_;
+	const int timerID = ScriptTimersUtil::addTimer(&timers, 0.1f, 0.f, 0, handler);
+	KBE_ASSERT(timerID > 0);
 }
 
-//-------------------------------------------------------------------------------------
-Space::~Space()  
+Space::~Space()
 {
 }
 
-//-------------------------------------------------------------------------------------
 PyObject* Space::pyGetCreateToCellappIndex()
 {
 	return PyLong_FromUnsignedLong(createToCellappIndex_);
 }
 
-//-------------------------------------------------------------------------------------
-int Space::pySetCreateToCellappIndex(PyObject *value)
+int Space::pySetCreateToCellappIndex(PyObject* value)
 {
-	createToCellappIndex_ = PyLong_AsUnsignedLong(value);
-	return 0;
+	return script::parseUnsigned(value, createToCellappIndex_) ? 0 : -1;
 }
 
-//-------------------------------------------------------------------------------------
 }

@@ -6,29 +6,24 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
+#include <stdexcept>
 #include <string>
 
-
-#if defined(__UNREAL__) || defined(UE_BUILD_DEBUG) || defined(UE_SERVER) || defined(UE_GAME) || defined(UE_CLIENT) || defined(UE_BUILD_DEVELOPMENT) || defined(UE_BUILD_SHIPPING)
-    #define KBE_PLATFORM_UE 1
-#elif defined(CC_TARGET_PLATFORM)
-    #define KBE_PLATFORM_COCOS 1
-#else
-    #define KBE_PLATFORM_CPP 1
-#endif
+#include "KBEPlatform.h"
 
 
 // ---------------------------
 // UE Version
 // ---------------------------
-#if defined(KBE_PLATFORM_UE)
+#if KBE_PLATFORM_UE
 	#include "Misc/AssertionMacros.h"
 	#define KBE_ASSERT(expr) check(expr)
 
 // ---------------------------
 // Cocos2d-x Version
 // ---------------------------
-#elif defined(KBE_PLATFORM_COCOS)
+#elif KBE_PLATFORM_COCOS
 	#include "base/CCPlatformMacros.h" // cocos2d-x 宏
 	#define KBE_ASSERT(expr) CCASSERT(expr, "KBE_ASSERT failed")
 
@@ -64,6 +59,35 @@ typedef uint64 DBID;
 typedef KBArray<uint8> ByteArray;
 typedef KBMap<KBString, KBEngine::KBVariant> KB_FIXED_DICT;
 typedef KBArray<KBEngine::KBVariant> KB_ARRAY;
+
+namespace KBEngine
+{
+
+// 协议字段必须在缩窄转换前失败，避免端口、类型 ID 或长度静默回绕成另一个合法值。
+// Protocol fields must fail before narrowing so ports, type IDs, and lengths cannot silently wrap into another valid value.
+inline uint16 checkedUint16(int value, const char* fieldName)
+{
+	if (value < 0 || value > static_cast<int>(std::numeric_limits<uint16>::max()))
+	{
+		throw std::out_of_range(std::string(fieldName) + " is outside uint16 range");
+	}
+
+	return static_cast<uint16>(value);
+}
+
+// size_t 在 64 位客户端上宽于协议长度，集中校验可让所有调用点保持相同的失败语义。
+// size_t is wider than protocol lengths on 64-bit clients; centralized validation keeps failure semantics consistent at every call site.
+inline uint32 checkedUint32(std::size_t value, const char* fieldName)
+{
+	if (value > static_cast<std::size_t>(std::numeric_limits<uint32>::max()))
+	{
+		throw std::length_error(std::string(fieldName) + " is outside uint32 range");
+	}
+
+	return static_cast<uint32>(value);
+}
+
+}
 
 #define KBE_FLT_MAX FLT_MAX
 
@@ -353,5 +377,4 @@ inline float safe_atof(const KBString& s)
 // 	KBE_DIRECTION.Z = FMath::DegreesToRadians<float>(UE4_DIRECTION.Yaw);
 // 	KBE_DIRECTION.X = FMath::DegreesToRadians<float>(UE4_DIRECTION.Roll);
 // }
-
 

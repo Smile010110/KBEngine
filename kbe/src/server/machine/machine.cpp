@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "machine.h"
@@ -28,6 +46,87 @@ namespace KBEngine{
 ServerConfig g_serverConfig;
 KBE_SINGLETON_INIT(Machine);
 
+namespace
+{
+bool isLoopbackAddress(uint32 ip)
+{
+	return ip == Network::LOCALHOST;
+}
+
+void sendLifecycleReply(Network::Channel* pChannel, uint16 finderRecvPort, bool success, const char* operationName)
+{
+	Network::Bundle* pBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
+	(*pBundle) << success;
+
+	if (finderRecvPort != 0)
+	{
+		Network::EndPoint ep;
+		ep.socket(SOCK_DGRAM);
+
+		if (!ep.good())
+		{
+			ERROR_MSG(fmt::format("Machine::{}: Failed to create socket.\n", operationName));
+			Network::Bundle::reclaimPoolObject(pBundle);
+			return;
+		}
+
+		// finderRecvPort is already encoded in network byte order by the client.
+		// finderRecvPort 已由客户端按网络字节序编码，不能再次 htons。
+		ep.sendto(pBundle, finderRecvPort, pChannel->addr().ip);
+		Network::Bundle::reclaimPoolObject(pBundle);
+		return;
+	}
+
+	pChannel->send(pBundle);
+}
+
+bool isMachineLocalAddress(const Network::NetworkInterface& networkInterface, uint32 broadcastAddr, uint32 ip)
+{
+	return networkInterface.intaddr().ip == ip ||
+		networkInterface.extaddr().ip == ip ||
+		(broadcastAddr != 0 && broadcastAddr == ip);
+}
+
+bool canReturnLocalComponent(const Network::NetworkInterface& networkInterface,
+	uint32 broadcastAddr, const Components::ComponentInfos* info, uint32 requesterAddr)
+{
+	if(isMachineLocalAddress(networkInterface, broadcastAddr, info->pIntAddr->ip))
+		return true;
+
+	// Some single-machine deployments bind server components to 127.0.0.1 while
+	// Machine listens on a physical interface for broadcast discovery. The confirmed
+	// broadcast interface is part of Machine's local identity even when the main TCP
+	// endpoint stays on loopback, so local consoles using that interface can still
+	// inspect loopback-bound components without exposing them to remote machines.
+	// 部分单机部署会让服务组件绑定 127.0.0.1，而 Machine 使用物理网卡处理广播发现。
+	// 已确认的广播网卡也是 Machine 的本机身份；本机控制台经该网卡访问时仍可查看
+	// loopback 组件，但远端机器不会拿到不可达的 loopback 地址。
+	if(isLoopbackAddress(info->pIntAddr->ip))
+	{
+		return requesterAddr == 0 ||
+			isLoopbackAddress(requesterAddr) ||
+			isMachineLocalAddress(networkInterface, broadcastAddr, requesterAddr);
+	}
+
+	return false;
+}
+
+bool canAcceptLocalBroadcast(const Network::NetworkInterface& networkInterface,
+	uint32 broadcastAddr, uint32 componentIntAddr, uint32 packetAddr)
+{
+	if(isMachineLocalAddress(networkInterface, broadcastAddr, componentIntAddr))
+		return true;
+
+	// Components can bind internally to loopback while their UDP discovery packet
+	// reaches Machine through the physical broadcast interface. Accept that only
+	// when the packet itself is from this host, preserving the multi-machine guard.
+	// 组件内部地址可能绑定 loopback，但 UDP 发现包经物理广播网卡抵达 Machine。
+	// 只有包本身来自本机时才接受，继续保留多机部署的隔离边界。
+	return isLoopbackAddress(componentIntAddr) &&
+		(isLoopbackAddress(packetAddr) || isMachineLocalAddress(networkInterface, broadcastAddr, packetAddr));
+}
+}
+
 //-------------------------------------------------------------------------------------
 Machine::Machine(Network::EventDispatcher& dispatcher, 
 				 Network::NetworkInterface& ninterface, 
@@ -41,7 +140,13 @@ Machine::Machine(Network::EventDispatcher& dispatcher,
 	pEPPacketReceiver_(NULL),
 	pEBPacketReceiver_(NULL),
 	pEPLocalPacketReceiver_(NULL),
-	localuids_()
+	localuids_(),
+	discoveryRequestCount_(0),
+	discoveryHitCount_(0),
+	discoveryMissCount_(0),
+	discoveryReplyCount_(0),
+	discoveryHandlerTotalMicros_(0),
+	discoveryHandlerMaxMicros_(0)
 {
 	SystemInfo::getSingleton().getCPUPer();
 	KBEngine::Network::MessageHandlers::pMainMessageHandlers = &MachineInterface::messageHandlers;
@@ -107,8 +212,7 @@ void Machine::onBroadcastInterface(Network::Channel* pChannel, int32 uid, std::s
 	}
 
 	// 只记录本机启动的进程
-	if(this->networkInterface().intTcpAddr().ip == intaddr ||
-				this->networkInterface().extTcpAddr().ip == intaddr)
+	if(canAcceptLocalBroadcast(this->networkInterface(), broadcastAddr_, intaddr, pChannel->addr().ip))
 	{
 		pinfos = Components::getSingleton().findComponent((COMPONENT_TYPE)componentType, uid, componentID);
 		if(pinfos)
@@ -160,6 +264,70 @@ void Machine::onBroadcastInterface(Network::Channel* pChannel, int32 uid, std::s
 }
 
 //-------------------------------------------------------------------------------------
+void Machine::checkCellProcess(Network::Channel* channel, MemoryStream& stream)
+{
+	using namespace CellRecovery;
+	const auto& key = g_serverConfig.cellRecoveryKey();
+	ProcessMessage request;
+	if (!request.read(stream, key) || !channel || channel->protocoltype() != Network::PROTOCOL_UDP)
+		return;
+
+	const bool bind = request.command == ProcessCommand::Watch;
+	const bool terminate = request.command == ProcessCommand::Terminate;
+	if ((bind && request.ticket) || (terminate && (!request.ticket || !g_serverConfig.cellRecoveryTerminate())) ||
+		(!bind && !terminate && request.command != ProcessCommand::Check))
+		return;
+
+	auto it = cellProcesses_.find(request.request);
+	if (it == cellProcesses_.end())
+	{
+		// 查询只使用之前拿到的句柄，不以查无此进程或 Machine 重启作为退出依据。
+		if (!bind)
+			return;
+		const auto* cell = Components::getSingleton().findComponent(CELLAPP_TYPE, request.uid, request.cell);
+		if (!cell || !cell->pIntAddr || cell->pIntAddr->ip != request.ip || cell->pIntAddr->port != request.port ||
+			cell->pid != request.identity.pid ||
+			(!isLoopbackAddress(request.ip) && !isMachineLocalAddress(networkInterface(), broadcastAddr_, request.ip)))
+			return;
+		auto watch = ProcessWatch::open(request.identity, g_serverConfig.cellRecoveryTerminate());
+		if (!watch)
+			return;
+		request.ticket = newProcessTicket();
+		if (!request.ticket)
+			return;
+		it = cellProcesses_.emplace(request.request,
+			CellProcess{request, channel->addr(), std::move(watch), 0}).first;
+		INFO_MSG(fmt::format("Machine::cellRecovery: monitoring CellApp process, cellapp={}, process={}, pid={}.\n",
+			request.cell, request.process, request.identity.pid));
+	}
+
+	auto& cell = it->second;
+	if (cell.requester != channel->addr() || !cell.binding.sameBinding(request) ||
+		(request.ticket && cell.binding.ticket != request.ticket))
+		return;
+
+	cell.expires = timestamp() + 120 * stampsPerSecond();
+	if (terminate && !cell.terminationRequested && !cell.watch->exited())
+	{
+		cell.terminationRequested = cell.watch->terminate();
+		if (cell.terminationRequested)
+			INFO_MSG(fmt::format("Machine::cellRecovery: termination requested, cellapp={}, process={}.\n",
+				request.cell, request.process));
+		else if (!cell.terminationAttempted)
+			WARNING_MSG(fmt::format("Machine::cellRecovery: unable to terminate CellApp, cellapp={}, process={}.\n",
+				request.cell, request.process));
+		cell.terminationAttempted = true;
+	}
+
+	auto reply = cell.binding;
+	reply.probe = request.probe;
+	reply.command = cell.watch->exited() ? ProcessCommand::Exited : ProcessCommand::Watching;
+	MemoryStream body;
+	if (reply.write(body, key))
+		ep_.sendto(body.data(), body.length(), cell.requester.port, cell.requester.ip);
+}
+
+//-------------------------------------------------------------------------------------
 void Machine::onFindInterfaceAddr(Network::Channel* pChannel, int32 uid, std::string& username, COMPONENT_TYPE componentType, COMPONENT_ID componentID,
 								  COMPONENT_TYPE findComponentType, uint32 finderAddr, uint16 finderRecvPort)
 {
@@ -171,36 +339,15 @@ void Machine::onFindInterfaceAddr(Network::Channel* pChannel, int32 uid, std::st
 	{
 		std::vector<int32>::iterator iter = std::find(localuids_.begin(), localuids_.end(), uid);
 		if(iter == localuids_.end())
-		{
-			if (uid == KBEngine::getUserUID())
-			{
-				INFO_MSG(fmt::format("Machine::onFindInterfaceAddr: learn current server uid {} before localuids sync.\n",
-					uid));
-
-				localuids_.push_back(uid);
-			}
-			else
-			{
-				const bool isLocalFinder =
-					(finderAddr == this->networkInterface().intTcpAddr().ip) ||
-					(finderAddr == this->networkInterface().extTcpAddr().ip) ||
-					(finderAddr == Network::LOCALHOST) ||
-					(pChannel->addr().ip == this->networkInterface().intTcpAddr().ip) ||
-					(pChannel->addr().ip == this->networkInterface().extTcpAddr().ip) ||
-					(pChannel->addr().ip == Network::LOCALHOST);
-
-				if (!isLocalFinder)
-					return;
-
-				INFO_MSG(fmt::format("Machine::onFindInterfaceAddr: learn newUID {} from local finder {}({}).\n",
-					uid, inet_ntoa((struct in_addr&)finderAddr), ntohs(finderRecvPort)));
-
-				localuids_.push_back(uid);
-			}
-		}
+			return;
 	}
 
-	INFO_MSG(fmt::format("Machine::onFindInterfaceAddr[{0}]: uid:{1}, username:{2}, "
+	const uint64 handlerStart = timestamp();
+	++discoveryRequestCount_;
+
+	// 启动风暴会产生大量重复发现请求；逐请求 INFO 会放大 Machine 的串行日志 IO。
+	// Startup bursts generate many duplicate discoveries; per-request INFO amplifies Machine's serialized log IO.
+	DEBUG_MSG(fmt::format("Machine::onFindInterfaceAddr[{0}]: uid:{1}, username:{2}, "
 			"componentType:{3}, componentID:{7}, find:{4}, finderaddr:{5}, finderRecvPort:{6}.\n",
 		pChannel->c_str(), uid, username.c_str(), 
 		COMPONENT_NAME_EX((COMPONENT_TYPE)componentType),
@@ -240,8 +387,7 @@ void Machine::onFindInterfaceAddr(Network::Channel* pChannel, int32 uid, std::st
 
 		if(usable)
 		{
-			if(this->networkInterface().intTcpAddr().ip == pinfos->pIntAddr->ip ||
-				this->networkInterface().extTcpAddr().ip == pinfos->pIntAddr->ip)
+			if(canReturnLocalComponent(this->networkInterface(), broadcastAddr_, pinfos, finderAddr))
 			{
 				found = true;
 
@@ -268,6 +414,7 @@ void Machine::onFindInterfaceAddr(Network::Channel* pChannel, int32 uid, std::st
 
 	if(!found)
 	{
+		++discoveryMissCount_;
 		// 如果是控制台， 且uid不是一致的则无需返回找不到消息
 		// 控制台可能广播到其他组去了
 		if(tComponentType == CONSOLE_TYPE)
@@ -284,6 +431,10 @@ void Machine::onFindInterfaceAddr(Network::Channel* pChannel, int32 uid, std::st
 		MachineInterface::onBroadcastInterfaceArgs25::staticAddToBundle((*pBundle), KBEngine::getUserUID(),
 			"", UNKNOWN_COMPONENT_TYPE, 0, componentID, -1, -1, -1, 0, 0, 0, 0, "", 0, 0.f, 0.f, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 	}
+	else
+	{
+		++discoveryHitCount_;
+	}
 
 	if(finderAddr != 0 && finderRecvPort != 0)
 	{
@@ -294,6 +445,12 @@ void Machine::onFindInterfaceAddr(Network::Channel* pChannel, int32 uid, std::st
 	{
 		pChannel->send(pBundle);
 	}
+
+	++discoveryReplyCount_;
+	const uint64 handlerMicros = static_cast<uint64>(
+		static_cast<double>(timestamp() - handlerStart) * 1000000.0 / stampsPerSecondD());
+	discoveryHandlerTotalMicros_ += handlerMicros;
+	discoveryHandlerMaxMicros_ = std::max(discoveryHandlerMaxMicros_, handlerMicros);
 }
 
 //-------------------------------------------------------------------------------------
@@ -340,8 +497,8 @@ void Machine::onQueryMachines(Network::Channel* pChannel, int32 uid, std::string
 
 	MachineInterface::onBroadcastInterfaceArgs25::staticAddToBundle((*pBundle), getUserUID(), getUsername(),
 		g_componentType, g_componentID, cidex, g_componentGlobalOrder, g_componentGroupOrder, g_genuuid_sections,
-		networkInterface_.intTcpAddr().ip, networkInterface_.intTcpAddr().port,
-		networkInterface_.extTcpAddr().ip, networkInterface_.extTcpAddr().port, "", getProcessPID(),
+		networkInterface_.intaddr().ip, networkInterface_.intaddr().port,
+		networkInterface_.extaddr().ip, networkInterface_.extaddr().port, "", getProcessPID(),
 		cpu, float((totalusedmem * 1.0 / totalmem) * 100.0), (uint32)SystemInfo::getSingleton().getMemUsedByPID(), 0,
 		getProcessPID(), totalmem, totalusedmem, uint64(SystemInfo::getSingleton().getCPUPerByPID() * 100), 0, 0, 0);
 
@@ -377,8 +534,7 @@ void Machine::queryComponentID(Network::Channel* pChannel, COMPONENT_TYPE compon
 		return;
 	}
 
-	if (this->networkInterface().intTcpAddr().ip == ip ||
-		this->networkInterface().extTcpAddr().ip == ip)
+	if (isMachineLocalAddress(this->networkInterface(), broadcastAddr_, ip))
 	{
 		COMPONENT_ID cid1 = (COMPONENT_ID)uid * COMPONENT_ID_MULTIPLE;
 		COMPONENT_ID cid2 = (COMPONENT_ID)macMD5 * 10000;
@@ -469,6 +625,19 @@ void Machine::queryComponentID(Network::Channel* pChannel, COMPONENT_TYPE compon
 		INFO_MSG(fmt::format("Machine::queryComponentID[{}], set componentID success: component:{}({}) uid:{} pidMD5:{}.\n",
 			pChannel->c_str(), COMPONENT_NAME_EX(componentType), cid, uid, pidMD5));
 	}
+	else
+	{
+		WARNING_MSG(fmt::format(
+			"Machine::queryComponentID[{}]: reject non-local component request, machineInt={}, machineExt={}, broadcast={}. component:{}({}) uid:{} pid:{}.\n",
+			pChannel->c_str(),
+			this->networkInterface().intaddr().c_str(),
+			this->networkInterface().extaddr().c_str(),
+			inet_ntoa((struct in_addr&)broadcastAddr_),
+			COMPONENT_NAME_EX(componentType),
+			componentID,
+			uid,
+			pid));
+	}
 }
 
 //-------------------------------------------------------------------------------------
@@ -540,10 +709,27 @@ void Machine::removeComponentID(COMPONENT_TYPE componentType, COMPONENT_ID compo
 void Machine::onQueryAllInterfaceInfos(Network::Channel* pChannel, int32 uid, std::string& username, 
 	uint16 finderRecvPort)
 {
+	const TimeStamp now = timestamp();
+	const TimeStamp duplicateWindow = 5 * stampsPerSecond();
+
+	// 同一 UDP 广播可能经多个本机接口抵达；重复请求仍需回包，但不应再次同步探测所有组件。
+	// The same UDP broadcast may arrive through multiple local interfaces; duplicates still receive replies but must not synchronously probe every component again.
+	for (std::map<QueryRequestKey, TimeStamp>::iterator iter = recentQueryRequests_.begin();
+		iter != recentQueryRequests_.end();)
+	{
+		if (now - iter->second > duplicateWindow)
+			iter = recentQueryRequests_.erase(iter);
+		else
+			++iter;
+	}
+
+	const QueryRequestKey requestKey(pChannel->addr().ip, uid, finderRecvPort);
+	const bool refreshComponentData = recentQueryRequests_.find(requestKey) == recentQueryRequests_.end();
+
 	INFO_MSG(fmt::format("Machine::onQueryAllInterfaceInfos[{}]: uid:{}, username:{}, "
-			"finderRecvPort:{}.\n",
+			"finderRecvPort:{}, refresh:{}.\n",
 		pChannel->c_str(), uid, username.c_str(),
-		ntohs(finderRecvPort)));
+		ntohs(finderRecvPort), refreshComponentData));
 
 	Network::EndPoint ep;
 	ep.socket(SOCK_DGRAM);
@@ -564,8 +750,8 @@ void Machine::onQueryAllInterfaceInfos(Network::Channel* pChannel, int32 uid, st
 
 		MachineInterface::onBroadcastInterfaceArgs25::staticAddToBundle((*pBundle), getUserUID(), getUsername(), 
 			g_componentType, g_componentID, cidex, g_componentGlobalOrder, g_componentGroupOrder, g_genuuid_sections,
-			networkInterface_.intTcpAddr().ip, networkInterface_.intTcpAddr().port,
-			networkInterface_.extTcpAddr().ip, networkInterface_.extTcpAddr().port, "", getProcessPID(),
+			networkInterface_.intaddr().ip, networkInterface_.intaddr().port,
+			networkInterface_.extaddr().ip, networkInterface_.extaddr().port, "", getProcessPID(),
 			cpu, float((totalusedmem * 1.0 / totalmem) * 100.0), (uint32)SystemInfo::getSingleton().getMemUsedByPID(), 0, 
 			getProcessPID(), totalmem, totalusedmem, uint64(SystemInfo::getSingleton().getCPUPerByPID() * 100), 0, 0, 0);
 
@@ -606,10 +792,11 @@ void Machine::onQueryAllInterfaceInfos(Network::Channel* pChannel, int32 uid, st
 
 			const Components::ComponentInfos* pinfos = &(*iter);
 			
-			bool islocal = this->networkInterface().intTcpAddr().ip == pinfos->pIntAddr->ip ||
-					this->networkInterface().extTcpAddr().ip == pinfos->pIntAddr->ip;
+			bool islocal = canReturnLocalComponent(this->networkInterface(), broadcastAddr_, pinfos, pChannel->addr().ip);
 
-			bool usable = checkComponentUsable(pinfos, true, false);
+			// 首个请求刷新进程和运行时数据；重复包使用刚完成的缓存，避免每个组件最多两次 300ms 同步等待。
+			// The first request refreshes process and runtime data; duplicates use the just-completed cache to avoid up to two 300 ms synchronous waits per component.
+			bool usable = refreshComponentData ? checkComponentUsable(pinfos, true, false) : true;
 
 			if(usable)
 			{
@@ -652,6 +839,9 @@ void Machine::onQueryAllInterfaceInfos(Network::Channel* pChannel, int32 uid, st
 			}
 		}
 	}
+
+	if (refreshComponentData)
+		recentQueryRequests_[requestKey] = timestamp();
 }
 
 //-------------------------------------------------------------------------------------
@@ -697,6 +887,26 @@ bool Machine::findBroadcastInterface()
 			return true;
 		}
 	}
+
+	// macOS may not loop a limited broadcast back to the sending process even
+	// though the interface is healthy. The network layer has already resolved a
+	// usable default interface, so use it only when the broadcast probe times out.
+	// macOS 即使网卡正常也可能不把受限广播回送给发送进程。网络层此前已经解析出
+	// 可用的默认接口，因此仅在广播探测超时时使用该结果，避免 Machine 随机启动失败。
+	u_int32_t defaultAddress = 0;
+	if (bhandler.epListen().getDefaultInterfaceAddress(defaultAddress) == 0)
+	{
+		std::map<u_int32_t, std::string>::const_iterator defaultIter = interfaces.find(defaultAddress);
+		if (defaultIter != interfaces.end() && defaultAddress != Network::LOCALHOST)
+		{
+			INFO_MSG(fmt::format(
+				"Machine::findBroadcastInterface: Broadcast probe timed out; using default interface {} ({}).\n",
+				inet_ntoa((struct in_addr&)defaultAddress), defaultIter->second.c_str()));
+
+			broadcastAddr_ = defaultAddress;
+			return true;
+		}
+	}
 	
 	std::string sinterface = "\t[";
 	std::map< u_int32_t, std::string >::iterator iter = interfaces.begin();
@@ -735,24 +945,18 @@ bool Machine::initNetwork()
 		return false;
 	}
 
-	u_int32_t epBindAddr = broadcastAddr_;
-#if defined(__APPLE__)
-	// On macOS, bind discovery socket to INADDR_ANY so it can receive
-	// datagrams sent to broadcast addresses from other local processes.
-	epBindAddr = htonl(INADDR_ANY);
-#endif
 	if (!ep_.good() ||
-		ep_.bind(htons(KBE_MACHINE_BROADCAST_SEND_PORT), epBindAddr) == -1)
+		ep_.bind(htons(KBE_MACHINE_BROADCAST_SEND_PORT), broadcastAddr_) == -1)
 	{
 		ERROR_MSG(fmt::format("Machine::initNetwork: Failed to bind UDP-socket to '{}:{}'. {}.\n",
-							inet_ntoa((struct in_addr &)epBindAddr),
+							inet_ntoa((struct in_addr &)broadcastAddr_),
 							(KBE_MACHINE_BROADCAST_SEND_PORT),
 							kbe_strerror()));
 
 		return false;
 	}
 
-	address.ip = epBindAddr;
+	address.ip = broadcastAddr_;
 	address.port = htons(KBE_MACHINE_BROADCAST_SEND_PORT);
 	ep_.setbroadcast( true );
 	ep_.setnonblocking(true);
@@ -764,22 +968,21 @@ bool Machine::initNetwork()
 		ERROR_MSG("Machine::initNetwork: registerReadFileDescriptor ep is failed!\n");
 		return false;
 	}
-
-#if defined(__APPLE__)
-	// On macOS/BSD, binding additional UDP sockets on the same port often conflicts
-	// with an already-bound socket (even if addresses differ). ep_ is sufficient
-	// to receive broadcast/local datagrams, so skip extra sockets entirely.
-	INFO_MSG(fmt::format("Machine::initNetwork: using single UDP socket on {} for broadcast/local recv (broadcast-if={}).\n",
-		ep_.addr().c_str(), inet_ntoa((struct in_addr &)broadcastAddr_)));
-	return true;
-#endif
 	
 #if KBE_PLATFORM == PLATFORM_WIN32
 	u_int32_t baddr = htonl(INADDR_ANY);
 #elif defined(__APPLE__)
+	// macOS/BSD 不允许 bind 广播地址（EADDRNOTAVAIL），改绑 INADDR_ANY；
+	// 需 SO_REUSEADDR 才能与 ep_ 绑定的接口 IP 共用同一端口。
+	// macOS/BSD refuse to bind a broadcast address (EADDRNOTAVAIL); bind INADDR_ANY
+	// instead, with SO_REUSEADDR so the interface-IP bind on ep_ can share the port.
 	u_int32_t baddr = htonl(INADDR_ANY);
 #else
 	u_int32_t baddr = Network::BROADCAST;
+#endif
+
+#if defined(__APPLE__)
+	epBroadcast_.setreuseaddr(true);
 #endif
 
 	if (!epBroadcast_.good() ||
@@ -809,6 +1012,10 @@ bool Machine::initNetwork()
 		}
 
 	}
+
+#if defined(__APPLE__)
+	epLocal_.setreuseaddr(true);
+#endif
 
 	if (!epLocal_.good() ||
 		epLocal_.bind(htons(KBE_MACHINE_BROADCAST_SEND_PORT), Network::LOCALHOST) == -1)
@@ -843,9 +1050,13 @@ bool Machine::run()
 	while(!this->dispatcher().hasBreakProcessing())
 	{
 		threadPool_.onMainThreadTick();
-		this->dispatcher().processOnce(false);
+		// IOCP/readiness pollers sleep until IO or the next timer and wake immediately
+		// for discovery traffic. This preserves idle CPU without imposing 100 ms latency
+		// on every startup request.
+		// IOCP/readiness poller 会等待 IO 或下一个 Timer，并在发现请求到达时立即唤醒；
+		// 既保持空闲低 CPU，也不再给每个启动请求附加 100ms 延迟。
+		this->dispatcher().processOnce(true);
 		networkInterface().processChannels(&MachineInterface::messageHandlers);
-		KBEngine::sleep(100);
 	};
 
 	return ret;
@@ -854,12 +1065,30 @@ bool Machine::run()
 //-------------------------------------------------------------------------------------
 void Machine::handleTimeout(TimerHandle handle, void * arg)
 {
+	if (handle == cellProcessTimer_)
+	{
+		const auto now = timestamp();
+		for (auto it = cellProcesses_.begin(); it != cellProcesses_.end();)
+		{
+			if (it->second.expires <= now)
+				it = cellProcesses_.erase(it);
+			else
+				++it;
+		}
+		return;
+	}
 	ServerApp::handleTimeout(handle, arg);
 }
 
 //-------------------------------------------------------------------------------------
 bool Machine::initializeBegin()
 {
+	const auto& key = g_serverConfig.cellRecoveryKey();
+	if (!key.empty() && !CellRecovery::validProcessKey(key))
+	{
+		ERROR_MSG("Machine::initializeBegin: machine/cellRecoveryKey must be 64 hexadecimal characters.\n");
+		return false;
+	}
 	if(!initNetwork())
 		return false;
 
@@ -876,12 +1105,28 @@ bool Machine::inInitialize()
 bool Machine::initializeEnd()
 {
 	pActiveTimerHandle_->cancel(); // machine不需要与其他组件保持活动状态关系
+	if (!g_serverConfig.cellRecoveryKey().empty())
+		cellProcessTimer_ = dispatcher().addTimer(5000000, this);
 	return true;
+}
+
+//-------------------------------------------------------------------------------------
+bool Machine::initializeWatcher()
+{
+	WATCH_OBJECT("discovery/requests", discoveryRequestCount_);
+	WATCH_OBJECT("discovery/hits", discoveryHitCount_);
+	WATCH_OBJECT("discovery/misses", discoveryMissCount_);
+	WATCH_OBJECT("discovery/replies", discoveryReplyCount_);
+	WATCH_OBJECT("discovery/handlerTotalMicros", discoveryHandlerTotalMicros_);
+	WATCH_OBJECT("discovery/handlerMaxMicros", discoveryHandlerMaxMicros_);
+	return ServerApp::initializeWatcher();
 }
 
 //-------------------------------------------------------------------------------------
 void Machine::finalise()
 {
+	cellProcessTimer_.cancel();
+	cellProcesses_.clear();
 	ServerApp::finalise();
 }
 
@@ -916,6 +1161,13 @@ void Machine::startserver(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 		s >> KBE_BIN_PATH;
 	}
 
+	if (!validateManagementAdminToken(pChannel, s, "startserver"))
+	{
+		Network::Bundle::reclaimPoolObject(pBundle);
+		sendLifecycleReply(pChannel, finderRecvPort, false, "startserver");
+		return;
+	}
+
 	INFO_MSG(fmt::format("Machine::startserver: uid={}, [{}], addr={}, cid={}, gus={}, KBE_ROOT={}, KBE_RES_PATH={}, KBE_BIN_PATH={}\n", 
 		uid, COMPONENT_NAME_EX(componentType), pChannel->c_str(), cid, gus, KBE_ROOT, KBE_RES_PATH, KBE_BIN_PATH));
 	
@@ -947,7 +1199,12 @@ void Machine::startserver(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 			return;
 		}
 	
-		ep.sendto(pBundle, htons(finderRecvPort), pChannel->addr().ip);
+		// finderRecvPort is already encoded in network byte order by the client.
+		// Applying htons() again sends the acknowledgement to a different port on
+		// little-endian hosts, making UDP lifecycle starts appear to time out.
+		// finderRecvPort 已由客户端按网络字节序编码；再次 htons() 会在小端平台把
+		// 回执发往错误端口，从而使 UDP 启动操作表现为超时。
+		ep.sendto(pBundle, finderRecvPort, pChannel->addr().ip);
 		Network::Bundle::reclaimPoolObject(pBundle);
 	}
 	else
@@ -975,6 +1232,12 @@ void Machine::stopserver(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 	if(s.length() > 0)
 	{
 		s >> finderRecvPort;
+	}
+
+	if (!validateManagementAdminToken(pChannel, s, "stopserver"))
+	{
+		sendLifecycleReply(pChannel, finderRecvPort, false, "stopserver");
+		return;
 	}
 
 	INFO_MSG(fmt::format("Machine::stopserver: request uid={}, componentType={}, componentID={},  addr={}\n", 
@@ -1068,12 +1331,23 @@ void Machine::stopserver(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 			recvpacket.resize(255);
 
 			fd_set	fds;
-			struct timeval tv = { 0, 1000000 }; // 1000ms
+			struct timeval tv;
+			// macOS/BSD requires tv_usec to be smaller than 1000000; using
+			// {0, 1000000} makes select() fail with EINVAL immediately and closes
+			// this short-lived control socket before the target app can ACK.
+			// macOS/BSD 要求 tv_usec 小于 1000000；{0, 1000000} 会让 select()
+			// 立刻 EINVAL，短连接控制包还没等到目标 ACK 就被关闭。
+			tv.tv_sec = 1;
+			tv.tv_usec = 0;
 
 			FD_ZERO( &fds );
-			FD_SET((int)ep1, &fds);
+			FD_SET(ep1, &fds);
 
-			int selgot = select(static_cast<int>(ep1 + 1), &fds, NULL, NULL, &tv);
+#if KBE_PLATFORM == PLATFORM_WIN32
+			int selgot = select(0, &fds, NULL, NULL, &tv);
+#else
+			int selgot = select(ep1 + 1, &fds, NULL, NULL, &tv);
+#endif
 			if(selgot == 0)
 			{
 				// 超时, 可能对方繁忙
@@ -1081,15 +1355,17 @@ void Machine::stopserver(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 					(*iter).cid, COMPONENT_NAME[componentType], (cinfos->pIntAddr != NULL ? 
 					cinfos->pIntAddr->c_str() : "unknown")));
 
+				success = false;
 				iter++;
 				continue;
 			}
 			else if(selgot == -1)
 			{
-				WARNING_MSG(fmt::format("--> stop {}({}), addr={}, recv_len == -1!\n", 
+				WARNING_MSG(fmt::format("--> stop {}({}), addr={}, select failed: {}.\n",
 					(*iter).cid, COMPONENT_NAME[componentType], (cinfos->pIntAddr != NULL ? 
-					cinfos->pIntAddr->c_str() : "unknown")));
+					cinfos->pIntAddr->c_str() : "unknown"), kbe_strerror()));
 
+				success = false;
 				iter++;
 				continue;
 			}
@@ -1165,6 +1441,12 @@ void Machine::killserver(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 	if (s.length() > 0)
 	{
 		s >> finderRecvPort;
+	}
+
+	if (!validateManagementAdminToken(pChannel, s, "killserver"))
+	{
+		sendLifecycleReply(pChannel, finderRecvPort, false, "killserver");
+		return;
 	}
 
 	INFO_MSG(fmt::format("Machine::killserver: request uid={}, componentType={}, componentID={},  addr={}\n",
@@ -1284,187 +1566,94 @@ void Machine::killserver(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 void Machine::setflags(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 {
 	int32 uid = 0;
-	COMPONENT_TYPE componentType;
-	COMPONENT_ID componentID;
-	bool success = true;
-	uint32 flags = 0;
-
+	COMPONENT_TYPE componentType = UNKNOWN_COMPONENT_TYPE;
+	COMPONENT_ID componentID = 0;
+	uint32 flags = APP_FLAGS_NONE;
 	uint16 finderRecvPort = 0;
 
-	s >> uid;
-	s >> componentType;
-
-	// 如果组件ID大于0则仅停止指定ID的组件
-	s >> componentID;
-
-	s >> flags;
-
-	if (s.length() > 0)
-	{
+	s >> uid >> componentType >> componentID >> flags;
+	if(s.length() > 0)
 		s >> finderRecvPort;
-	}
 
-	INFO_MSG(fmt::format("Machine::setflags: request uid={}, componentType={}, componentID={},  addr={}\n",
-		uid, COMPONENT_NAME_EX(componentType), componentID, pChannel->c_str()));
-
-	if (ComponentName2ComponentType(COMPONENT_NAME_EX(componentType)) == UNKNOWN_COMPONENT_TYPE)
+	if (!validateManagementAdminToken(pChannel, s, "setflags"))
 	{
-		ERROR_MSG(fmt::format("Machine::setflags: component({}) error!",
-			(int)ComponentName2ComponentType(COMPONENT_NAME_EX(componentType))));
-
+		sendLifecycleReply(pChannel, finderRecvPort, false, "setflags");
 		return;
 	}
 
+	const uint32 allowedFlags = APP_FLAGS_NOT_PARTCIPATING_LOAD_BALANCING;
+	if((flags & ~allowedFlags) != 0 ||
+		(componentType != BASEAPP_TYPE && componentType != CELLAPP_TYPE))
+	{
+		WARNING_MSG(fmt::format("Machine::setflags: reject componentType={}, flags=0x{:08x}, addr={}.\n",
+			COMPONENT_NAME_EX(componentType), flags, pChannel->c_str()));
+		sendLifecycleReply(pChannel, finderRecvPort, false, "setflags");
+		return;
+	}
+
+	bool success = true;
+	bool matched = false;
 	Components::COMPONENTS& components = Components::getSingleton().getComponents(componentType);
-
-	if (components.size() > 0)
+	for(Components::COMPONENTS::iterator iter = components.begin(); iter != components.end(); ++iter)
 	{
-		Components::COMPONENTS::iterator iter = components.begin();
+		Components::ComponentInfos& info = *iter;
+		if(info.uid != uid || (componentID > 0 && info.cid != componentID))
+			continue;
 
-		for (; iter != components.end(); )
+		matched = true;
+		if(!checkComponentUsable(&info, false, false) || info.pIntAddr == NULL)
 		{
-			Components::ComponentInfos* cinfos = &(*iter);
-
-			if (componentID > 0 && componentID != cinfos->cid)
-			{
-				iter++;
-				continue;
-			}
-
-			if (cinfos->uid != uid)
-			{
-				iter++;
-				continue;
-			}
-
-			if (componentType != cinfos->componentType)
-			{
-				iter++;
-				continue;
-			}
-
-			if (((*iter).flags & COMPONENT_FLAG_SHUTTINGDOWN) > 0)
-			{
-				iter++;
-				continue;
-			}
-
-			INFO_MSG(fmt::format("--> stop {}({}), addr={}\n",
-				(*iter).cid, COMPONENT_NAME[componentType], (cinfos->pIntAddr != NULL ? cinfos->pIntAddr->c_str() : "unknown")));
-
-			bool usable = checkComponentUsable(&(*iter), false, false);
-
-			if (!usable)
-			{
-				removeComponentID(componentType, (*iter).cid, uid);
-				iter = components.erase(iter);
-				continue;
-			}
-
-			if (componentType != BASEAPP_TYPE && componentType != CELLAPP_TYPE)
-			{
-				continue;
-			}
-
-			Network::Bundle flagsbundle;
-			ENTITTAPP_COMMON_NETWORK_MESSAGE(componentType, flagsbundle, reqSetFlags);
-
-			flagsbundle << flags;
-
-			Network::EndPoint ep1;
-			ep1.socket(SOCK_STREAM);
-
-			if (!ep1.good())
-			{
-				ERROR_MSG("Machine::setflags: Failed to create socket.\n");
-				success = false;
-				break;
-			}
-
-			if (ep1.connect((*iter).pIntAddr.get()->port, (*iter).pIntAddr.get()->ip) == -1)
-			{
-				ERROR_MSG(fmt::format("Machine::setflags: connect server error({})!\n", kbe_strerror()));
-				success = false;
-				break;
-			}
-
-			ep1.setnonblocking(false);
-			ep1.send(&flagsbundle);
-
-			Network::TCPPacket recvpacket;
-			recvpacket.resize(255);
-
-			fd_set	fds;
-			struct timeval tv = { 0, 1000000 }; // 1000ms
-
-			FD_ZERO(&fds);
-			FD_SET((int)ep1, &fds);
-
-			int selgot = select(static_cast<int>(ep1 + 1), &fds, NULL, NULL, &tv);
-			if (selgot == 0)
-			{
-				// 超时, 可能对方繁忙
-				ERROR_MSG(fmt::format("--> setflags {}({}), addr={}, timeout!\n",
-					(*iter).cid, COMPONENT_NAME[componentType], (cinfos->pIntAddr != NULL ?
-						cinfos->pIntAddr->c_str() : "unknown")));
-
-				iter++;
-				continue;
-			}
-			else if (selgot == -1)
-			{
-				WARNING_MSG(fmt::format("--> setflags {}({}), addr={}, recv_len == -1!\n",
-					(*iter).cid, COMPONENT_NAME[componentType], (cinfos->pIntAddr != NULL ?
-						cinfos->pIntAddr->c_str() : "unknown")));
-
-				iter++;
-				continue;
-			}
-
-			int len = ep1.recv(recvpacket.data(), 1);
-			if (len != 1)
-			{
-				ERROR_MSG(fmt::format("--> setflags {}({}), addr={}, recv_len != 1!\n",
-					(*iter).cid, COMPONENT_NAME[componentType], (cinfos->pIntAddr != NULL ?
-						cinfos->pIntAddr->c_str() : "unknown")));
-
-				success = false;
-				break;
-			}
-
-			recvpacket >> success;
-
-			iter++;
-		}
-	}
-	else
-	{
-		INFO_MSG(fmt::format("Machine::setflags: uid={}, {} size is 0, addr={}\n",
-			uid, COMPONENT_NAME_EX(componentType), pChannel->c_str()));
-	}
-
-	Network::Bundle* pBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
-	(*pBundle) << success;
-
-	if (finderRecvPort != 0)
-	{
-		Network::EndPoint ep;
-		ep.socket(SOCK_DGRAM);
-
-		if (!ep.good())
-		{
-			ERROR_MSG("Machine::setflags: Failed to create socket.\n");
-			Network::Bundle::reclaimPoolObject(pBundle);
-			return;
+			success = false;
+			continue;
 		}
 
-		ep.sendto(pBundle, finderRecvPort, pChannel->addr().ip);
-		Network::Bundle::reclaimPoolObject(pBundle);
+		Network::Bundle request;
+		ENTITTAPP_COMMON_NETWORK_MESSAGE(componentType, request, reqSetFlags);
+		request << flags << ServerConfig::getSingleton().managementAdminToken();
+
+		Network::EndPoint endpoint;
+		endpoint.socket(SOCK_STREAM);
+		if(!endpoint.good() || endpoint.connect(info.pIntAddr->port, info.pIntAddr->ip) == -1)
+		{
+			ERROR_MSG(fmt::format("Machine::setflags: connect {}({}) failed: {}.\n",
+				COMPONENT_NAME_EX(componentType), info.cid, kbe_strerror()));
+			success = false;
+			continue;
+		}
+
+		endpoint.setnonblocking(false);
+		endpoint.send(&request);
+
+		Network::TCPPacket reply;
+		reply.resize(16);
+		fd_set fds;
+		struct timeval timeout = { 1, 0 };
+		FD_ZERO(&fds);
+		FD_SET(endpoint, &fds);
+#if KBE_PLATFORM == PLATFORM_WIN32
+		int selected = select(0, &fds, NULL, NULL, &timeout);
+#else
+		int selected = select(endpoint + 1, &fds, NULL, NULL, &timeout);
+#endif
+		if(selected <= 0 || endpoint.recv(reply.data(), 1) != 1)
+		{
+			WARNING_MSG(fmt::format("Machine::setflags: {}({}) did not acknowledge.\n",
+				COMPONENT_NAME_EX(componentType), info.cid));
+			success = false;
+			continue;
+		}
+
+		bool componentSuccess = false;
+		reply >> componentSuccess;
+		success = success && componentSuccess;
 	}
-	else
-	{
-		pChannel->send(pBundle);
-	}
+
+	if(!matched)
+		success = false;
+
+	INFO_MSG(fmt::format("Machine::setflags: uid={}, componentType={}, componentID={}, flags=0x{:08x}, success={}.\n",
+		uid, COMPONENT_NAME_EX(componentType), componentID, flags, success));
+	sendLifecycleReply(pChannel, finderRecvPort, success, "setflags");
 }
 
 //-------------------------------------------------------------------------------------		
@@ -1496,12 +1685,11 @@ void Machine::onSignalled(int sigNum)
 
 //-------------------------------------------------------------------------------------
 #if KBE_PLATFORM != PLATFORM_WIN32
-uint16 Machine::startLinuxProcess(int32 uid, COMPONENT_TYPE componentType, uint64 cid, uint16 gus, 
+pid_t Machine::startLinuxProcess(int32 uid, COMPONENT_TYPE componentType, uint64 cid, uint16 gus,
 	std::string& KBE_ROOT, std::string& KBE_RES_PATH, std::string& KBE_BIN_PATH)
 {
-	uint16 childpid;
-
-	if ((childpid = fork()) == 0)
+	const pid_t childpid = fork();
+	if (childpid == 0)
 	{
 		if (setuid(uid) == -1)
 		{
@@ -1537,14 +1725,17 @@ uint16 Machine::startLinuxProcess(int32 uid, COMPONENT_TYPE componentType, uint6
 		// 改变当前目录，以让出问题的时候core能在此处生成
 		//chdir(bin_path.c_str());
 
-		const char *argv[6];
+		const char *argv[7];
 		const char **pArgv = argv;
 		std::string scid = fmt::format("--cid={}", cid);
 		std::string sgus = fmt::format("--gus={}", gus);
+		const std::string logToConsole = "--log-to-console";
 		
 		*pArgv++ = cmdLine.c_str();
 		*pArgv++ = scid.c_str();
 		*pArgv++ = sgus.c_str();
+		if (DebugHelper::logToConsoleEnabled() && componentType != LOGGER_TYPE)
+			*pArgv++ = logToConsole.c_str();
 		*pArgv = NULL;
 
 		// 关闭父类的socket
@@ -1589,13 +1780,15 @@ DWORD Machine::startWindowsProcess(int32 uid, COMPONENT_TYPE componentType, uint
 	// 増加参数
 	str += fmt::format(" --cid={}", cid);
 	str += fmt::format(" --gus={}", gus);
+	if (DebugHelper::logToConsoleEnabled() && componentType != LOGGER_TYPE)
+		str += " --log-to-console";
 
 	wchar_t* szCmdline = KBEngine::strutil::char2wchar(str.c_str());
 
 	// 使用machine当前的工作目录作为新进程的工作目录，
 	// 为一些与相对目录的文件操作操作一致的工作目录（如日志）
 	wchar_t currdir[1024];
-	GetCurrentDirectory(sizeof(currdir), currdir);
+	GetCurrentDirectory(_countof(currdir), currdir);
 
 	ZeroMemory( &si, sizeof(si));
 	si.cb = sizeof(si);
@@ -1613,8 +1806,9 @@ DWORD Machine::startWindowsProcess(int32 uid, COMPONENT_TYPE componentType, uint
 		&pi )           // Pointer to PROCESS_INFORMATION structure
 		)
 	{
-		ERROR_MSG(fmt::format("Machine::startWindowsProcess: CreateProcess failed ({}).\n",
-			GetLastError()));
+		const DWORD error = GetLastError();
+		free(szCmdline);
+		ERROR_MSG(fmt::format("Machine::startWindowsProcess: CreateProcess failed ({}).\n", error));
 
 		return 0;
 	}

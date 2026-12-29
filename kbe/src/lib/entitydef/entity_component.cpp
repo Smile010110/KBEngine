@@ -1,7 +1,11 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+实体组件运行时负责承载组件脚本对象、属性编解码和生命周期关联。
+The entity-component runtime owns component script objects, property serialization, and lifecycle binding.
+*/
 
 
 #include "entity_component.h"
+#include "component_lookup.h"
 #include "scriptdef_module.h"
 #include "pyscript/py_gc.h"
 #include "helper/profile.h"
@@ -11,6 +15,7 @@
 #include "client_lib/clientobjectbase.h"
 #include "entitydef/entitydef.h"
 #include "entitydef/common.h"
+#include "server/asyncio_helper.h"
 
 #include "../../server/baseapp/baseapp_interface.h"
 #include "../../server/cellapp/cellapp_interface.h"
@@ -30,9 +35,9 @@ BASE_SCRIPT_INIT(EntityComponent, 0, 0, 0, 0, 0)
 */
 
 EntityComponent::ENTITY_COMPONENTS EntityComponent::entity_components;
-// 组件热更全局代次。每次 reloadScript 开始时自增，用于判断某个组件本轮是否已经处理过。
+// 全局热更轮次编号。每次 reloadScript 开始时递增，用来判断组件在本轮是否已处理。
 uint32 EntityComponent::reloadGeneration_ = 0;
-// 当前代次中实际完成 reload 的组件数量，最终写入 reload 日志。
+// 本轮实际完成热更的组件数量，最终写入 reload 日志。
 uint32 EntityComponent::reloadCount_ = 0;
 
 
@@ -43,7 +48,7 @@ uint32 EntityComponent::reloadCount_ = 0;
 			DEBUG_MSG(fmt::format("{}.{}(refc={}, id={})::debug_op_attr:op={}, {}.\n",						\
 												owner()->ob_type->tp_name,									\
 										(pComponentDescrs_ ? pComponentDescrs_->getName() : ""),			\
-												static_cast<PyObject*>(this)->ob_refcnt, this->ownerID(),	\
+												Py_REFCNT(this), this->ownerID(),							\
 															op, ccattr_DEBUG_OP_ATTRIBUTE));				\
 		}																									\
 
@@ -53,14 +58,14 @@ uint32 EntityComponent::reloadCount_ = 0;
 			const char* ccattr_DEBUG_CREATE_NAMESPACE = PyUnicode_AsUTF8AndSize(key, NULL);					\
 			PyObject* pytsval = PyObject_Str(value);														\
 			const char* cccpytsval = PyUnicode_AsUTF8AndSize(pytsval, NULL);								\
-			Py_DECREF(pytsval);																				\
 			DEBUG_MSG(fmt::format("{}.{}(refc={}, id={})::debug_createNamespace:add {}({}).\n",				\
 												owner()->ob_type->tp_name,									\
 										(pComponentDescrs_ ? pComponentDescrs_->getName() : ""),			\
-												static_cast<PyObject*>(this)->ob_refcnt,					\
+												Py_REFCNT(this),											\
 												this->ownerID(),											\
 																ccattr_DEBUG_CREATE_NAMESPACE,				\
 																cccpytsval));								\
+			Py_DECREF(pytsval);																				\
 		}																									\
 
 
@@ -107,6 +112,110 @@ EntityComponent::~EntityComponent()
 		Py_DECREF(owner_);
 
 	//ERROR_MSG(fmt::format("{}::~{}!\n", pComponentDescrs_->getName(), pComponentDescrs_->getName()));
+}
+
+//-------------------------------------------------------------------------------------
+bool EntityComponent::isEntityDestroyed(PyObject* pEntity)
+{
+	if (pEntity == NULL)
+		return true;
+
+	PyObject* pyDestroyed = PyObject_GetAttrString(pEntity, "isDestroyed");
+	if (pyDestroyed == NULL)
+	{
+		SCRIPT_ERROR_CHECK();
+		return true;
+	}
+
+	const int destroyed = PyObject_IsTrue(pyDestroyed);
+	Py_DECREF(pyDestroyed);
+	if (destroyed < 0)
+	{
+		SCRIPT_ERROR_CHECK();
+		return true;
+	}
+
+	return destroyed != 0;
+}
+
+//-------------------------------------------------------------------------------------
+bool EntityComponent::callSyncMethod(PyObject* target, const char* methodName, PyObject* args, SyncResult policy)
+{
+	if (target == NULL || methodName == NULL)
+		return false;
+
+	PyObject* callable = PyObject_GetAttrString(target, const_cast<char*>(methodName));
+	if (callable == NULL)
+	{
+		if (!PyErr_ExceptionMatches(PyExc_AttributeError))
+		{
+			PyErr_PrintEx(0);
+			return false;
+		}
+		PyErr_Clear();
+		return true;
+	}
+
+	PyObject* result = PyObject_CallObject(callable, args);
+	Py_DECREF(callable);
+	if (result == NULL)
+	{
+		PyErr_PrintEx(0);
+		return false;
+	}
+
+	const std::string callbackName = fmt::format("{}.{}",
+		target->ob_type->tp_name, methodName);
+	// 只有声明允许否决的回调才检查 False。不能用真值判断，否则没有 return 的旧脚本也会中止归档。
+	const bool rejected = (policy == SyncResult::RejectFalse && result == Py_False) ||
+		AsyncioHelper::rejectAwaitable(result, callbackName.c_str());
+	Py_DECREF(result);
+	return !rejected;
+}
+
+//-------------------------------------------------------------------------------------
+bool EntityComponent::callSyncComponents(PyObject* pEntity, ScriptDefModule* pEntityScriptDescrs,
+	const char* methodName, PyObject* args, SyncResult policy, OwnerPhase phase)
+{
+	// 最终归档发生在释放 owner 引用之前；普通回调仍必须在脚本重入销毁时停止遍历。
+	const bool finalArchive = phase == OwnerPhase::FinalArchive;
+	if (pEntity == NULL || pEntityScriptDescrs == NULL || (!finalArchive && isEntityDestroyed(pEntity)))
+		return false;
+
+	Py_INCREF(pEntity);
+	bool success = true;
+	ScriptDefModule::COMPONENTDESCRIPTION_MAP& componentDescrs =
+		pEntityScriptDescrs->getComponentDescrs();
+
+	for (ScriptDefModule::COMPONENTDESCRIPTION_MAP::iterator iter = componentDescrs.begin();
+		iter != componentDescrs.end(); ++iter)
+	{
+		if (g_componentType == BASEAPP_TYPE && !iter->second->hasBase())
+			continue;
+		if (g_componentType == CELLAPP_TYPE && !iter->second->hasCell())
+			continue;
+		if (g_componentType != BASEAPP_TYPE && g_componentType != CELLAPP_TYPE &&
+			!iter->second->hasClient())
+			continue;
+
+		PyObject* component = PyObject_GetAttrString(pEntity, iter->first.c_str());
+		if (component == NULL)
+		{
+			SCRIPT_ERROR_CHECK();
+			success = false;
+			continue;
+		}
+
+		if (!callSyncMethod(component, methodName, args, policy))
+			success = false;
+		Py_DECREF(component);
+
+		if (!finalArchive && isEntityDestroyed(pEntity))
+			break;
+	}
+
+	Py_DECREF(pEntity);
+	return success;
 }
 
 //-------------------------------------------------------------------------------------
@@ -185,6 +294,11 @@ PyObject* EntityComponent::pyGetOwner()
 //-------------------------------------------------------------------------------------
 PyObject* EntityComponent::pyName()
 {
+	if (!pPropertyDescription_)
+	{
+		PyErr_SetString(PyExc_AttributeError, "EntityComponent is not attached to a property");
+		return nullptr;
+	}
 	return PyUnicode_FromString(pPropertyDescription_->getName());
 }
 
@@ -198,6 +312,7 @@ PyObject* EntityComponent::pyGetClassName()
 PyObject* EntityComponent::pyIsDestroyed()
 {
 	return ::PyBool_FromLong(isDestroyed());
+
 }
 
 //-------------------------------------------------------------------------------------
@@ -336,7 +451,7 @@ void EntityComponent::initProperty(bool isReload)
 			propertyDescription->getName(), defObj);
 			Py_DECREF(defObj);
 
-			/* DEBUG_MSG(fmt::format("EntityComponent::"#CLASS": added [{}] property ref={}.\n",	
+			/* DEBUG_MSG(fmt::format("EntityComponent::"#CLASS": added [{}] property ref={}.\n",
 			propertyDescription->getName(), defObj->ob_refcnt));*/
 		}
 		else
@@ -351,11 +466,11 @@ void EntityComponent::initProperty(bool isReload)
 PyObject* EntityComponent::__py_reduce_ex__(PyObject* self, PyObject* protocol)
 {
 	EntityComponent* pEntityComponent = static_cast<EntityComponent*>(self);
-	
+
 	PyObject* args = PyTuple_New(2);
 	PyObject* unpickleMethod = script::Pickler::getUnpickleFunc("EntityComponent");
 	PyTuple_SET_ITEM(args, 0, unpickleMethod);
-	
+
 	PyObject* args1 = PyTuple_New(3);
 	PyTuple_SET_ITEM(args1, 0, PyLong_FromLong(pEntityComponent->ownerID()));
 	PyTuple_SET_ITEM(args1, 1, PyLong_FromLong(pEntityComponent->pComponentDescrs()->getUType()));
@@ -398,6 +513,7 @@ PyObject* EntityComponent::__unpickle__(PyObject* self, PyObject* args)
 	}
 
 	PyObject* pyobj = sm->createObject();
+
 
 	// 执行Entity的构造函数
 	return new(pyobj) EntityComponent(ownerID, sm, (COMPONENT_TYPE)ctype);
@@ -450,7 +566,7 @@ int EntityComponent::onScriptSetAttribute(PyObject* attr, PyObject* value)
 			}
 			else
 			{
-				Py_ssize_t ob_refcnt = value->ob_refcnt;
+				const Py_ssize_t refsBefore = Py_REFCNT(value);
 				PyObject* pySetObj = propertyDescription->onSetValue(this, value);
 
 				/* 如果def属性数据有改变，那么可能需要广播 */
@@ -471,18 +587,35 @@ int EntityComponent::onScriptSetAttribute(PyObject* attr, PyObject* value)
 								if (owner_)
 								{
 									PyObject* pyDatachangePtr = PyObject_CallMethod(owner_, const_cast<char*>("__getDEP__"), const_cast<char*>(""));
-
-									void* ptr = PyLong_AsVoidPtr(pyDatachangePtr);
-									Py_DECREF(pyDatachangePtr);
-
-									if (!ptr)
+									// Script lookup may fail while an entity/component is still binding. Never pass NULL across the Python C API boundary.
+									// 实体或组件仍在绑定时，脚本查询可能失败；绝不能把 NULL 继续传入 Python C API。
+									if (pyDatachangePtr == NULL)
 									{
+										SCRIPT_ERROR_CHECK();
+									}
+									else if (!PyLong_Check(pyDatachangePtr))
+									{
+										// __getDEP__ is an internal ABI and must return the encoded callback pointer as an integer.
+										// __getDEP__ 属于内部 ABI，必须用整数返回编码后的回调指针。
+										PyErr_Format(PyExc_TypeError, "%s.__getDEP__() must return int, got %s",
+											scriptName(), pyDatachangePtr->ob_type->tp_name);
+										Py_DECREF(pyDatachangePtr);
 										SCRIPT_ERROR_CHECK();
 									}
 									else
 									{
-										onDataChangedEvent_ = (*static_cast<EntityComponent::OnDataChangedEvent*>(ptr));
-										onDataChangedEvent_(this, propertyDescription, pySetObj);
+										void* ptr = PyLong_AsVoidPtr(pyDatachangePtr);
+										Py_DECREF(pyDatachangePtr);
+
+										if (ptr == NULL)
+										{
+											SCRIPT_ERROR_CHECK();
+										}
+										else
+										{
+											onDataChangedEvent_ = (*static_cast<EntityComponent::OnDataChangedEvent*>(ptr));
+											onDataChangedEvent_(this, propertyDescription, pySetObj);
+										}
 									}
 								}
 								else
@@ -499,7 +632,7 @@ int EntityComponent::onScriptSetAttribute(PyObject* attr, PyObject* value)
 						}
 					}
 
-					if (pySetObj == value && pySetObj->ob_refcnt - ob_refcnt > 1)
+					if (pySetObj == value && Py_REFCNT(pySetObj) - refsBefore > 1)
 						Py_DECREF(pySetObj);
 				}
 
@@ -519,7 +652,7 @@ int EntityComponent::onScriptDelAttribute(PyObject* attr)
 
 	const ScriptDefModule::PROPERTYDESCRIPTION_MAP* pPropertyDescrs = &pComponentDescrs_->getPropertyDescrs();
 
-	if (pPropertyDescrs) 
+	if (pPropertyDescrs)
 	{
 		ScriptDefModule::PROPERTYDESCRIPTION_MAP::const_iterator iter = pPropertyDescrs->find(ccattr);
 		if (iter != pPropertyDescrs->end())
@@ -598,6 +731,7 @@ void EntityComponent::onEntityDestroy(PyObject* pEntity, ScriptDefModule* pEntit
 				if (!comps_iter->second->hasBase())
 					continue;
 			}
+
 			else if (g_componentType == CELLAPP_TYPE)
 			{
 				if (!comps_iter->second->hasCell())
@@ -631,8 +765,11 @@ void EntityComponent::onEntityDestroy(PyObject* pEntity, ScriptDefModule* pEntit
 //-------------------------------------------------------------------------------------
 void EntityComponent::onOwnerDestroyBegin(PyObject* pEntity, ScriptDefModule* pEntityScriptDescrs, bool callScript)
 {
-	if(callScript)
+	if (callScript)
+	{
 		onDetached();
+		callSyncMethod(this, "onDestroy");
+	}
 }
 
 //-------------------------------------------------------------------------------------
@@ -680,7 +817,7 @@ PyObject* EntityComponent::tp_str()
 //-------------------------------------------------------------------------------------
 void EntityComponent::beginReload()
 {
-	// 开启新的热更代次，同时清零统计值。
+	// 开始新一轮热更，同时清零统计值。
 	// lastReloadGeneration_ 与 reloadGeneration_ 相等的组件会跳过，避免重复处理。
 	++reloadGeneration_;
 	reloadCount_ = 0;
@@ -690,7 +827,7 @@ void EntityComponent::beginReload()
 void EntityComponent::reload(bool fullReload)
 {
 	// 同一轮 reload 中，一个组件可能先被 owner Entity 刷新，又在全局组件列表中再次遇到。
-	// 代次相同代表已经处理过，直接返回即可。
+	// 上次刷新轮次与当前轮次相同，说明这个组件本轮已处理。
 	if (reloadGeneration_ > 0 && lastReloadGeneration_ == reloadGeneration_)
 		return;
 
@@ -759,7 +896,7 @@ void EntityComponent::reload(bool fullReload)
 
 	// 只有 fullReload 才允许做数据层面的属性补齐。
 	// 普通 reloadScript(False) 只更新行为层，不能把在线数据重置为默认值。
-	if (fullReload && EntityDef::findOldScriptModule(pComponentDescrs_->getName(), false))
+	if (fullReload && EntityDef::findOldScriptModule(pComponentDescrs_->getName()))
 		initProperty(true);
 
 	++reloadCount_;
@@ -797,6 +934,7 @@ const ScriptDefModule::PROPERTYDESCRIPTION_MAP* EntityComponent::pChildPropertyD
 bool EntityComponent::isSameType(PyObject* pyValue)
 {
 	const ScriptDefModule::PROPERTYDESCRIPTION_MAP* pPropertyDescrs = pChildPropertyDescrs();
+
 
 	ScriptDefModule::PROPERTYDESCRIPTION_MAP::const_iterator iter = pPropertyDescrs->begin();
 	for (; iter != pPropertyDescrs->end(); ++iter)
@@ -963,7 +1101,7 @@ PyObject* EntityComponent::createFromPersistentStream(ScriptDefModule* pScriptMo
 		}
 
 		PyObject* pyobj = propertyDescription->createFromStream(mstream);
-		
+
 		if (propertyDescription->hasCell() && !cellDataDict)
 		{
 			cellDataDict = PyDict_New();
@@ -996,8 +1134,9 @@ PyObject* EntityComponent::createFromPersistentStream(ScriptDefModule* pScriptMo
 
 		Py_DECREF(pyobj);
 	}
-	
+
 	if(cellDataDict)
+
 		Py_DECREF(cellDataDict);
 
 	ownerID_ = oid;
@@ -1005,102 +1144,44 @@ PyObject* EntityComponent::createFromPersistentStream(ScriptDefModule* pScriptMo
 }
 
 //-------------------------------------------------------------------------------------
-void EntityComponent::addPersistentToStream(MemoryStream* mstream, PyObject* pyValue)
+bool EntityComponent::addPersistentToStream(MemoryStream* mstream, PyObject* pyValue)
 {
-	// 由于该流程可能是从celldata中获取到该组件， 我们在打包cell属性的同时还需要打包base部分的属性
-	// 因此此处需要找到所有者之后尝试找到base部分的该组件
-	PyObject* pEntity = owner();
-
-	PyObject* baseComponentPart = NULL;
-	PyObject* cellComponentPart = NULL;
-
-	if (pEntity)
+	// 组件按定义顺序合并 Base 对象和 Cell 快照。子项的 __reduce__ 可重入脚本，
+	// 因此不能跨字段持有借用引用，也不能在失败后继续用默认值补齐记录。
+	PyObjectPtr entity(owner(true));
+	if (!entity || !pPropertyDescription_)
 	{
-		KBE_ASSERT(g_componentType == BASEAPP_TYPE || g_componentType == CELLAPP_TYPE);
-		KBE_ASSERT(componentType_ == BASEAPP_TYPE || componentType_ == CELLAPP_TYPE);
-
-		if (g_componentType == BASEAPP_TYPE)
-		{
-			if (pPropertyDescription_->hasCell())
-			{
-				PyObject* cellDataDict = PyObject_GetAttrString(owner(), "cellData");
-				if (!cellDataDict)
-				{
-					PyErr_Clear();
-				}
-				else
-				{
-					cellComponentPart = PyDict_GetItemString(cellDataDict, pPropertyDescription_->getName());
-					Py_DECREF(cellDataDict);
-
-					// 组件没有cell属性时不会在cell创建这个组件
-					if (cellComponentPart)
-					{
-						Py_INCREF(cellComponentPart);
-					}
-				}
-			}
-
-			if (componentType_ == BASEAPP_TYPE)
-			{
-				baseComponentPart = this;
-				Py_INCREF(baseComponentPart);
-			}
-			else
-			{
-				baseComponentPart = PyObject_GetAttrString(pEntity, pPropertyDescription_->getName());
-			}
-		}
-		else
-		{
-			cellComponentPart = PyObject_GetAttrString(pEntity, pPropertyDescription_->getName());
-		}
+		PyErr_SetString(PyExc_RuntimeError, "detached persistent component");
+		return false;
 	}
 
-	ScriptDefModule::PROPERTYDESCRIPTION_MAP& propertyDescrs = pComponentDescrs_->getPersistentPropertyDescriptions();
-	ScriptDefModule::PROPERTYDESCRIPTION_MAP::const_iterator iter = propertyDescrs.begin();
-
-	for (; iter != propertyDescrs.end(); ++iter)
+	PyObjectPtr cell;
+	if (pPropertyDescription_->hasCell())
 	{
-		PropertyDescription* propertyDescription = iter->second;
-
-		PyObject* pyVal = NULL;
-		if (propertyDescription->hasCell())
-		{
-			// 一些实体没有cell部分， 因此cell属性忽略
-			if (!cellComponentPart)
-				continue;
-
-			pyVal = PyDict_GetItemString(cellComponentPart, propertyDescription->getName());
-			Py_XINCREF(pyVal);
-		}
-		else
-		{
-			pyVal = PyObject_GetAttrString(baseComponentPart, propertyDescription->getName());
-		}
-
-		if (pyVal)
-		{
-			propertyDescription->addPersistentToStream(mstream, pyVal);
-			Py_DECREF(pyVal);
-		}
-		else
-		{
-			SCRIPT_ERROR_CHECK();
-
-			ERROR_MSG(fmt::format("EntityComponent::addPersistentToStream: not found property({}), use default values! name={}, utype={}, owner={}, ownerID={}, domain={}.\n",
-				propertyDescription->getName(), pComponentDescrs_ ? pComponentDescrs_->getName() : "", pComponentDescrs_ ? pComponentDescrs_->getUType() : 0,
-				owner()->ob_type->tp_name, ownerID(), COMPONENT_NAME_EX(componentType())));
-
-			propertyDescription->addPersistentToStream(mstream, NULL);
-		}
+		PyObjectPtr data(PyObject_GetAttrString(entity.get(), "cellData"), PyObjectPtr::STEAL_REF);
+		if (!data)
+			return false;
+		cell = PyObjectPtr(PyDict_GetItemString(data.get(), pPropertyDescription_->getName()));
 	}
 
-	if(baseComponentPart)
-		Py_DECREF(baseComponentPart);
-
-	if (cellComponentPart)
-		Py_DECREF(cellComponentPart);
+	for (const auto& entry : pComponentDescrs_->getPersistentPropertyDescriptions())
+	{
+		auto* field = entry.second;
+		if (field->hasCell() && !pPropertyDescription_->hasCell())
+			continue;
+		PyObjectPtr item = field->hasCell() ?
+			PyObjectPtr(cell ? PyDict_GetItemString(cell.get(), field->getName()) : nullptr) :
+			PyObjectPtr(PyObject_GetAttrString(pyValue, field->getName()), PyObjectPtr::STEAL_REF);
+		if (!item)
+		{
+			if (!PyErr_Occurred())
+				PyErr_Format(PyExc_KeyError, "missing component field '%s'", field->getName());
+			return false;
+		}
+		if (!field->getDataType()->tryAddPersistentValue(*mstream, item.get()))
+			return false;
+	}
+	return true;
 }
 
 //-------------------------------------------------------------------------------------
@@ -1115,7 +1196,7 @@ void EntityComponent::addToStream(MemoryStream* mstream, PyObject* pyValue)
 }
 
 //-------------------------------------------------------------------------------------
-void EntityComponent::addToServerStream(MemoryStream* mstream, PyObject* pyValue)
+bool EntityComponent::addToServerStream(MemoryStream* mstream, PyObject* pyValue, bool checked)
 {
 	(*mstream) << componentType_ << ownerID_ << pComponentDescrs_->getUType();
 
@@ -1131,6 +1212,14 @@ void EntityComponent::addToServerStream(MemoryStream* mstream, PyObject* pyValue
 	{
 		PropertyDescription* propertyDescription = iter->second;
 		PyObject* pyVal = PyObject_GetAttrString(this, propertyDescription->getName());
+		if (checked)
+		{
+			PyObjectPtr item(pyVal, PyObjectPtr::STEAL_REF);
+			(*mstream) << pPropertyDescription_->getUType() << propertyDescription->getUType();
+			if (!item || !propertyDescription->getDataType()->tryAddCellValue(*mstream, item.get()))
+				return false;
+			continue;
+		}
 		if (pyVal)
 		{
 			if (!propertyDescription->getDataType()->isSameType(pyVal))
@@ -1176,6 +1265,7 @@ void EntityComponent::addToServerStream(MemoryStream* mstream, PyObject* pyValue
 		(*mstream) << count;
 		mstream->wpos(static_cast<int>(wpos));
 	}
+	return true;
 }
 
 //-------------------------------------------------------------------------------------
@@ -1198,6 +1288,7 @@ void EntityComponent::addToClientStream(MemoryStream* mstream, PyObject* pyValue
 			{
 				if ((propertyDescription->getFlags() & ENTITY_BASEAPP_ANDA_CLIENT_DATA_FLAGS) == 0)
 					continue;
+
 			}
 			else if (componentType() == CELLAPP_TYPE)
 			{
@@ -1398,6 +1489,7 @@ PropertyDescription* EntityComponent::getProperty(ENTITY_PROPERTY_UID child_uid)
 	if (isClientApp && pComponentDescrs_->usePropertyDescrAlias())
 	{
 		propertyDescription = pComponentDescrs_->findAliasPropertyDescription((ENTITY_DEF_ALIASID)child_uid);
+
 		KBE_ASSERT(propertyDescription);
 	}
 	else
@@ -1491,7 +1583,7 @@ void EntityComponent::createFromDict(PyObject* pyDict, bool persistentData)
 }
 
 //-------------------------------------------------------------------------------------
-void EntityComponent::updateFromDict(PyObject* pOwner, PyObject* pyDict) 
+void EntityComponent::updateFromDict(PyObject* pOwner, PyObject* pyDict)
 {
 	// 设置为-1， 避免onScriptSetAttribute中尝试广播属性
 	ENTITY_ID oid = ownerID_;
@@ -1598,6 +1690,7 @@ void EntityComponent::convertDictDataToEntityComponent(ENTITY_ID entityID, PyObj
 		PyObject* pyobj = comps_iter->second->createObject();
 
 		// 执行Entity组件的构造函数
+
 		PyObject* pyEntityComponent = new(pyobj) EntityComponent(entityID, comps_iter->second, g_componentType);
 
 		EntityComponent* pEntityComponent = static_cast<EntityComponent*>(pyEntityComponent);
@@ -1619,44 +1712,17 @@ void EntityComponent::convertDictDataToEntityComponent(ENTITY_ID entityID, PyObj
 //-------------------------------------------------------------------------------------
 std::vector<EntityComponent*> EntityComponent::getComponents(const std::string& name, PyObject* pEntity, ScriptDefModule* pEntityScriptDescrs)
 {
-	std::vector<EntityComponent*> founds;
+	return ComponentLookup::find<EntityComponent>(name, pEntity, pEntityScriptDescrs, g_componentType);
+}
 
-	ScriptDefModule::COMPONENTDESCRIPTION_MAP& componentDescrs = pEntityScriptDescrs->getComponentDescrs();
-
-	ScriptDefModule::COMPONENTDESCRIPTION_MAP::iterator comps_iter = componentDescrs.begin();
-	for (; comps_iter != componentDescrs.end(); ++comps_iter)
-	{
-		if (name != comps_iter->second->getName())
-			continue;
-
-		if (g_componentType == BASEAPP_TYPE)
-		{
-			if (!comps_iter->second->hasBase())
-				continue;
-		}
-		else if (g_componentType == CELLAPP_TYPE)
-		{
-			if (!comps_iter->second->hasCell())
-				continue;
-		}
-		else
-		{
-			if (!comps_iter->second->hasClient())
-				continue;
-		}
-
-		PyObject* pyObj = PyObject_GetAttrString(pEntity, comps_iter->first.c_str());
-		if (pyObj)
-		{
-			founds.push_back((EntityComponent*)pyObj);
-		}
-		else
-		{
-			SCRIPT_ERROR_CHECK();
-		}
-	}
-
-	return founds;
+//-------------------------------------------------------------------------------------
+PyObject* EntityComponent::pyGetComponent(PyObject* entity, ScriptDefModule* module, const script::Args& args)
+{
+	const char* name = nullptr;
+	int all;
+	if (!ComponentLookup::parse(args, name, all))
+		return nullptr;
+	return ComponentLookup::result(getComponents(name, entity, module), all != 0);
 }
 
 //-------------------------------------------------------------------------------------
@@ -1798,6 +1864,7 @@ PyObject* EntityComponent::pyGetOtherClients()
 
 	if (!pEntity)
 	{
+
 		PyErr_Format(PyExc_AssertionError, "%s: %d is destroyed!\n",
 			scriptName(), ownerID_);
 
@@ -1833,11 +1900,16 @@ PyObject* EntityComponent::pyClientEntity(ENTITY_ID entityID)
 	{
 		PyErr_Format(PyExc_AssertionError, "%s: %d is destroyed!\n",
 			scriptName(), ownerID_);
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
-	PyObject* pyResult = PyObject_CallMethod(this, const_cast<char*>("clientEntity"),
+	if (!pPropertyDescription_)
+	{
+		PyErr_SetString(PyExc_AttributeError, "EntityComponent is not attached to a property");
+		return nullptr;
+	}
+	// 由宿主检查视野和实体状态，在组件本身调用 clientEntity 会递归进入此方法。
+	PyObject* pyResult = PyObject_CallMethod(pEntity, const_cast<char*>("clientEntity"),
 		const_cast<char*>("i"), entityID);
 
 	if (pyResult != NULL)
@@ -1859,8 +1931,7 @@ PyObject* EntityComponent::pyAddTimer(float interval, float repeat, int32 userAr
 	{
 		PyErr_Format(PyExc_AssertionError, "%s: %d is destroyed!\n",
 			scriptName(), ownerID_);
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	return PyObject_CallMethod(pEntity, const_cast<char*>("addTimer"),
@@ -1876,58 +1947,11 @@ PyObject* EntityComponent::pyDelTimer(PyObject_ptr args)
 	{
 		PyErr_Format(PyExc_AssertionError, "%s: %d is destroyed!\n",
 			scriptName(), ownerID_);
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
-	ScriptID timerID = 0;
-
-	if (args == NULL)
-	{																									
-		PyErr_Format(PyExc_TypeError, 
-			"%s::delTimer: args(id|int or \"All\"|str) error!", 
-			scriptName());																		
-		
-		PyErr_PrintEx(0);																				
-		return PyLong_FromLong(-1);																		
-	}	
-
-	if (PyUnicode_Check(args))
-	{																									
-		if (strcmp(PyUnicode_AsUTF8AndSize(args, NULL), "All") == 0)
-		{																								
-			return PyObject_CallMethod(pEntity, const_cast<char*>("delTimer"),
-				const_cast<char*>("s"), "All");
-		}																								
-		else																							
-		{																								
-			PyErr_Format(PyExc_TypeError, 
-				"%s::delTimer: args not is \"All\"!", 
-				scriptName());																	
-			
-			PyErr_PrintEx(0);																			
-			return PyLong_FromLong(-1);																	
-		}																								
-			
-		return PyLong_FromLong(0);																		
-	}																									
-	else                                                                                                
-	{																								
-		if (!PyLong_Check(args))
-		{																								
-			PyErr_Format(PyExc_TypeError, 
-				"%s::delTimer: args(id|int) error!", 
-				scriptName());																	
-			
-			PyErr_PrintEx(0);																			
-			return PyLong_FromLong(-1);																	
-		}																								
-			
-		timerID = PyLong_AsLong(args);
-	}																									
-		
-	return PyObject_CallMethod(pEntity, const_cast<char*>("delTimer"),
-		const_cast<char*>("I"), timerID);
+	// ID 与 "All" 由所属实体统一校验，避免中间转换改变有符号 ID。
+	return PyObject_CallMethod(pEntity, "delTimer", "(O)", args);
 }
 
 //-------------------------------------------------------------------------------------

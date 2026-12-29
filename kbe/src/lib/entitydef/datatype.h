@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #ifndef KBE_DATA_TYPE_H
@@ -16,9 +34,15 @@
 #include "pyscript/scriptobject.h"
 #include "pyscript/pickler.h"
 #include "xml/xml.h"	
+#include <functional>
 
 
 namespace KBEngine{
+
+class ScriptDefModule;
+class PropertyDescription;
+
+using CellDataValueReader = std::function<PyObject*(PropertyDescription&, MemoryStream&, PyObject*)>;
 
 #define OUT_TYPE_ERROR(T)								\
 {														\
@@ -28,14 +52,7 @@ namespace KBEngine{
 }
 
 class RefCountable;
-class ScriptDefModule;
-class PropertyDescription;
 
-namespace script {
-	namespace entitydef {
-		class DefContext;
-	}
-}
 
 class DataType : public RefCountable
 {
@@ -46,6 +63,11 @@ public:
 	virtual bool isSameType(PyObject* pyValue) = 0;
 
 	virtual void addToStream(MemoryStream* mstream, PyObject* pyValue) = 0;
+
+	// 创建 Cell 和写库都必须在任一子项失败时丢弃整份流，只有写库需要过滤非持久化字段。
+	bool tryAddCellValue(MemoryStream& stream, PyObject* value) { return tryAddValue(stream, value, false); }
+	bool tryAddPersistentValue(MemoryStream& stream, PyObject* value) { return tryAddValue(stream, value, true); }
+	virtual bool tryAddValue(MemoryStream& stream, PyObject* value, bool onlyPersistents);
 
 	virtual PyObject* createFromStream(MemoryStream* mstream) = 0;
 
@@ -83,6 +105,43 @@ public:
 protected:
 	DATATYPE_UID id_;
 	std::string aliasName_;
+};
+
+class EntityComponentType : public DataType
+{
+public:
+	EntityComponentType(ScriptDefModule* pScriptDefModule, DATATYPE_UID did = 0);
+	virtual ~EntityComponentType();
+
+	bool isSameType(PyObject* pyValue) override;
+	bool isSamePersistentType(PyObject* pyValue);
+	bool isSameCellDataType(PyObject* pyValue);
+
+	void addToStream(MemoryStream* mstream, PyObject* pyValue) override;
+	bool tryAddValue(MemoryStream& stream, PyObject* value, bool onlyPersistents) override;
+	bool addPersistentToStream(MemoryStream* mstream, PyObject* pyValue);
+	void addPersistentToStream(MemoryStream* mstream);
+	void addPersistentToStreamTemplates(ScriptDefModule* pScriptModule, MemoryStream* mstream);
+	void addCellDataToStream(MemoryStream* mstream, uint32 flags, PyObject* pyValue,
+		ENTITY_ID ownerID, PropertyDescription* parentPropertyDescription,
+		COMPONENT_TYPE sendtoComponentType, bool checkValue);
+
+	PyObject* createFromStream(MemoryStream* mstream) override;
+	PyObject* createFromStream(MemoryStream* mstream, PropertyDescription* mount);
+	PyObject* createFromPersistentStream(ScriptDefModule* pScriptModule, MemoryStream* mstream);
+	PyObject* createCellData();
+	PyObject* createCellDataFromPersistentStream(MemoryStream* mstream);
+	PyObject* createCellDataFromStream(MemoryStream* mstream, ENTITY_PROPERTY_UID parent = 0,
+		const CellDataValueReader* readValue = nullptr);
+
+	PyObject* parseDefaultStr(std::string defaultVal) override;
+	const char* getName(void) const override { return "ENTITY_COMPONENT"; }
+	DATATYPE type() const override { return DATA_TYPE_ENTITY_COMPONENT; }
+
+	ScriptDefModule* pScriptDefModule() const { return pScriptDefModule_; }
+
+private:
+	ScriptDefModule* pScriptDefModule_;
 };
 
 template <typename SPECIFY_TYPE>
@@ -155,7 +214,7 @@ inline PyObject* IntType<uint8>::parseDefaultStr(std::string defaultVal)
 		stream >> i;
 	}
 	
-	PyObject* pyval = PyLong_FromUnsignedLong(static_cast<uint8>(i));
+	PyObject* pyval = PyLong_FromUnsignedLong((uint8)i);
 
 	if (PyErr_Occurred()) 
 	{
@@ -184,7 +243,7 @@ inline PyObject* IntType<uint16>::parseDefaultStr(std::string defaultVal)
 		stream >> i;
 	}
 
-	PyObject* pyval = PyLong_FromUnsignedLong(static_cast<uint16>(i));
+	PyObject* pyval = PyLong_FromUnsignedLong((uint16)i);
 
 	if (PyErr_Occurred()) 
 	{
@@ -534,6 +593,7 @@ public:
 
 	virtual bool isSameType(PyObject* pyValue);
 	virtual void addToStream(MemoryStream* mstream, PyObject* pyValue);
+	bool tryAddValue(MemoryStream& stream, PyObject* value, bool onlyPersistents) override;
 
 	virtual PyObject* createFromStream(MemoryStream* mstream);
 
@@ -638,6 +698,9 @@ public:
 class FixedArrayType : public DataType
 {
 public:	
+	using DataType::initialize;
+	using DataType::createNewItemFromObj;
+
 	FixedArrayType(DATATYPE_UID did = 0);
 	virtual ~FixedArrayType();	
 	
@@ -648,6 +711,7 @@ public:
 
 	void addToStream(MemoryStream* mstream, PyObject* pyValue);
 	void addToStreamEx(MemoryStream* mstream, PyObject* pyValue, bool onlyPersistents);
+	bool tryAddValue(MemoryStream& stream, PyObject* value, bool onlyPersistents) override;
 
 	PyObject* createFromStream(MemoryStream* mstream);
 	PyObject* createFromStreamEx(MemoryStream* mstream, bool onlyPersistents);
@@ -655,7 +719,6 @@ public:
 	PyObject* parseDefaultStr(std::string defaultVal);
 
 	bool initialize(XML* xml, TiXmlNode* node, const std::string& parentName);
-	bool initialize(script::entitydef::DefContext* pDefContext, const std::string& parentName);
 
 	const char* getName(void) const{ return "ARRAY";}
 
@@ -676,6 +739,9 @@ protected:
 class FixedDictType : public DataType
 {
 public:
+	using DataType::initialize;
+	using DataType::createNewItemFromObj;
+
 	struct DictItemDataType
 	{
 		DataType* dataType;
@@ -706,15 +772,14 @@ public:
 
 	void addToStream(MemoryStream* mstream, PyObject* pyValue);
 	void addToStreamEx(MemoryStream* mstream, PyObject* pyValue, bool onlyPersistents);
+	bool tryAddValue(MemoryStream& stream, PyObject* value, bool onlyPersistents) override;
 
 	PyObject* createFromStream(MemoryStream* mstream);
 	PyObject* createFromStreamEx(MemoryStream* mstream, bool onlyPersistents);
 
 	PyObject* parseDefaultStr(std::string defaultVal);
-
 	bool initialize(XML* xml, TiXmlNode* node, std::string& parentName);
-	bool initialize(script::entitydef::DefContext* pDefContext, const std::string& parentName);
-
+	
 	/**	
 		当传入的这个pyobj并不是当前类型时则按照当前类型创建出一个obj
 		前提是即使这个PyObject不是当前类型， 但必须拥有转换的共性
@@ -751,7 +816,7 @@ public:
 	virtual DATATYPE type() const{ return DATA_TYPE_FIXEDDICT; }
 
 	std::string& moduleName(){ return moduleName_; }
-
+	
 	std::string getNotFoundKeys(PyObject* dict);
 
 protected:
@@ -769,44 +834,6 @@ protected:
 	std::string						moduleName_;		
 };
 
-class EntityComponentType : public DataType
-{
-protected:
-public:
-	EntityComponentType(ScriptDefModule* pScriptDefModule, DATATYPE_UID did = 0);
-	virtual ~EntityComponentType();
-
-	bool isSameType(PyObject* pyValue);
-	bool isSamePersistentType(PyObject* pyValue);
-	bool isSameCellDataType(PyObject* pyValue);
-
-	void addToStream(MemoryStream* mstream, PyObject* pyValue);
-	void addPersistentToStream(MemoryStream* mstream, PyObject* pyValue);
-	void addPersistentToStream(MemoryStream* mstream);
-	void addPersistentToStreamTemplates(ScriptDefModule* pScriptModule, MemoryStream* mstream);
-	void addCellDataToStream(MemoryStream* mstream, uint32 flags, PyObject* pyValue, 
-		ENTITY_ID ownerID, PropertyDescription* parentPropertyDescription, COMPONENT_TYPE sendtoComponentType, bool checkValue);
-
-	PyObject* createFromStream(MemoryStream* mstream);
-	PyObject* createFromPersistentStream(ScriptDefModule* pScriptDefModule, MemoryStream* mstream);
-
-	PyObject* createCellData();
-	PyObject* createCellDataFromPersistentStream(MemoryStream* mstream);
-	PyObject* createCellDataFromStream(MemoryStream* mstream);
-
-	PyObject* parseDefaultStr(std::string defaultVal);
-
-	const char* getName(void) const { return "ENTITY_COMPONENT"; }
-
-	virtual DATATYPE type() const { return DATA_TYPE_ENTITY_COMPONENT; }
-
-	ScriptDefModule* pScriptDefModule() {
-		return pScriptDefModule_;
-	}
-
-protected:
-	ScriptDefModule* pScriptDefModule_;
-};
 
 template class IntType<uint8>;
 template class IntType<uint16>;
@@ -840,11 +867,11 @@ bool IntType<SPECIFY_TYPE>::isSameType(PyObject* pyValue)
 	int ival = 0;
 	if(PyLong_Check(pyValue))
 	{
-		ival = static_cast<int>(PyLong_AsLong(pyValue));
+		ival = (int)PyLong_AsLong(pyValue);
 		if(PyErr_Occurred())
 		{
 			PyErr_Clear();
-			ival = static_cast<int>(PyLong_AsUnsignedLong(pyValue));
+			ival = (int)PyLong_AsUnsignedLong(pyValue);
 			if (PyErr_Occurred())
 			{
 				OUT_TYPE_ERROR("INT");
@@ -858,7 +885,7 @@ bool IntType<SPECIFY_TYPE>::isSameType(PyObject* pyValue)
 		return false;
 	}
 
-	SPECIFY_TYPE val = static_cast<SPECIFY_TYPE>(ival);
+	SPECIFY_TYPE val = (SPECIFY_TYPE)ival;
 	if(ival != int(val))
 	{
 		ERROR_MSG(fmt::format("IntType::isSameType:{} is out of range (currVal = {}).\n",
@@ -875,13 +902,13 @@ template <typename SPECIFY_TYPE>
 void IntType<SPECIFY_TYPE>::addToStream(MemoryStream* mstream, 
 	PyObject* pyValue)
 {
-	SPECIFY_TYPE v = static_cast<SPECIFY_TYPE>(PyLong_AsLong(pyValue));
+	SPECIFY_TYPE v = (SPECIFY_TYPE)PyLong_AsLong(pyValue);
 	
 	if(PyErr_Occurred())
 	{
 		PyErr_Clear();
 		
-		v = static_cast<SPECIFY_TYPE>(PyLong_AsUnsignedLong(pyValue));
+		v = (SPECIFY_TYPE)PyLong_AsUnsignedLong(pyValue);
 		
 		if(PyErr_Occurred())
 		{
@@ -933,4 +960,3 @@ PyObject* IntType<SPECIFY_TYPE>::createFromStream(MemoryStream* mstream)
 #include "datatype.inl"
 #endif
 #endif // KBE_DATA_TYPE_H
-

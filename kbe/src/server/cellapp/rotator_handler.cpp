@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "cellapp.h"
 #include "entity.h"
@@ -50,13 +68,24 @@ void RotatorHandler::addToStream(KBEngine::MemoryStream& s)
 }
 
 //-------------------------------------------------------------------------------------
-void RotatorHandler::createFromStream(KBEngine::MemoryStream& s)
+void RotatorHandler::createFromStream(KBEngine::MemoryStream& s, std::string* deferredUserArg)
 {
 	s >> destDir_.dir.x >> destDir_.dir.y >> destDir_.dir.z >> velocity_;
-	
-	std::string val = "";
-	s.readBlob(val);
-	pyuserarg_ = script::Pickler::unpickle(val);
+	if (deferredUserArg)
+		*deferredUserArg = s.readBlobChecked();
+	else
+	{
+		std::string val;
+		s.readBlob(val);
+		restoreUserArg(val);
+	}
+}
+
+void RotatorHandler::restoreUserArg(const std::string& data)
+{
+	// 参数可选；反序列化已记录错误，回调仍需要一个有效的 Python 对象。
+	auto* value = script::Pickler::unpickle(data);
+	Py_XSETREF(pyuserarg_, value ? value : Py_NewRef(Py_None));
 }
 
 //-------------------------------------------------------------------------------------
@@ -104,12 +133,12 @@ bool RotatorHandler::update()
 	else if (deltaYaw < -KBE_PI)
 		deltaYaw = (float)((double)deltaYaw + KBE_2PI);
 
-	if (fabs(deltaYaw) < velocity_)
+	if (fabs(deltaYaw) <= velocity_)
 	{
 		deltaYaw = 0.f;
 		currDir.yaw(dstDir.yaw());
 	}
-	else if (fabs(deltaYaw) > velocity_)
+	else
 	{
 		deltaYaw = KBEClamp(deltaYaw, -velocity_, velocity_);
 		currDir.yaw(currDir.yaw() + deltaYaw);

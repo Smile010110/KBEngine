@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_ENTITY_TABLE_MYSQL_H
 #define KBE_ENTITY_TABLE_MYSQL_H
@@ -76,6 +94,10 @@ public:
 	virtual bool isSameKey(std::string key){ return key == db_item_name(); }
 
 protected:
+	// 在最终DDL生成点追加并转义字段说明，避免修改可复用的列类型模板。
+	// Appends and escapes the field description at the final DDL boundary without mutating the reusable column type template.
+	std::string columnTypeWithComment(DBInterface* pdbi, const std::string& itemDBType) const;
+
 	char db_item_name_[MAX_BUF];
 	enum_field_types mysqlItemtype_;
 };
@@ -478,7 +500,10 @@ protected:
 	EntityTableItemMysql_FIXED_DICT::FIXEDDICT_KEYTYPES			keyTypes_;		// 这个固定字典里的各个key的类型
 };
 
-
+/**
+	实体组件使用独立子表保存持久化字段，避免把组件编码为不可查询的单一二进制列。
+	Entity components persist their fields in a dedicated child table instead of an opaque binary column.
+*/
 class EntityTableItemMysql_Component : public EntityTableItemMysqlBase
 {
 public:
@@ -489,34 +514,18 @@ public:
 	{
 	}
 
-	virtual ~EntityTableItemMysql_Component() {};
+	virtual ~EntityTableItemMysql_Component() {}
 
 	virtual bool isSameKey(std::string key);
-
-	/**
-		初始化
-	*/
 	virtual bool initialize(const PropertyDescription* pPropertyDescription,
 		const DataType* pDataType, std::string name);
 
 	uint8 type() const { return TABLE_ITEM_TYPE_COMPONENT; }
 
-	/**
-		同步entity表到数据库中
-	*/
 	virtual bool syncToDB(DBInterface* pdbi, void* pData = NULL);
-
-	/**
-		获取某个表所有的数据放到流中
-	*/
 	void addToStream(MemoryStream* s, mysql::DBContext& context, DBID resultDBID);
-
-	/**
-		获取需要存储的表名， 字段名和转换为sql存储时的字符串值
-	*/
 	virtual void getWriteSqlItem(DBInterface* pdbi, MemoryStream* s, mysql::DBContext& context);
 	virtual void getReadSqlItem(mysql::DBContext& context);
-
 	virtual void init_db_item_name(const char* exstrFlag = "");
 
 protected:

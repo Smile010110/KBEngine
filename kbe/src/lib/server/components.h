@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_ENGINE_COMPONENT_MGR_H
 #define KBE_ENGINE_COMPONENT_MGR_H
@@ -17,6 +35,7 @@ namespace Network
 {
 class Channel;
 class Address;
+class EndPoint;
 class NetworkInterface;
 }
 
@@ -88,6 +107,7 @@ public:
 		virtual void onAddComponent(const Components::ComponentInfos*) = 0;
 		virtual void onRemoveComponent(const Components::ComponentInfos*) = 0;
 		virtual void onIdentityillegal(COMPONENT_TYPE componentType, COMPONENT_ID componentID, uint32 pid, const char* pAddr) = 0;
+		virtual bool canRegisterWith(COMPONENT_TYPE) { return true; }
 	};
 
 public:
@@ -126,12 +146,32 @@ public:
 	Components::ComponentInfos* findComponent(Network::Channel * pChannel);
 	Components::ComponentInfos* findComponent(Network::Address* pAddress);
 
+	/**
+	 * Resolve a concrete component target for message routing.
+	 * 解析用于消息路由的确定组件目标。
+	 *
+	 * findComponent(type, 0) intentionally means "any component" for discovery.
+	 * A component ID read from a packet must never inherit that wildcard behavior.
+	 * findComponent(type, 0) 在服务发现中表示“任意组件”；来自封包的组件 ID
+	 * 不能继承该通配语义，否则伪造的 0 会被路由到第一个在线组件。
+	 */
+	Network::Channel* findComponentChannel(COMPONENT_TYPE componentType, COMPONENT_ID componentID);
+
+	/** Verify that a source Channel is registered as the expected component type.
+	 *  验证来源 Channel 已注册为预期组件类型。
+	 */
+	bool isExpectedComponentChannel(COMPONENT_TYPE componentType, Network::Channel* pChannel);
+
 	/** 
 		通过进程id寻找本地组件
 	*/
 	Components::ComponentInfos* findLocalComponent(uint32 pid);
 
 	int connectComponent(COMPONENT_TYPE componentType, int32 uid, COMPONENT_ID componentID, bool printlog = true);
+	// 已连接的 Endpoint 由组件连接接收，注册失败时也由这里释放。
+	// 需要验证对端实例时只返回待确认 Channel，不提前发布组件路由。
+	int registerConnectedComponent(ComponentInfos& component, Network::EndPoint* endpoint,
+		COMPONENT_ID channelComponentID, bool printlog = true, Network::Channel** pendingChannel = nullptr);
 
 	typedef std::map<int32/*uid*/, COMPONENT_ORDER/*lastorder*/> ORDER_LOG;
 	ORDER_LOG& getGlobalOrderLog(){ return _globalOrderLog; }
@@ -199,7 +239,7 @@ public:
 	void extraData3(uint64 v){ extraData3_ = v; }
 	void extraData4(uint64 v){ extraData4_ = v; }
 
-	bool findLogger();
+	bool findLogger(bool allowBots = false);
 	
 	void broadcastSelf();
 

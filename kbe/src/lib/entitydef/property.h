@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #ifndef KBENGINE_DEF_PROPERTY_H
@@ -23,18 +41,6 @@ class RefCountable;
 class PropertyDescription : public RefCountable
 {
 public:	
-	PropertyDescription(ENTITY_PROPERTY_UID utype,
-		std::string dataTypeName,
-		std::string name,
-		uint32 flags,
-		bool isPersistent,
-		DataType* dataType,
-		bool isIdentifier,
-		std::string indexType,
-		uint32 databaseLength,
-		std::string defaultStr,
-		DETAIL_TYPE detailLevel);
-
 	PropertyDescription(ENTITY_PROPERTY_UID utype, 
 		std::string dataTypeName, 
 		std::string name, 
@@ -45,8 +51,7 @@ public:
 		std::string indexType,
 		uint32 databaseLength, 
 		std::string defaultStr, 
-		DETAIL_TYPE detailLevel,
-		std::string descriptionStr);
+		DETAIL_TYPE detailLevel);
 
 	virtual ~PropertyDescription();
 	
@@ -59,8 +64,7 @@ public:
 		是否是一个保存到数据库中的属性 
 	*/
 	INLINE bool isPersistent(void) const;
-	INLINE void isPersistent(bool v);
-
+	
 	/** 
 		获取这个属性的数据类别 
 	*/
@@ -70,8 +74,7 @@ public:
 		获取属性的标志 cell_public等 
 	*/
 	INLINE uint32 getFlags(void) const;
-	INLINE void setFlags(uint32 flags);
-
+	
 	/** 
 		获取属性名称 
 	*/
@@ -81,18 +84,17 @@ public:
 		获取字符串数据类别名 UINT32, BAG..
 	*/
 	INLINE const char* getDataTypeName(void) const;
-
-	/**
+	
+	/** 
 		获取初始值字符串
 	*/
 	INLINE const char* getDefaultValStr(void) const;
 
-
 	/**
-		获取注释字符串
+		获取仅供工具和数据库使用的属性说明，该元数据不参与网络协议MD5。
+		Gets the property description used by tools and databases; this metadata does not participate in the network protocol MD5.
 	*/
 	INLINE const char* getDescriptionStr(void) const;
-
 
 	/** 
 		属性的数字类别， 用于网络上传输识别 
@@ -126,7 +128,7 @@ public:
 	/** 
 		获取这个属性描述在def文件中被定义的默认值 
 	*/
-	virtual PyObject* newDefaultVal(void);
+	PyObject* newDefaultVal(void);
 	
 	/** 
 		获得属性描述的总数量 
@@ -138,16 +140,17 @@ public:
 		根据类型产生一个描述实例 
 	*/
 	static PropertyDescription* createDescription(ENTITY_PROPERTY_UID utype, 
-		const std::string& dataTypeName,
-		const std::string& name,
+		std::string& dataTypeName, 
+		std::string& name,
 		uint32 flags, 
 		bool isPersistent, 
 		DataType* dataType, 
 		bool isIdentifier, 
 		std::string indexType,
 		uint32 databaseLength,
-		const std::string& defaultStr,
-		DETAIL_TYPE detailLevel, std::string descriptionStr);
+		std::string& defaultStr, 
+		DETAIL_TYPE detailLevel,
+		const std::string& descriptionStr = std::string());
 	
 	/** 
 		脚本请求设置这个属性的值 
@@ -157,9 +160,6 @@ public:
 	virtual void addToStream(MemoryStream* mstream, PyObject* pyValue);
 	virtual PyObject* createFromStream(MemoryStream* mstream);
 	virtual PyObject* parseDefaultStr(const std::string& defaultVal);
-
-	virtual bool isSameType(PyObject* pyValue);
-	virtual bool isSamePersistentType(PyObject* pyValue);
 
 	virtual void addPersistentToStream(MemoryStream* mstream, PyObject* pyValue);
 	virtual PyObject* createFromPersistentStream(MemoryStream* mstream);
@@ -182,24 +182,14 @@ protected:
 	DETAIL_TYPE					detailLevel_;									// 这个属性的lod详情级别 看common中的:属性的lod广播级别范围的定义
 	int16						aliasID_;										// 别名id， 当暴露的方法或者广播的属性总个数小于255时， 我们不使用utype而使用1字节的aliasID来传输
 	std::string					indexType_;										// 属性的索引类别，UNIQUE, INDEX，分别对应无设置、唯一索引、普通索引
-	std::string					descriptionStr_ = "";								// 属性注释
+	// 属性说明不参与协议摘要，使数据库注释可以独立维护而不影响客户端兼容性。
+	// Property descriptions stay outside the protocol digest so database comments can evolve without affecting client compatibility.
+	std::string					descriptionStr_;
 };
 
 class FixedDictDescription : public PropertyDescription
 {
 public:	
-	FixedDictDescription(ENTITY_PROPERTY_UID utype,
-		std::string dataTypeName,
-		std::string name,
-		uint32 flags,
-		bool isPersistent,
-		DataType* dataType,
-		bool isIdentifier,
-		std::string indexType,
-		uint32 databaseLength,
-		std::string defaultStr,
-		DETAIL_TYPE detailLevel);
-
 	FixedDictDescription(ENTITY_PROPERTY_UID utype, 
 		std::string dataTypeName,
 		std::string name, 
@@ -210,8 +200,7 @@ public:
 		std::string indexType,
 		uint32 databaseLength, 
 		std::string defaultStr, 
-		DETAIL_TYPE detailLevel,
-		std::string descriptionStr);
+		DETAIL_TYPE detailLevel);
 
 	virtual ~FixedDictDescription();
 	
@@ -232,30 +221,17 @@ protected:
 class ArrayDescription : public PropertyDescription
 {
 public:	
-	ArrayDescription(ENTITY_PROPERTY_UID utype,
-		std::string dataTypeName,
-		std::string name,
-		uint32 flags,
-		bool isPersistent,
-		DataType* dataType,
+	ArrayDescription(ENTITY_PROPERTY_UID utype, 
+		std::string dataTypeName, 
+		std::string name, 
+		uint32 flags, 
+		bool isPersistent, 
+		DataType* dataType, 
 		bool isIdentifier,
 		std::string indexType,
-		uint32 databaseLength,
-		std::string defaultStr,
+		uint32 databaseLength, 
+		std::string defaultStr, 
 		DETAIL_TYPE detailLevel);
-
-	ArrayDescription(ENTITY_PROPERTY_UID utype,
-		std::string dataTypeName,
-		std::string name,
-		uint32 flags,
-		bool isPersistent,
-		DataType* dataType,
-		bool isIdentifier,
-		std::string indexType,
-		uint32 databaseLength,
-		std::string defaultStr,
-		DETAIL_TYPE detailLevel,
-		std::string descriptionStr);
 
 	virtual ~ArrayDescription();
 	
@@ -273,32 +249,18 @@ protected:
 class VectorDescription : public PropertyDescription
 {
 public:	
-	VectorDescription(ENTITY_PROPERTY_UID utype,
-		std::string dataTypeName,
-		std::string name,
-		uint32 flags,
-		bool isPersistent,
-		DataType* dataType,
-		bool isIdentifier,
+	VectorDescription(ENTITY_PROPERTY_UID utype, 
+		std::string dataTypeName, 
+		std::string name, 
+		uint32 flags, 
+		bool isPersistent, 
+		DataType* dataType, 
+		bool isIdentifier, 
 		std::string indexType,
-		uint32 databaseLength,
-		std::string defaultStr,
-		DETAIL_TYPE detailLevel,
+		uint32 databaseLength, 
+		std::string defaultStr, 
+		DETAIL_TYPE detailLevel, 
 		uint8 elemCount);
-
-	VectorDescription(ENTITY_PROPERTY_UID utype,
-		std::string dataTypeName,
-		std::string name,
-		uint32 flags,
-		bool isPersistent,
-		DataType* dataType,
-		bool isIdentifier,
-		std::string indexType,
-		uint32 databaseLength,
-		std::string defaultStr,
-		DETAIL_TYPE detailLevel,
-		uint8 elemCount,
-		std::string descriptionStr);
 
 	virtual ~VectorDescription();
 	
@@ -309,59 +271,6 @@ public:
 	
 protected:	
 	uint8 elemCount_;
-};
-
-class EntityComponentDescription : public PropertyDescription
-{
-public:
-	EntityComponentDescription(ENTITY_PROPERTY_UID utype,
-		std::string dataTypeName,
-		std::string name,
-		uint32 flags,
-		bool isPersistent,
-		DataType* dataType,
-		bool isIdentifier,
-		std::string indexType,
-		uint32 databaseLength,
-		std::string defaultStr,
-		DETAIL_TYPE detailLevel);
-
-	EntityComponentDescription(ENTITY_PROPERTY_UID utype,
-		std::string dataTypeName,
-		std::string name,
-		uint32 flags,
-		bool isPersistent,
-		DataType* dataType,
-		bool isIdentifier,
-		std::string indexType,
-		uint32 databaseLength,
-		std::string defaultStr,
-		DETAIL_TYPE detailLevel,
-		std::string descriptionStr);
-
-	virtual ~EntityComponentDescription();
-
-	/**
-		脚本请求设置这个属性的值
-	*/
-	PyObject* onSetValue(PyObject* parentObj, PyObject* value);
-
-	virtual bool isSamePersistentType(PyObject* pyValue);
-	virtual void addPersistentToStream(MemoryStream* mstream, PyObject* pyValue);
-	void addPersistentToStreamTemplates(ScriptDefModule* pScriptModule, MemoryStream* mstream);
-	virtual PyObject* createFromPersistentStream(MemoryStream* mstream);
-	PyObject* createFromPersistentStream(ScriptDefModule* pScriptModule, MemoryStream* mstream);
-
-	virtual PyObject* createFromStream(MemoryStream* mstream);
-
-	/**
-		获取这个属性描述在def文件中被定义的默认值
-	*/
-	virtual PyObject* newDefaultVal(void);
-
-	virtual PyObject* parseDefaultStr(const std::string& defaultVal);
-
-protected:
 };
 
 }

@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "tcp_packet_receiver.h"
@@ -73,46 +91,38 @@ bool TCPPacketReceiver::processRecv(bool expectingPacket)
 	Channel* pChannel = getChannel();
 	KBE_ASSERT(pChannel != NULL);
 
-	if(pChannel->condemn() > 0)
+	if(pChannel->condemn() > 0 && !pChannel->isGracefulClosing())
 	{
 		return false;
 	}
 
 	TCPPacket* pReceiveWindow = TCPPacket::createPoolObject(OBJECTPOOL_POINT);
-
 	EventPoller* pPoller = this->dispatcher().pPoller();
 	if (pPoller != NULL && pPoller->supportsCompletion())
 	{
-		// completion 模式下，socket 数据已经由 poller 接收并放入队列。
-		// 这里不能再调用 recv，否则会把 completion 模型退回 readiness 模型，
-		// 并可能在登录/断线 burst 时读错时序或阻塞主线程。
+		// 完成模型已经把字节复制到自己的生命周期队列，上层不能再次调用 recv。
+		// A completion backend has already copied bytes into its lifetime-managed queue, so the upper layer must not call recv again.
 		std::vector<char> data;
 		bool disconnected = false;
 		int errorCode = 0;
-		if (!pPoller->takeTcpReceivedData(static_cast<int>(*pEndpoint_), data, disconnected, errorCode))
+		if (!pPoller->takeTcpReceivedData(*pEndpoint_, data, disconnected, errorCode))
 		{
 			TCPPacket::reclaimPoolObject(pReceiveWindow);
 			return false;
 		}
 
+		// 统一复用旧错误路径，让异步错误仍然经过原有 channel 关闭和日志逻辑。
+		// Reuse the legacy error path so asynchronous failures keep the original channel shutdown and logging behavior.
 		if (errorCode != 0)
 		{
-			// 发送 completion 失败也会通过读侧错误队列进入这里。
-			// 这样 channel 的关闭/注销仍然走 TCPPacketReceiver 原来的错误路径。
-			TCPPacket::reclaimPoolObject(pReceiveWindow);
 #if KBE_PLATFORM == PLATFORM_WIN32
 			WSASetLastError(errorCode);
 #else
 			errno = errorCode;
 #endif
-			PacketReceiver::RecvState rstate = this->checkSocketErrors(-1, expectingPacket);
-			if (rstate == PacketReceiver::RECV_STATE_INTERRUPT)
-			{
-				onGetError(pChannel, fmt::format("TCPPacketReceiver::processRecv(): error={}\n", kbe_lasterror()));
-				return false;
-			}
-
-			return rstate == PacketReceiver::RECV_STATE_CONTINUE;
+			TCPPacket::reclaimPoolObject(pReceiveWindow);
+			onGetError(pChannel, fmt::format("TCPPacketReceiver::processRecv(): error={}\n", kbe_lasterror()));
+			return false;
 		}
 
 		if (disconnected)
@@ -128,13 +138,46 @@ bool TCPPacketReceiver::processRecv(bool expectingPacket)
 			return false;
 		}
 
-		memcpy(pReceiveWindow->data(), data.data(), data.size());
-		pReceiveWindow->wpos(static_cast<uint32>(data.size()));
+		bool tlsPeerClosed = false;
+		if (pEndpoint_->usesSSLMemoryBIO())
+		{
+			// IOCP 已经消费 socket 中的 TLS record；必须先经内存 BIO 解密，不能把密文交给 KBE/WebSocket 解析器。
+			// IOCP has consumed TLS records from the socket; decrypt through the memory BIO before KBE/WebSocket parsing sees the bytes.
+			std::vector<char> plaintext;
+			if (!pEndpoint_->consumeSSLNetworkData(data.data(), static_cast<int>(data.size()), plaintext, tlsPeerClosed) ||
+				!pChannel->flushSSLNetworkOutput())
+			{
+				TCPPacket::reclaimPoolObject(pReceiveWindow);
+				onGetError(pChannel, "TLS receive failed");
+				return false;
+			}
 
+			if (plaintext.empty())
+			{
+				TCPPacket::reclaimPoolObject(pReceiveWindow);
+				if (tlsPeerClosed)
+				{
+					pChannel->handleTLSCloseNotify();
+					return false;
+				}
+
+				// 分片握手或不完整 TLS record 已由 OpenSSL 缓存，本轮没有应用层数据也属于成功消费。
+				// OpenSSL retains fragmented handshakes or incomplete TLS records; no application bytes in this turn is still successful consumption.
+				return true;
+			}
+
+			data.swap(plaintext);
+		}
+
+		// append 会按 MemoryStream 规则检查容量，避免 completion 缓冲区直接覆盖 Packet 内存。
+		// append applies MemoryStream capacity checks and prevents completion buffers from overwriting Packet memory.
+		pReceiveWindow->append(data.data(), data.size());
 		Reason ret = this->processPacket(pChannel, pReceiveWindow);
-
 		if (ret != REASON_SUCCESS)
 			this->dispatcher().errorReporter().reportException(ret, pEndpoint_->addr());
+
+		if (tlsPeerClosed && !pChannel->isDestroyed())
+			pChannel->handleTLSCloseNotify();
 
 		return true;
 	}
@@ -149,7 +192,7 @@ bool TCPPacketReceiver::processRecv(bool expectingPacket)
 
 		if(rstate == PacketReceiver::RECV_STATE_INTERRUPT)
 		{
-			onGetError(pChannel, fmt::format("TCPPacketReceiver::processRecv(): error={}\n", kbe_lasterror()));
+			onGetError(pChannel, fmt::format("TCPPacketReceiver::processRecv(): errno={}\n", kbe_lasterror()));
 			return false;
 		}
 
@@ -194,8 +237,6 @@ Reason TCPPacketReceiver::processFilteredPacket(Channel* pChannel, Packet * pPac
 //-------------------------------------------------------------------------------------
 PacketReceiver::RecvState TCPPacketReceiver::checkSocketErrors(int len, bool expectingPacket)
 {
-	Channel* pChannel = getChannel();
-
 #if KBE_PLATFORM == PLATFORM_WIN32
 	DWORD wsaErr = WSAGetLastError();
 #endif //def _WIN32
@@ -211,7 +252,12 @@ PacketReceiver::RecvState TCPPacketReceiver::checkSocketErrors(int len, bool exp
 		return RECV_STATE_BREAK;
 	}
 
-#if KBE_PLATFORM_UNIX_FAMILY
+#if KBE_PLATFORM != PLATFORM_WIN32
+	if (errno == ECONNRESET || errno == ECONNABORTED)
+	{
+		return RECV_STATE_INTERRUPT;
+	}
+
 	if (errno == EAGAIN ||							// 已经无数据可读了
 		errno == ECONNREFUSED ||					// 连接被服务器拒绝
 		errno == EHOSTUNREACH)						// 目的地址不可到达
@@ -235,20 +281,6 @@ PacketReceiver::RecvState TCPPacketReceiver::checkSocketErrors(int len, bool exp
 			"Throwing REASON_GENERAL_NETWORK - WSAECONNRESET\n", (pEndpoint_ ? pEndpoint_->addr().c_str() : "")));
 		return RECV_STATE_INTERRUPT;
 	case WSAECONNABORTED:
-		if (pChannel != NULL &&
-			pChannel->isInternal() &&
-			pChannel->hasHandshake() &&
-			pChannel->componentID() == 0 &&
-			pChannel->numPacketsReceived() == 1 &&
-			pChannel->numBytesReceived() == NETWORK_MESSAGE_ID_SIZE)
-		{
-			INFO_MSG(fmt::format("TCPPacketReceiver::processPendingEvents({}): "
-				"internal fixed-size probe disconnected after first request "
-				"(likely lookApp/queryLoad/reqClose, WSAECONNABORTED).\n",
-				(pEndpoint_ ? pEndpoint_->addr().c_str() : "")));
-			return RECV_STATE_INTERRUPT;
-		}
-
 		WARNING_MSG(fmt::format("TCPPacketReceiver::processPendingEvents({}): "
 			"Throwing REASON_GENERAL_NETWORK - WSAECONNABORTED\n", (pEndpoint_ ? pEndpoint_->addr().c_str() : "")));
 		return RECV_STATE_INTERRUPT;
@@ -275,7 +307,7 @@ PacketReceiver::RecvState TCPPacketReceiver::checkSocketErrors(int len, bool exp
 
 			return RECV_STATE_INTERRUPT;
 		}
-	}
+}
 
 #if KBE_PLATFORM == PLATFORM_WIN32
 	WARNING_MSG(fmt::format("TCPPacketReceiver::processPendingEvents({}): "

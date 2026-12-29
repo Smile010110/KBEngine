@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "entitycallabstract.h"
@@ -19,8 +37,25 @@
 #endif
 
 namespace KBEngine{
-EntityCallAbstract::EntityCallCallHookFunc*	EntityCallAbstract::__hookCallFuncPtr = NULL;
-EntityCallAbstract::FindChannelFunc EntityCallAbstract::__findChannelFunc;
+
+namespace
+{
+uint64 g_staleLocalEntityCallResolutionCount = 0;
+uint64 g_staleLocalEntityCallSendAttemptCount = 0;
+uint64 g_invalidRemoteEntityCallSendAttemptCount = 0;
+uint64 g_lastStaleLocalEntityCallWarningTime = 0;
+const uint64 STALE_ENTITYCALL_WARNING_INTERVAL = 10 * stampsPerSecond();
+}
+
+void recordStaleLocalEntityCallResolution()
+{
+	++g_staleLocalEntityCallResolutionCount;
+}
+
+uint64 staleLocalEntityCallResolutionCount() { return g_staleLocalEntityCallResolutionCount; }
+uint64 staleLocalEntityCallSendAttemptCount() { return g_staleLocalEntityCallSendAttemptCount; }
+uint64 invalidRemoteEntityCallSendAttemptCount() { return g_invalidRemoteEntityCallSendAttemptCount; }
+
 
 SCRIPT_METHOD_DECLARE_BEGIN(EntityCallAbstract)
 SCRIPT_METHOD_DECLARE("__reduce_ex__",				reduce_ex__,			METH_VARARGS,		0)
@@ -64,7 +99,7 @@ void EntityCallAbstract::newCall(Network::Bundle& bundle)
 //-------------------------------------------------------------------------------------
 void EntityCallAbstract::newCall_(Network::Bundle& bundle)
 {
-	// 如果是server端的entityCall
+	// 如果是server端的entitycall
 	if(g_componentType != CLIENT_TYPE && g_componentType != BOTS_TYPE)
 	{
 		// 如果ID为0，则这是一个客户端组件，否则为服务端。
@@ -78,7 +113,7 @@ void EntityCallAbstract::newCall_(Network::Bundle& bundle)
 
 			if(cinfos != NULL)
 			{
-				// 找到对应的组件投递过去， 如果这个entityCall还需要中转比如 e.base.cell ， 则由baseapp转往cellapp
+				// 找到对应的组件投递过去， 如果这个entitycall还需要中转比如 e.base.cell ， 则由baseapp转往cellapp
 				if(cinfos->componentType == BASEAPP_TYPE)
 				{
 					bundle.newMessage(BaseappInterface::onEntityCall);
@@ -103,7 +138,7 @@ void EntityCallAbstract::newCall_(Network::Bundle& bundle)
 	}
 	else
 	{
-		// 如果是客户端上的entityCall调用服务端方法只存在调用cell或者base
+		// 如果是客户端上的entitycall调用服务端方法只存在调用cell或者base
 		switch(type_)
 		{
 		case ENTITYCALL_TYPE_BASE:
@@ -134,8 +169,25 @@ bool EntityCallAbstract::sendCall(Network::Bundle* pBundle)
 	}
 	else
 	{
-		ERROR_MSG(fmt::format("EntityCallAbstract::sendCall: invalid channel({}), entityID({})!\n",
-			addr_.c_str(), id_));
+		if (componentID_ == g_componentID && componentID_ > 0)
+		{
+			++g_staleLocalEntityCallSendAttemptCount;
+			const uint64 now = timestamp();
+			if (g_lastStaleLocalEntityCallWarningTime == 0 ||
+				now - g_lastStaleLocalEntityCallWarningTime >= STALE_ENTITYCALL_WARNING_INTERVAL)
+			{
+				g_lastStaleLocalEntityCallWarningTime = now;
+				WARNING_MSG(fmt::format(
+					"EntityCallAbstract::sendCall: stale local EntityCall, entityID={}, componentID={}, totalAttempts={}.\n",
+					id_, componentID_, g_staleLocalEntityCallSendAttemptCount));
+			}
+		}
+		else
+		{
+			++g_invalidRemoteEntityCallSendAttemptCount;
+			ERROR_MSG(fmt::format("EntityCallAbstract::sendCall: invalid channel({}), entityID({}), componentID({})!\n",
+				addr_.c_str(), id_, componentID_));
+		}
 	}
 
 	Network::Bundle::reclaimPoolObject(pBundle);
@@ -172,15 +224,6 @@ PyObject* EntityCallAbstract::__py_reduce_ex__(PyObject* self, PyObject* protoco
 PyObject* EntityCallAbstract::pyGetID()
 { 
 	return PyLong_FromLong(id()); 
-}
-
-//-------------------------------------------------------------------------------------
-Network::Channel* EntityCallAbstract::getChannel(void)
-{
-	if (__findChannelFunc == NULL)
-		return NULL;
-
-	return __findChannelFunc(*this);
 }
 
 //-------------------------------------------------------------------------------------

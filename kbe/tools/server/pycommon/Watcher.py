@@ -38,6 +38,8 @@ CMD_ID_queryWatcher = {
 	Define.DBMGR_TYPE      : 41006,
 	Define.INTERFACES_TYPE : 41007,
 	Define.LOGGER_TYPE     : 41008,
+	Define.BOTS_TYPE       : 41009,
+	Define.MACHINE_TYPE    : 41010,
 }
 
 class Watcher(ServerApp.ServerApp):
@@ -61,18 +63,20 @@ class Watcher(ServerApp.ServerApp):
 		self.watchData = []
 		self.componentType = componentType
 		assert componentType in CMD_ID_queryWatcher
-		
+
 	def clearWatchData(self):
 		"""
 		"""
 		self.watchData = []
-		
-	def requireQueryWatcher(self, path):
+
+	def requireQueryWatcher(self, path, adminToken = None):
 		"""
 		"""
 		CMD_queryWatcher = CMD_ID_queryWatcher[self.componentType]
 		msg = MessageStream.MessageStreamWriter(CMD_queryWatcher)
 		msg.writeString(path)
+		if adminToken is not None and len(str(adminToken).strip()) > 0:
+			msg.writeString(str(adminToken).strip())
 		self.send(msg)
 
 	def onWatcherMsg(self, streamReader):
@@ -87,7 +91,7 @@ class Watcher(ServerApp.ServerApp):
 				id = streamReader.readUint16()
 				wtype = streamReader.readUint8()
 				fullpath = "%s%s%s" % (path, len(path) > 0 and "/" or "", name)
-				
+
 				if wtype == WATCHER_VALUE_TYPE_UINT8:
 					val = streamReader.readUint8()
 				elif wtype == WATCHER_VALUE_TYPE_UINT16:
@@ -117,13 +121,16 @@ class Watcher(ServerApp.ServerApp):
 				elif wtype == WATCHER_VALUE_TYPE_COMPONENT_TYPE:
 					val = streamReader.readInt32()
 				else:
-					assert False, "not support!"
-				
+					raise ValueError(
+						"unsupported watcher value type %d for %s (path=%s, id=%d)"
+						% (wtype, name, path, id)
+					)
+
 				#_w = { "fullpath" : fullpath, "id" : id, "val" : val }
-				
+
 				_d["path"] = path
 				_d["values"][name] = val
-		
+
 		else:
 			rootpath = streamReader.readString()
 			if rootpath == "/":

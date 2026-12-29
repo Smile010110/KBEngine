@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_INTERFACES_HANDLER_H
 #define KBE_INTERFACES_HANDLER_H
@@ -15,6 +33,7 @@
 namespace KBEngine{ 
 
 namespace Network{
+	class Channel;
 	class EndPoint;
 }
 
@@ -38,12 +57,12 @@ public:
 	virtual bool loginAccount(Network::Channel* pChannel, std::string& loginName, 
 		std::string& password, std::string& datas) = 0;
 
-	virtual void onCreateAccountCB(KBEngine::MemoryStream& s) = 0;
+	virtual void onCreateAccountCB(Network::Channel* pChannel, KBEngine::MemoryStream& s) = 0;
 
-	virtual void onLoginAccountCB(KBEngine::MemoryStream& s) = 0;
+	virtual void onLoginAccountCB(Network::Channel* pChannel, KBEngine::MemoryStream& s) = 0;
 
 	virtual void charge(Network::Channel* pChannel, KBEngine::MemoryStream& s) = 0;
-	virtual void onChargeCB(KBEngine::MemoryStream& s) = 0;
+	virtual void onChargeCB(Network::Channel* pChannel, KBEngine::MemoryStream& s) = 0;
 
 	virtual void accountActivate(Network::Channel* pChannel, std::string& scode) = 0;
 	virtual void accountReqResetPassword(Network::Channel* pChannel, std::string& accountName) = 0;
@@ -71,13 +90,13 @@ public:
 	virtual bool loginAccount(Network::Channel* pChannel, std::string& loginName, 
 		std::string& password, std::string& datas);
 
-	virtual void onCreateAccountCB(KBEngine::MemoryStream& s);
+	virtual void onCreateAccountCB(Network::Channel* pChannel, KBEngine::MemoryStream& s);
 
-	virtual void onLoginAccountCB(KBEngine::MemoryStream& s);
+	virtual void onLoginAccountCB(Network::Channel* pChannel, KBEngine::MemoryStream& s);
 
 	virtual void charge(Network::Channel* pChannel, KBEngine::MemoryStream& s);
 
-	virtual void onChargeCB(KBEngine::MemoryStream& s);
+	virtual void onChargeCB(Network::Channel* pChannel, KBEngine::MemoryStream& s);
 
 	virtual void accountActivate(Network::Channel* pChannel, std::string& scode);
 	virtual void accountReqResetPassword(Network::Channel* pChannel, std::string& accountName);
@@ -110,13 +129,13 @@ public:
 	virtual bool loginAccount(Network::Channel* pChannel, std::string& loginName, 
 		std::string& password, std::string& datas);
 
-	virtual void onCreateAccountCB(KBEngine::MemoryStream& s);
+	virtual void onCreateAccountCB(Network::Channel* pChannel, KBEngine::MemoryStream& s);
 
-	virtual void onLoginAccountCB(KBEngine::MemoryStream& s);
+	virtual void onLoginAccountCB(Network::Channel* pChannel, KBEngine::MemoryStream& s);
 
 	virtual void charge(Network::Channel* pChannel, KBEngine::MemoryStream& s);
 
-	virtual void onChargeCB(KBEngine::MemoryStream& s);
+	virtual void onChargeCB(Network::Channel* pChannel, KBEngine::MemoryStream& s);
 
 	virtual void accountActivate(Network::Channel* pChannel, std::string& scode);
 	virtual void accountReqResetPassword(Network::Channel* pChannel, std::string& accountName);
@@ -125,11 +144,13 @@ public:
 	virtual void accountBindMail(Network::Channel* pChannel, std::string& username, std::string& scode);
 	virtual void accountNewPassword(Network::Channel* pChannel, ENTITY_ID entityID, std::string& accountName, std::string& password, std::string& newpassword);
 
-	bool reconnect();
+	bool reconnect(bool logConnectionFailure = true);
 
 	virtual bool process();
 
 protected:
+	Network::Channel* findOrReconnectChannel(const char* operation);
+
 	Network::Address addr_;
 
 };

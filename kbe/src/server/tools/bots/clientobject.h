@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_CLIENT_OBJECT_H
 #define KBE_CLIENT_OBJECT_H
@@ -11,6 +29,7 @@
 #include "client_lib/clientobjectbase.h"
 #include "network/encryption_filter.h"
 #include "pyscript/pyobject_pointer.h"
+#include <map>
 
 namespace KBEngine { 
 
@@ -40,9 +59,11 @@ public:
 		C_STATE_CREATE = 1,
 		C_STATE_LOGIN = 2,
 		C_STATE_LOGIN_BASEAPP_CREATE = 3,
-		C_STATE_LOGIN_BASEAPP = 4,
-		C_STATE_PLAY = 5,
-		C_STATE_DESTROYED = 6,
+		C_STATE_LOGIN_BASEAPP_KCP_HANDSHAKE = 4,
+		C_STATE_LOGIN_BASEAPP_HELLO = 5,
+		C_STATE_LOGIN_BASEAPP = 6,
+		C_STATE_PLAY = 7,
+		C_STATE_DESTROYED = 8,
 	};
 
 	ClientObject(std::string name, Network::NetworkInterface& ninterface);
@@ -52,18 +73,36 @@ public:
 	virtual void reset(void);
 
 	void clearStates(void);
-	void deregisterReceiverEndPoint(Network::PacketReceiver* pPacketReceiver, bool detachEndPoint = false);
 
 	bool initCreate();
 	bool initLoginBaseapp();
 
 	void gameTick();
+	void updatePlayerToServer() override;
 
 	ClientObject::C_ERROR lasterror() { return error_; }
 
 	bool isDestroyed() { return state_ == C_STATE_DESTROYED; }
+	C_STATE state() const { return state_; }
+	bool isKcpHandshakePending() const { return state_ == C_STATE_LOGIN_BASEAPP_KCP_HANDSHAKE; }
+	bool isKcpTransport() const;
+	bool isTcpTransport() const;
+	// 握手接收器和已激活的 KCP 接收器必须共享同一套严格 ACK 校验，避免重复 ACK 被误判为 KCP 数据。
+	static bool parseKcpHelloAck(const char* data, size_t length, uint32& channelID);
 	void destroy() { state_ = C_STATE_DESTROYED; }
 	void onNetworkError(const std::string& err);
+	uint64 takeLoginStart()
+	{
+		const uint64 started = loginStart_;
+		loginStart_ = 0;
+		return started;
+	}
+
+	PyObject* pySendMeasuredPosition(float, float, float);
+	PyObject* pyStageMeasuredPosition(float, float, float);
+	PyObject* pyReloginForTest();
+	PyObject* pyWatchMeasuredPosition(ENTITY_ID, float, float);
+	PyObject* pyReadMeasuredPositions();
 
 	virtual void onHelloCB_(Network::Channel* pChannel, const std::string& verInfo,
 		const std::string& scriptVerInfo, const std::string& protocolMD5, 
@@ -100,7 +139,34 @@ public:
 	virtual void onLogin(Network::Bundle* pBundle);
 
 protected:
+	struct PositionSamples : EventHandle
+	{
+		struct Sample
+		{
+			float x;
+			float z;
+			uint64 received;
+		};
+
+		void kbengine_onEvent(const EventData* event) override;
+		std::map<ENTITY_ID, Sample> expected;
+	};
+
+	PositionSamples positionSamples_;
+	bool measuredMovementOnly_ = false;
+	bool reloginAfterHello_ = false;
+	uint64 loginStart_ = 0;
+
+	bool startKcpHandshake();
+	void processKcpHandshake();
+	bool completeKcpHandshake(uint32 channelID);
+	bool connectBaseappTcp();
+	bool sendKcpHello();
+	bool retryKcpTransportSetup(const char* operation, int errorCode);
 	void sendBaseappActiveTick(bool force);
+	bool fallbackToBaseappTcp(const char* reason);
+	bool handleKcpFailure(const char* reason);
+	void deregisterReceiverEndPoint(Network::PacketReceiver* pPacketReceiver);
 
 	C_ERROR error_;
 	C_STATE state_;
@@ -108,9 +174,13 @@ protected:
 
 	Network::TCPPacketSenderEx* pTCPPacketSenderEx_;
 	Network::TCPPacketReceiverEx* pTCPPacketReceiverEx_;
-
 	Network::KCPPacketSenderEx* pKCPPacketSenderEx_;
 	Network::KCPPacketReceiverEx* pKCPPacketReceiverEx_;
+	uint64 kcpHandshakeStartTime_;
+	uint64 kcpHelloSentTime_;
+	// 记录实际 hello 发送尝试，便于区分首包成功、重试恢复和超时回退。
+	uint32 kcpHelloAttempts_;
+	uint32 kcpTransportSetupAttempts_;
 };
 
 

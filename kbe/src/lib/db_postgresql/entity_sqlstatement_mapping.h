@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved.
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_POSTGRESQL_ENTITY_SQL_STATEMENT_MAPPING_H
 #define KBE_POSTGRESQL_ENTITY_SQL_STATEMENT_MAPPING_H
@@ -13,8 +31,11 @@ class SqlStatement;
 
 /*
 	实体 SQL 模板映射。
+	Entity SQL statement template mapping.
 	当前主要用于让 PostgreSQL 后端和 MySQL 一样有统一的 statement 管理入口，
+	It currently gives PostgreSQL the same centralized statement management entry point as MySQL.
 	后续如果要把字段列表缓存下来，可以直接挂在这里。
+	Future column-list caching can be attached here without rescanning entity items.
 */
 class EntitySqlStatementMapping : public Singleton<EntitySqlStatementMapping>
 {

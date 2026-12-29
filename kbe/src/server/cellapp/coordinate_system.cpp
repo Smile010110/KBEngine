@@ -1,15 +1,64 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 #include "coordinate_node.h"
 #include "coordinate_system.h"
+#ifndef KBE_COORDINATE_SYSTEM_DISABLE_PROFILE
 #include "profile.h"
+#endif
 
 #ifndef CODE_INLINE
 #include "coordinate_system.inl"
 #endif
+#include "common/performance_probes.h"
 
 namespace KBEngine{	
 
 bool CoordinateSystem::hasY = false;
+
+namespace
+{
+uint64 g_equalCoordinateCorrectionMoves = 0;
+uint64 g_equalCoordinateCallbacksSuppressed = 0;
+uint64 g_releasedNodes = 0;
+uint64 g_releaseBatches = 0;
+uint64 g_maxReleaseBatch = 0;
+
+// 等坐标纠正只恢复既有链表排序；首次穿越已经发布过关系变化，因此纠正阶段
+// 再次通知只会重复 AOI/Python 工作。计数仅发生在该稀有分支，不污染普通移动热路径。
+// Equal-coordinate correction only restores the established list ordering. The
+// first pass has already published the relationship change, so notifying again
+// would duplicate AOI/Python work. Counters run only on this uncommon branch and
+// do not add writes to ordinary movement.
+void recordEqualCoordinateCorrection(CoordinateNode* pNode, CoordinateNode* pCurrNode)
+{
+	++g_equalCoordinateCorrectionMoves;
+	g_equalCoordinateCallbacksSuppressed +=
+		(pNode->hasFlags(COORDINATE_NODE_FLAG_HIDE_OR_REMOVED) ? 0 : 1) +
+		(pCurrNode->hasFlags(COORDINATE_NODE_FLAG_HIDE_OR_REMOVED) ? 0 : 1);
+}
+
+}
+
+uint64 CoordinateSystem::releasedNodes() { return g_releasedNodes; }
+uint64 CoordinateSystem::releaseBatches() { return g_releaseBatches; }
+uint64 CoordinateSystem::maxReleaseBatch() { return g_maxReleaseBatch; }
 
 //-------------------------------------------------------------------------------------
 CoordinateSystem::CoordinateSystem():
@@ -124,6 +173,66 @@ bool CoordinateSystem::insert(CoordinateNode* pNode)
 }
 
 //-------------------------------------------------------------------------------------
+bool CoordinateSystem::insertNear(CoordinateNode* pNode, CoordinateNode* pAnchorNode)
+{
+	if (!pNode || !pAnchorNode || pNode == pAnchorNode ||
+		!pNode->hasFlags(COORDINATE_NODE_FLAG_HIDE) ||
+		pNode->pCoordinateSystem() || pAnchorNode->pCoordinateSystem() != this)
+	{
+		return false;
+	}
+
+	// RangeTrigger 边界以零范围创建，因此可以直接挂在 origin 后方。这样避免从
+	// 全局链表头移动到 origin 时扫描无关节点；真实范围随后仍由 update() 展开，
+	// 穿越回调的方向、顺序和可重入销毁语义不变。
+	// RangeTrigger boundaries are created with zero range and can therefore be
+	// linked immediately after the origin. This avoids scanning unrelated nodes
+	// from the global head; update() still expands the real range afterwards and
+	// preserves pass direction, callback order, and re-entrant destruction semantics.
+	CoordinateNode* pNextNode = pAnchorNode->pNextX();
+	pNode->pPrevX(pAnchorNode);
+	pNode->pNextX(pNextNode);
+	pAnchorNode->pNextX(pNode);
+	if (pNextNode)
+		pNextNode->pPrevX(pNode);
+	pNode->x(pAnchorNode->x());
+
+	if (CoordinateSystem::hasY)
+	{
+		pNextNode = pAnchorNode->pNextY();
+		pNode->pPrevY(pAnchorNode);
+		pNode->pNextY(pNextNode);
+		pAnchorNode->pNextY(pNode);
+		if (pNextNode)
+			pNextNode->pPrevY(pNode);
+		pNode->y(pAnchorNode->y());
+	}
+	else
+	{
+		pNode->pPrevY(NULL);
+		pNode->pNextY(NULL);
+		pNode->y(pAnchorNode->y());
+	}
+
+	pNextNode = pAnchorNode->pNextZ();
+	pNode->pPrevZ(pAnchorNode);
+	pNode->pNextZ(pNextNode);
+	pAnchorNode->pNextZ(pNode);
+	if (pNextNode)
+		pNextNode->pPrevZ(pNode);
+	pNode->z(pAnchorNode->z());
+
+	// old_* 必须反映当前挂接位置，而不是辅助节点未来的目标位置。
+	// old_* must describe the linked position, not the helper's future target.
+	pNode->old_xx(pAnchorNode->x());
+	pNode->old_yy(pAnchorNode->y());
+	pNode->old_zz(pAnchorNode->z());
+	pNode->pCoordinateSystem(this);
+	++size_;
+	return true;
+}
+
+//-------------------------------------------------------------------------------------
 bool CoordinateSystem::remove(CoordinateNode* pNode)
 {
 	pNode->addFlags(COORDINATE_NODE_FLAG_REMOVING);
@@ -136,7 +245,7 @@ bool CoordinateSystem::remove(CoordinateNode* pNode)
 	// 除非实现了标记的计数器，这里强制所有的行为都放入dels_， 由releaseNodes在space中进行调用统一释放
 	if(true /*pNode->hasFlags(COORDINATE_NODE_FLAG_PENDING)*/)
 	{
-		std::list<CoordinateNode*>::iterator iter = std::find(dels_.begin(), dels_.end(), pNode);
+	std::vector<CoordinateNode*>::iterator iter = std::find(dels_.begin(), dels_.end(), pNode);
 		if(iter == dels_.end())
 		{
 			dels_.push_back(pNode);
@@ -157,7 +266,7 @@ void CoordinateSystem::removeDelNodes()
 	if(dels_count_ == 0)
 		return;
 
-	std::list<CoordinateNode*>::iterator iter = dels_.begin();
+	std::vector<CoordinateNode*>::iterator iter = dels_.begin();
 	for(; iter != dels_.end(); ++iter)
 	{
 		removeReal((*iter));
@@ -171,8 +280,16 @@ void CoordinateSystem::removeDelNodes()
 void CoordinateSystem::releaseNodes()
 {
 	removeDelNodes();
+	const size_t releaseCount = releases_.size();
+	if (g_performanceProbesEnabled && releaseCount > 0)
+	{
+		g_releasedNodes += static_cast<uint64>(releaseCount);
+		++g_releaseBatches;
+		if (releaseCount > g_maxReleaseBatch)
+			g_maxReleaseBatch = static_cast<uint64>(releaseCount);
+	}
 
-	std::list<CoordinateNode*>::iterator iter = releases_.begin();
+	std::vector<CoordinateNode*>::iterator iter = releases_.begin();
 	for (; iter != releases_.end(); ++iter)
 	{
 		delete (*iter);
@@ -263,9 +380,17 @@ bool CoordinateSystem::removeReal(CoordinateNode* pNode)
 //-------------------------------------------------------------------------------------
 void CoordinateSystem::moveNodeX(CoordinateNode* pNode, float px, CoordinateNode* pCurrNode)
 {
+	moveNodeX(pNode, px, pCurrNode, true);
+}
+
+//-------------------------------------------------------------------------------------
+void CoordinateSystem::moveNodeX(CoordinateNode* pNode, float px, CoordinateNode* pCurrNode,
+	bool notifyPassCallbacks)
+{
 	if (pCurrNode != NULL)
 	{
-		pNode->x(pCurrNode->x());
+		const float currentX = pCurrNode->x();
+		pNode->x(currentX);
 
 #ifdef DEBUG_COORDINATE_SYSTEM
 		DEBUG_MSG(fmt::format("CoordinateSystem::update start: [{}X] ({}), pCurrNode=>({})\n",
@@ -274,7 +399,7 @@ void CoordinateSystem::moveNodeX(CoordinateNode* pNode, float px, CoordinateNode
 
 		if (pNode->pPrevX() == pCurrNode)
 		{
-			KBE_ASSERT(pCurrNode->x() >= px);
+			KBE_ASSERT(currentX >= px);
 
 			CoordinateNode* pPreNode = pCurrNode->pPrevX();
 			pCurrNode->pPrevX(pNode);
@@ -300,7 +425,7 @@ void CoordinateSystem::moveNodeX(CoordinateNode* pNode, float px, CoordinateNode
 		}
 		else
 		{
-			KBE_ASSERT(pCurrNode->x() <= px);
+			KBE_ASSERT(currentX <= px);
 
 			CoordinateNode* pNextNode = pCurrNode->pNextX();
 			if (pNextNode != pNode)
@@ -325,7 +450,7 @@ void CoordinateSystem::moveNodeX(CoordinateNode* pNode, float px, CoordinateNode
 			}
 		}
 
-		if (!pNode->hasFlags(COORDINATE_NODE_FLAG_HIDE_OR_REMOVED))
+		if (notifyPassCallbacks && !pNode->hasFlags(COORDINATE_NODE_FLAG_HIDE_OR_REMOVED))
 		{
 #ifdef DEBUG_COORDINATE_SYSTEM
 			DEBUG_MSG(fmt::format("CoordinateSystem::update1: [{}X] ({}), passNode=>({})\n",
@@ -335,7 +460,7 @@ void CoordinateSystem::moveNodeX(CoordinateNode* pNode, float px, CoordinateNode
 			pCurrNode->onNodePassX(pNode, true);
 		}
 
-		if (!pCurrNode->hasFlags(COORDINATE_NODE_FLAG_HIDE_OR_REMOVED))
+		if (notifyPassCallbacks && !pCurrNode->hasFlags(COORDINATE_NODE_FLAG_HIDE_OR_REMOVED))
 		{
 #ifdef DEBUG_COORDINATE_SYSTEM
 			DEBUG_MSG(fmt::format("CoordinateSystem::update2: [{}X] ({}), passNode=>({})\n",
@@ -344,6 +469,9 @@ void CoordinateSystem::moveNodeX(CoordinateNode* pNode, float px, CoordinateNode
 
 			pNode->onNodePassX(pCurrNode, false);
 		}
+
+		if (!notifyPassCallbacks)
+			recordEqualCoordinateCorrection(pNode, pCurrNode);
 
 #ifdef DEBUG_COORDINATE_SYSTEM
 		DEBUG_MSG(fmt::format("CoordinateSystem::update end: [{}X] ({}), pCurrNode=>({})\n",
@@ -355,9 +483,17 @@ void CoordinateSystem::moveNodeX(CoordinateNode* pNode, float px, CoordinateNode
 //-------------------------------------------------------------------------------------
 void CoordinateSystem::moveNodeY(CoordinateNode* pNode, float py, CoordinateNode* pCurrNode)
 {
+	moveNodeY(pNode, py, pCurrNode, true);
+}
+
+//-------------------------------------------------------------------------------------
+void CoordinateSystem::moveNodeY(CoordinateNode* pNode, float py, CoordinateNode* pCurrNode,
+	bool notifyPassCallbacks)
+{
 	if (pCurrNode != NULL)
 	{
-		pNode->y(pCurrNode->y());
+		const float currentY = pCurrNode->y();
+		pNode->y(currentY);
 
 #ifdef DEBUG_COORDINATE_SYSTEM
 		DEBUG_MSG(fmt::format("CoordinateSystem::update start: [{}Y] ({}), pCurrNode=>({})\n",
@@ -366,7 +502,7 @@ void CoordinateSystem::moveNodeY(CoordinateNode* pNode, float py, CoordinateNode
 
 		if (pNode->pPrevY() == pCurrNode)
 		{
-			KBE_ASSERT(pCurrNode->y() >= py);
+			KBE_ASSERT(currentY >= py);
 
 			CoordinateNode* pPreNode = pCurrNode->pPrevY();
 			pCurrNode->pPrevY(pNode);
@@ -392,7 +528,7 @@ void CoordinateSystem::moveNodeY(CoordinateNode* pNode, float py, CoordinateNode
 		}
 		else
 		{
-			KBE_ASSERT(pCurrNode->y() <= py);
+			KBE_ASSERT(currentY <= py);
 
 			CoordinateNode* pNextNode = pCurrNode->pNextY();
 			if (pNextNode != pNode)
@@ -417,7 +553,7 @@ void CoordinateSystem::moveNodeY(CoordinateNode* pNode, float py, CoordinateNode
 			}
 		}
 
-		if (!pNode->hasFlags(COORDINATE_NODE_FLAG_HIDE_OR_REMOVED))
+		if (notifyPassCallbacks && !pNode->hasFlags(COORDINATE_NODE_FLAG_HIDE_OR_REMOVED))
 		{
 #ifdef DEBUG_COORDINATE_SYSTEM
 			DEBUG_MSG(fmt::format("CoordinateSystem::update1: [{}Y] ({}), passNode=>({})\n",
@@ -427,7 +563,7 @@ void CoordinateSystem::moveNodeY(CoordinateNode* pNode, float py, CoordinateNode
 			pCurrNode->onNodePassY(pNode, true);
 		}
 
-		if (!pCurrNode->hasFlags(COORDINATE_NODE_FLAG_HIDE_OR_REMOVED))
+		if (notifyPassCallbacks && !pCurrNode->hasFlags(COORDINATE_NODE_FLAG_HIDE_OR_REMOVED))
 		{
 #ifdef DEBUG_COORDINATE_SYSTEM
 			DEBUG_MSG(fmt::format("CoordinateSystem::update2: [{}Y] ({}), passNode=>({})\n",
@@ -436,6 +572,9 @@ void CoordinateSystem::moveNodeY(CoordinateNode* pNode, float py, CoordinateNode
 
 			pNode->onNodePassY(pCurrNode, false);
 		}
+
+		if (!notifyPassCallbacks)
+			recordEqualCoordinateCorrection(pNode, pCurrNode);
 
 #ifdef DEBUG_COORDINATE_SYSTEM
 		DEBUG_MSG(fmt::format("CoordinateSystem::update end: [{}Y] ({}), pCurrNode=>({})\n",
@@ -447,9 +586,17 @@ void CoordinateSystem::moveNodeY(CoordinateNode* pNode, float py, CoordinateNode
 //-------------------------------------------------------------------------------------
 void CoordinateSystem::moveNodeZ(CoordinateNode* pNode, float pz, CoordinateNode* pCurrNode)
 {
+	moveNodeZ(pNode, pz, pCurrNode, true);
+}
+
+//-------------------------------------------------------------------------------------
+void CoordinateSystem::moveNodeZ(CoordinateNode* pNode, float pz, CoordinateNode* pCurrNode,
+	bool notifyPassCallbacks)
+{
 	if (pCurrNode != NULL)
 	{
-		pNode->z(pCurrNode->z());
+		const float currentZ = pCurrNode->z();
+		pNode->z(currentZ);
 
 #ifdef DEBUG_COORDINATE_SYSTEM
 		DEBUG_MSG(fmt::format("CoordinateSystem::update start: [{}Z] ({}), pCurrNode=>({})\n",
@@ -458,7 +605,7 @@ void CoordinateSystem::moveNodeZ(CoordinateNode* pNode, float pz, CoordinateNode
 
 		if (pNode->pPrevZ() == pCurrNode)
 		{
-			KBE_ASSERT(pCurrNode->z() >= pz);
+			KBE_ASSERT(currentZ >= pz);
 
 			CoordinateNode* pPreNode = pCurrNode->pPrevZ();
 			pCurrNode->pPrevZ(pNode);
@@ -484,7 +631,7 @@ void CoordinateSystem::moveNodeZ(CoordinateNode* pNode, float pz, CoordinateNode
 		}
 		else
 		{
-			KBE_ASSERT(pCurrNode->z() <= pz);
+			KBE_ASSERT(currentZ <= pz);
 
 			CoordinateNode* pNextNode = pCurrNode->pNextZ();
 			if (pNextNode != pNode)
@@ -509,7 +656,7 @@ void CoordinateSystem::moveNodeZ(CoordinateNode* pNode, float pz, CoordinateNode
 			}
 		}
 
-		if (!pNode->hasFlags(COORDINATE_NODE_FLAG_HIDE_OR_REMOVED))
+		if (notifyPassCallbacks && !pNode->hasFlags(COORDINATE_NODE_FLAG_HIDE_OR_REMOVED))
 		{
 #ifdef DEBUG_COORDINATE_SYSTEM
 			DEBUG_MSG(fmt::format("CoordinateSystem::update1: [{}Z] ({}), passNode=>({})\n",
@@ -517,9 +664,9 @@ void CoordinateSystem::moveNodeZ(CoordinateNode* pNode, float pz, CoordinateNode
 #endif
 
 			pCurrNode->onNodePassZ(pNode, true);
-	}
+		}
 
-		if (!pCurrNode->hasFlags(COORDINATE_NODE_FLAG_HIDE_OR_REMOVED))
+		if (notifyPassCallbacks && !pCurrNode->hasFlags(COORDINATE_NODE_FLAG_HIDE_OR_REMOVED))
 		{
 #ifdef DEBUG_COORDINATE_SYSTEM
 			DEBUG_MSG(fmt::format("CoordinateSystem::update2: [{}Z] ({}), passNode=>({})\n",
@@ -527,7 +674,10 @@ void CoordinateSystem::moveNodeZ(CoordinateNode* pNode, float pz, CoordinateNode
 #endif
 
 			pNode->onNodePassZ(pCurrNode, false);
-}
+		}
+
+		if (!notifyPassCallbacks)
+			recordEqualCoordinateCorrection(pNode, pCurrNode);
 
 #ifdef DEBUG_COORDINATE_SYSTEM
 		DEBUG_MSG(fmt::format("CoordinateSystem::update end: [{}Z] ({}), pCurrNode=>({})\n",
@@ -539,7 +689,9 @@ void CoordinateSystem::moveNodeZ(CoordinateNode* pNode, float pz, CoordinateNode
 //-------------------------------------------------------------------------------------
 void CoordinateSystem::update(CoordinateNode* pNode)
 {
+#ifndef KBE_COORDINATE_SYSTEM_DISABLE_PROFILE
 	AUTO_SCOPED_PROFILE("coordinateSystemUpdates");
+#endif
 
 #ifdef DEBUG_COORDINATE_SYSTEM
 	DEBUG_MSG(fmt::format("CoordinateSystem::update enter:[{:p}]:  ({}  {}  {})\n", (void*)pNode, pNode->xx(), pNode->yy(), pNode->zz()));
@@ -550,69 +702,169 @@ void CoordinateSystem::update(CoordinateNode* pNode)
 
 	++updating_;
 
-	if (pNode->xx() != pNode->old_xx())
+	const float initialTargetX = pNode->xx();
+	if (initialTargetX != pNode->old_xx())
 	{
+		CoordinateNode* pEqualCorrectionEnd = NULL;
 		CoordinateNode* pCurrNode = pNode->pPrevX();
-		while (pCurrNode && pCurrNode != pNode &&
-			((pCurrNode->x() > pNode->xx()) ||
-			(pCurrNode->x() == pNode->xx() && !pCurrNode->hasFlags(COORDINATE_NODE_FLAG_NEGATIVE_BOUNDARY))))
+		while (pCurrNode && pCurrNode != pNode)
 		{
-			moveNodeX(pNode, pNode->xx(), pCurrNode);
+			// AOI callbacks may retarget the moving node. Snapshot once for this
+			// crossing, then refresh on the next iteration to preserve that behavior.
+			// AOI 回调可能再次修改目标坐标；单次穿越只读取一次，下一轮重新读取，
+			// 在减少虚函数调用的同时保留动态重定向语义。
+			const float targetX = pNode->xx();
+			if (pCurrNode->x() <= targetX)
+				break;
+
+			moveNodeX(pNode, targetX, pCurrNode);
+			pCurrNode = pNode->pPrevX();
+		}
+		while (pCurrNode && pCurrNode != pNode &&
+			!pCurrNode->hasFlags(COORDINATE_NODE_FLAG_NEGATIVE_BOUNDARY))
+		{
+			const float targetX = pNode->xx();
+			if (pCurrNode->x() != targetX)
+				break;
+
+			if (!pEqualCorrectionEnd)
+				pEqualCorrectionEnd = pCurrNode;
+			moveNodeX(pNode, targetX, pCurrNode);
 			pCurrNode = pNode->pPrevX();
 		}
 
 		pCurrNode = pNode->pNextX();
-		while (pCurrNode && pCurrNode != pNode &&
-			((pCurrNode->x() < pNode->xx()) ||
-			(pCurrNode->x() == pNode->xx() && !pCurrNode->hasFlags(COORDINATE_NODE_FLAG_POSITIVE_BOUNDARY))))
+		while (pCurrNode && pCurrNode != pNode)
 		{
-			moveNodeX(pNode, pNode->xx(), pCurrNode);
+			const float targetX = pNode->xx();
+			if (pCurrNode->x() >= targetX)
+				break;
+
+			moveNodeX(pNode, targetX, pCurrNode);
+			pCurrNode = pNode->pNextX();
+		}
+		while (pCurrNode && pCurrNode != pNode &&
+			!pCurrNode->hasFlags(COORDINATE_NODE_FLAG_POSITIVE_BOUNDARY))
+		{
+			const float targetX = pNode->xx();
+			if (pCurrNode->x() != targetX)
+				break;
+
+			const bool isEqualCorrection = pEqualCorrectionEnd != NULL;
+			moveNodeX(pNode, targetX, pCurrNode, !isEqualCorrection);
+			if (pCurrNode == pEqualCorrectionEnd)
+				pEqualCorrectionEnd = NULL;
 			pCurrNode = pNode->pNextX();
 		}
 
 		pNode->x(pNode->xx());
 	}
 
-	if (CoordinateSystem::hasY && pNode->yy() != pNode->old_yy())
+	if (CoordinateSystem::hasY)
 	{
-		CoordinateNode* pCurrNode = pNode->pPrevY();
-		while (pCurrNode && pCurrNode != pNode &&
-			((pCurrNode->y() > pNode->yy()) ||
-			(pCurrNode->y() == pNode->yy() && !pCurrNode->hasFlags(COORDINATE_NODE_FLAG_NEGATIVE_BOUNDARY))))
+		const float initialTargetY = pNode->yy();
+		if (initialTargetY != pNode->old_yy())
 		{
-			moveNodeY(pNode, pNode->yy(), pCurrNode);
-			pCurrNode = pNode->pPrevY();
-		}
+			CoordinateNode* pEqualCorrectionEnd = NULL;
+			CoordinateNode* pCurrNode = pNode->pPrevY();
+			while (pCurrNode && pCurrNode != pNode)
+			{
+				const float targetY = pNode->yy();
+				if (pCurrNode->y() <= targetY)
+					break;
 
-		pCurrNode = pNode->pNextY();
-		while (pCurrNode && pCurrNode != pNode &&
-			((pCurrNode->y() < pNode->yy()) ||
-			(pCurrNode->y() == pNode->yy() && !pCurrNode->hasFlags(COORDINATE_NODE_FLAG_POSITIVE_BOUNDARY))))
-		{
-			moveNodeY(pNode, pNode->yy(), pCurrNode);
+				moveNodeY(pNode, targetY, pCurrNode);
+				pCurrNode = pNode->pPrevY();
+			}
+			while (pCurrNode && pCurrNode != pNode &&
+				!pCurrNode->hasFlags(COORDINATE_NODE_FLAG_NEGATIVE_BOUNDARY))
+			{
+				const float targetY = pNode->yy();
+				if (pCurrNode->y() != targetY)
+					break;
+
+				if (!pEqualCorrectionEnd)
+					pEqualCorrectionEnd = pCurrNode;
+				moveNodeY(pNode, targetY, pCurrNode);
+				pCurrNode = pNode->pPrevY();
+			}
+
 			pCurrNode = pNode->pNextY();
-		}
+			while (pCurrNode && pCurrNode != pNode)
+			{
+				const float targetY = pNode->yy();
+				if (pCurrNode->y() >= targetY)
+					break;
 
-		pNode->y(pNode->yy());
+				moveNodeY(pNode, targetY, pCurrNode);
+				pCurrNode = pNode->pNextY();
+			}
+			while (pCurrNode && pCurrNode != pNode &&
+				!pCurrNode->hasFlags(COORDINATE_NODE_FLAG_POSITIVE_BOUNDARY))
+			{
+				const float targetY = pNode->yy();
+				if (pCurrNode->y() != targetY)
+					break;
+
+				const bool isEqualCorrection = pEqualCorrectionEnd != NULL;
+				moveNodeY(pNode, targetY, pCurrNode, !isEqualCorrection);
+				if (pCurrNode == pEqualCorrectionEnd)
+					pEqualCorrectionEnd = NULL;
+				pCurrNode = pNode->pNextY();
+			}
+
+			pNode->y(pNode->yy());
+		}
 	}
 
-	if (pNode->zz() != pNode->old_zz())
+	const float initialTargetZ = pNode->zz();
+	if (initialTargetZ != pNode->old_zz())
 	{
+		CoordinateNode* pEqualCorrectionEnd = NULL;
 		CoordinateNode* pCurrNode = pNode->pPrevZ();
-		while (pCurrNode && pCurrNode != pNode &&
-			((pCurrNode->z() > pNode->zz()) ||
-			(pCurrNode->z() == pNode->zz() && !pCurrNode->hasFlags(COORDINATE_NODE_FLAG_NEGATIVE_BOUNDARY))))
+		while (pCurrNode && pCurrNode != pNode)
 		{
-			moveNodeZ(pNode, pNode->zz(), pCurrNode);
+			const float targetZ = pNode->zz();
+			if (pCurrNode->z() <= targetZ)
+				break;
+
+			moveNodeZ(pNode, targetZ, pCurrNode);
+			pCurrNode = pNode->pPrevZ();
+		}
+		while (pCurrNode && pCurrNode != pNode &&
+			!pCurrNode->hasFlags(COORDINATE_NODE_FLAG_NEGATIVE_BOUNDARY))
+		{
+			const float targetZ = pNode->zz();
+			if (pCurrNode->z() != targetZ)
+				break;
+
+			if (!pEqualCorrectionEnd)
+				pEqualCorrectionEnd = pCurrNode;
+			moveNodeZ(pNode, targetZ, pCurrNode);
 			pCurrNode = pNode->pPrevZ();
 		}
 
 		pCurrNode = pNode->pNextZ();
-		while (pCurrNode && pCurrNode != pNode &&
-			((pCurrNode->z() < pNode->zz()) ||
-			(pCurrNode->z() == pNode->zz() && !pCurrNode->hasFlags(COORDINATE_NODE_FLAG_POSITIVE_BOUNDARY))))
+		while (pCurrNode && pCurrNode != pNode)
 		{
-			moveNodeZ(pNode, pNode->zz(), pCurrNode);
+			const float targetZ = pNode->zz();
+			if (pCurrNode->z() >= targetZ)
+				break;
+
+			moveNodeZ(pNode, targetZ, pCurrNode);
+			pCurrNode = pNode->pNextZ();
+		}
+		while (pCurrNode && pCurrNode != pNode &&
+			!pCurrNode->hasFlags(COORDINATE_NODE_FLAG_POSITIVE_BOUNDARY))
+		{
+			const float targetZ = pNode->zz();
+			if (pCurrNode->z() != targetZ)
+				break;
+
+			const bool isEqualCorrection = pEqualCorrectionEnd != NULL;
+			moveNodeZ(pNode, targetZ, pCurrNode, !isEqualCorrection);
+			if (pCurrNode == pEqualCorrectionEnd)
+				pEqualCorrectionEnd = NULL;
 			pCurrNode = pNode->pNextZ();
 		}
 
@@ -634,6 +886,18 @@ void CoordinateSystem::update(CoordinateNode* pNode)
 	DEBUG_MSG(fmt::format("CoordinateSystem::debugZ[ z ]:[{:p}]\n", (void*)pNode));
 	first_z_coordinateNode_->debugZ();
 #endif
+}
+
+//-------------------------------------------------------------------------------------
+uint64 CoordinateSystem::equalCoordinateCorrectionMoves()
+{
+	return g_equalCoordinateCorrectionMoves;
+}
+
+//-------------------------------------------------------------------------------------
+uint64 CoordinateSystem::equalCoordinateCallbacksSuppressed()
+{
+	return g_equalCoordinateCallbacksSuppressed;
 }
 
 //-------------------------------------------------------------------------------------

@@ -1,3 +1,23 @@
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
 #pragma once
 #include "common.h"
 #include "common/common.h"
@@ -9,6 +29,7 @@
 namespace KBEngine {
 	/*
 	kbe系统表
+	KBEngine system-table adapters backed by MongoDB collections.
 	*/
 	class KBEEntityLogTableMongodb : public KBEEntityLogTable
 	{
@@ -18,6 +39,7 @@ namespace KBEngine {
 
 		/**
 		同步表到数据库中
+		Synchronize the system collection and its indexes to MongoDB.
 		*/
 		bool syncToDB(DBInterface* pdbi) override;
 		bool syncIndexToDB(DBInterface* pdbi) override { return true; }
@@ -27,7 +49,8 @@ namespace KBEngine {
 
 		bool queryEntity(DBInterface* pdbi, DBID dbid, EntityLog& entitylog, ENTITY_SCRIPT_UID entityType) override;
 
-		bool eraseEntityLog(DBInterface* pdbi, DBID dbid, ENTITY_SCRIPT_UID entityType) override;
+		bool eraseEntityLog(DBInterface* pdbi, DBID dbid, ENTITY_SCRIPT_UID entityType,
+			const Owner* expected = nullptr) override;
 		bool eraseBaseappEntityLog(DBInterface* pdbi, COMPONENT_ID componentID) override;
 
 	protected:
@@ -42,6 +65,7 @@ namespace KBEngine {
 
 		/**
 		同步表到数据库中
+		Synchronize the system collection and its indexes to MongoDB.
 		*/
 		bool syncToDB(DBInterface* pdbi) override;
 		bool syncIndexToDB(DBInterface* pdbi) override { return true; }
@@ -70,6 +94,7 @@ namespace KBEngine {
 
 		/**
 		同步表到数据库中
+		Synchronize the system collection and its indexes to MongoDB.
 		*/
 		bool syncToDB(DBInterface* pdbi) override;
 		bool syncIndexToDB(DBInterface* pdbi) override { return true; }
@@ -92,6 +117,7 @@ namespace KBEngine {
 
 		/**
 		同步表到数据库中
+		Synchronize the system collection and its indexes to MongoDB.
 		*/
 		bool syncToDB(DBInterface* pdbi) override;
 		bool syncIndexToDB(DBInterface* pdbi) override { return true; }

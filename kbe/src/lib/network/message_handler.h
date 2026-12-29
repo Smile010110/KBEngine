@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_MESSAGE_HANDLER_H
 #define KBE_MESSAGE_HANDLER_H
@@ -7,6 +25,8 @@
 #include "common/smartpointer.h"
 #include "helper/debug_helper.h"
 #include "network/common.h"
+#include "network/message_processing_metrics.h"
+#include <memory>
 
 namespace KBEngine{
 
@@ -59,6 +79,7 @@ public:
 	int32 msgLen;					// 如果长度为-1则为非固定长度消息
 	bool exposed;
 	MessageHandlers* pMessageHandlers;
+	MessageProcessingCategory processingCategory;
 
 	// stats
 	volatile mutable uint32 send_size;
@@ -104,7 +125,9 @@ class MessageHandlers
 public:
 	static Network::MessageHandlers* pMainMessageHandlers;
 	typedef std::map<MessageID, MessageHandler*> MessageHandlerMap;
-	MessageHandlers(const std::string& name);
+	enum class Registration { Immediate, Deferred };
+	MessageHandlers(const std::string& name, Registration registration = Registration::Immediate);
+	static void installDeferred();
 	~MessageHandlers();
 	
 	MessageHandler* add(std::string ihName, MessageArgs* args, int32 msgLen, 
@@ -120,6 +143,7 @@ public:
 	
 	static void finalise(void);
 	static std::vector<MessageHandlers*>& messageHandlers();
+	static MessageProcessingMetrics& processingMetrics();
 
 	const MessageHandlerMap& msgHandlers(){ return msgHandlers_; }
 
@@ -130,6 +154,9 @@ public:
 	}
 
 private:
+	void loadFixedMessages();
+	using Pending = std::vector<std::unique_ptr<MessageHandler>>;
+	std::unique_ptr<Pending> pending_;
 	MessageHandlerMap msgHandlers_;
 	MessageID msgID_;
 

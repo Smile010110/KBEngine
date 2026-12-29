@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_TIMESTAMP_H
 #define KBE_TIMESTAMP_H
@@ -10,7 +28,7 @@ namespace KBEngine {
 // 指示是否可以通过调用RDTSC（时间戳计数器）
 // 计算时间戳。使用此的好处是，它能快速和精确的返回实际的时钟滴答
 // 。不足之处是，这并不使用SpeedStep技术来改变他们的时钟速度的CPU。
-#if KBE_PLATFORM_UNIX_FAMILY
+#if KBE_PLATFORM == PLATFORM_UNIX || KBE_PLATFORM == PLATFORM_APPLE
 	//#define KBE_USE_RDTSC
 #else // unix
 	//#define KBE_USE_RDTSC
@@ -28,31 +46,28 @@ namespace KBEngine {
 
 	const char* getTimingMethodName();
 
-#if KBE_PLATFORM_UNIX_FAMILY
+#if KBE_PLATFORM == PLATFORM_UNIX || KBE_PLATFORM == PLATFORM_APPLE
 
-	// 支持ARM 
-	inline uint64_t timestamp_rdtsc()
+#if defined(__x86_64__) || defined(__i386__)
+	inline uint64 timestamp_rdtsc()
 	{
-	#if defined(__x86_64__) || defined(__i386__)
-		// x86/x64 原 rdtsc
-		uint32_t hi, lo;
+		uint32 rethi, retlo;
 		__asm__ __volatile__(
-			"rdtsc"
-			: "=d"(hi), "=a"(lo)
-		);
-		return (uint64_t(hi) << 32) | lo;
-
-	#elif defined(__aarch64__)
-		// ARM64 使用虚拟计数器
-		uint64_t cnt;
-		asm volatile("mrs %0, cntvct_el0" : "=r"(cnt));
-		return cnt;
-
-	#else
-		// 其他平台 fallback
-		return std::chrono::high_resolution_clock::now().time_since_epoch().count();
-	#endif
+			"rdtsc":
+		"=d"    (rethi),
+			"=a"    (retlo)
+			);
+		return uint64(rethi) << 32 | retlo;
 	}
+#else
+	// ARM（含 Apple Silicon）没有 rdtsc 指令，回退到 gettimeofday 保持接口一致。
+	// ARM (including Apple Silicon) has no rdtsc; fall back to gettimeofday to keep the interface intact.
+	inline uint64 timestamp_gettimeofday();
+	inline uint64 timestamp_rdtsc()
+	{
+		return timestamp_gettimeofday();
+	}
+#endif
 
 	// 使用 gettimeofday. 测试大概比RDTSC20倍-600倍。
 	// 此外，有一个问题
@@ -68,11 +83,24 @@ namespace KBEngine {
 	}
 
 #include <time.h>
+#if defined(__linux__)
+#include <asm/unistd.h>
+#endif
 
 	inline uint64 timestamp_gettime()
 	{
 		timespec tv;
-		assert(clock_gettime(CLOCK_MONOTONIC, &tv) == 0);
+#if defined(__linux__)
+		const int result = syscall(__NR_clock_gettime, CLOCK_MONOTONIC, &tv);
+#else
+		// macOS/BSD 直接使用 clock_gettime，无需 syscall 包装。
+		// macOS/BSD call clock_gettime directly without a syscall wrapper.
+		const int result = clock_gettime(CLOCK_MONOTONIC, &tv);
+#endif
+		// 调用必须在 Release 下也执行；assert 只负责暴露系统调用失败。
+		// The call must execute in Release as well; assert is only for surfacing syscall failures.
+		assert(result == 0);
+		(void)result;
 		return 1000000000ULL * tv.tv_sec + tv.tv_nsec;
 	}
 

@@ -1,13 +1,10 @@
-# ---------------- 源文件 ----------------
-set(SRCS
+add_library(xml STATIC
     xml.cpp
-)
-# ---------------- 创建静态库 ----------------
-add_library(xml STATIC ${SRCS})
-
-
-target_link_libraries(xml PUBLIC 
-    fmt::fmt
-    tinyxml
+    ../dependencies/tinyxml/tinystr.cpp
+    ../dependencies/tinyxml/tinyxml.cpp
+    ../dependencies/tinyxml/tinyxmlerror.cpp
+    ../dependencies/tinyxml/tinyxmlparser.cpp
 )
 
+kbe_configure_target(xml)
+target_link_libraries(xml PUBLIC common)

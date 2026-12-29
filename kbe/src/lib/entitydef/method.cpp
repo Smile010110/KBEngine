@@ -1,9 +1,27 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "method.h"
+#include "server/asyncio_helper.h"
 #include "entitydef.h"
 #include "network/bundle.h"
-#include "server/asyncio_helper.h"
 
 #ifndef CODE_INLINE
 #include "method.inl"
@@ -22,6 +40,7 @@ name_(name),
 utype_(utype),
 argTypes_(),
 exposedType_(exposedType),
+currCallerID_(0),
 aliasID_(-1)
 {
 	MethodDescription::methodDescriptionCount_++;
@@ -82,10 +101,10 @@ bool MethodDescription::checkArgs(PyObject* args)
 	}
 	
 	int offset = (isExposed() == EXPOSED_AND_CALLER_CHECK && g_componentType == CELLAPP_TYPE && isCell()) ? 1 : 0;
-	uint8 argsSize = static_cast<uint8>(argTypes_.size());
-	Py_ssize_t giveArgsSize = PyTuple_Size(args);
+	uint8 argsSize = (uint8)argTypes_.size();
+	uint8 giveArgsSize = (uint8)PyTuple_Size(args);
 
-	if (giveArgsSize != static_cast<Py_ssize_t>(argsSize + offset))
+	if (giveArgsSize != argsSize + offset)
 	{
 		PyErr_Format(PyExc_AssertionError, "Method::checkArgs: method[%s] requires exactly %d argument%s%s; %d given", 
 				getName(),
@@ -146,13 +165,13 @@ bool MethodDescription::checkArgs(PyObject* args)
 //-------------------------------------------------------------------------------------
 void MethodDescription::addToStream(MemoryStream* mstream, PyObject* args)
 {
-	uint8 argsSize = static_cast<uint8>(argTypes_.size());
+	KBE_ASSERT(argTypes_.size() <= static_cast<size_t>(std::numeric_limits<uint8>::max()));
+	const uint8 argsSize = static_cast<uint8>(argTypes_.size());
 	int offset = 0;
 
 	// 将utype放进去，方便对端识别这个方法
 	// 这里如果aliasID_大于0则采用一个优化的办法， 使用1字节传输
-	// 注意：在加载def时指定了客户端方法才设置aliasID，因此服务器内部不使用aliasID
-	if(aliasID_ <= 0)
+	if(aliasID_ < 0)
 	{
 		(*mstream) << utype_;
 	}
@@ -189,8 +208,8 @@ PyObject* MethodDescription::createFromStream(MemoryStream* mstream)
 		pyArgsTuple = PyTuple_New(argSize + offset);
 
 		// 设置一个调用者ID提供给脚本判断来源是否正确
-		KBE_ASSERT(EntityDef::context().currEntityID > 0);
-		PyTuple_SET_ITEM(pyArgsTuple, 0, PyLong_FromLong(EntityDef::context().currEntityID));
+		KBE_ASSERT(currCallerID_ > 0);
+		PyTuple_SET_ITEM(pyArgsTuple, 0, PyLong_FromLong(currCallerID_));
 	}
 	else
 		pyArgsTuple = PyTuple_New(argSize);
@@ -230,7 +249,7 @@ PyObject* MethodDescription::call(PyObject* func, PyObject* args)
 	{
 		if(args == NULL)
 		{
-			pyResult = PyObject_CallObject(func, NULL);
+			pyResult = PyObject_CallNoArgs(func);
 		}
 		else
 		{
@@ -239,14 +258,10 @@ PyObject* MethodDescription::call(PyObject* func, PyObject* args)
 		}
 	}
 
-	if (pyResult) {
+	// 远程方法允许 async def；同步返回值会被调度器识别并保持原有行为。
+	// Remote methods may use async def; synchronous return values are recognized and retain their original behavior.
+	if (pyResult != NULL)
 		AsyncioHelper::submitCoroutine(pyResult);
-
-	}
-	
-	
-
-
 
 	if (PyErr_Occurred())
 	{
@@ -261,6 +276,13 @@ PyObject* MethodDescription::call(PyObject* func, PyObject* args)
 	}
 
 	return pyResult;
+}
+
+//-------------------------------------------------------------------------------------
+void MethodDescription::callAndDiscard(PyObject* func, PyObject* args)
+{
+	PyObject* result = call(func, args);
+	Py_XDECREF(result);
 }
 
 //-------------------------------------------------------------------------------------

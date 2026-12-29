@@ -1,10 +1,29 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "navigation_tile_handle.h"	
 #include "navigation/navigation.h"
 #include "resmgr/resmgr.h"
 #include "thread/threadguard.h"
 #include "math/math.h"
+#include <algorithm>
 
 namespace KBEngine{	
 NavTileHandle* NavTileHandle::pCurrNavTileHandle = NULL;
@@ -17,10 +36,9 @@ AStarSearch<NavTileHandle::MapSearchNode> NavTileHandle::astarsearch;
 #define DEBUG_LIST_LENGTHS_ONLY 0
 
 // Returns a random number [0..1)
-static float frand()
+static double frand()
 {
-//	return ((float)(rand() & 0xffff)/(float)0xffff);
-	return (float)rand()/(float)RAND_MAX;
+	return rand() / (RAND_MAX + 1.0);
 }
 
 
@@ -77,15 +95,16 @@ int NavTileHandle::findStraightPath(int layer, const Position3D& start, const Po
 	astarsearch.SetStartAndGoalStates(nodeStart, nodeGoal);
 
 	unsigned int SearchState;
+#if DEBUG_LISTS
 	unsigned int SearchSteps = 0;
+#endif
 
 	do
 	{
 		SearchState = astarsearch.SearchStep();
 
-		SearchSteps++;
-
 #if DEBUG_LISTS
+		SearchSteps++;
 
 		DEBUG_MSG(fmt::format("NavTileHandle::findStraightPath: Steps: {}\n", SearchSteps));
 
@@ -129,8 +148,6 @@ int NavTileHandle::findStraightPath(int layer, const Position3D& start, const Po
 		//DEBUG_MSG("NavTileHandle::findStraightPath: Search found goal state\n");
 		MapSearchNode *node = astarsearch.GetSolutionStart();
 
-		int steps = 0;
-
 		//node->PrintNodeInfo();
 		for( ;; )
 		{
@@ -142,8 +159,7 @@ int NavTileHandle::findStraightPath(int layer, const Position3D& start, const Po
 			}
 
 			//node->PrintNodeInfo();
-			steps ++;
-			paths.push_back(Position3D((float)node->x * pTilemap->GetTileWidth(), 0, (float)node->y * pTilemap->GetTileWidth()));
+			paths.push_back(Position3D((float)node->x * pTilemap->GetTileWidth(), 0, (float)node->y * pTilemap->GetTileHeight()));
 		};
 
 		// DEBUG_MSG(fmt::format("NavTileHandle::findStraightPath: Solution steps {}\n", steps));
@@ -188,7 +204,9 @@ void NavTileHandle::bresenhamLine(int x0, int y0, int x1, int y1, std::vector<Ma
 		swap(x0, y0);
 		swap(x1, y1);
 	}
-	if (x0 > x1) {
+	const bool reversed = x0 > x1;
+	const auto first = results.size();
+	if (reversed) {
 		swap(x0, x1);
 		swap(y0, y1);
 	}
@@ -215,6 +233,9 @@ void NavTileHandle::bresenhamLine(int x0, int y0, int x1, int y1, std::vector<Ma
 			error -= deltax;
 		}
 	}
+	// raycast 按调用方的起点跳过首格，并从该端开始检查障碍物。
+	if (reversed)
+		std::reverse(results.begin() + first, results.end());
 }
 
 //-------------------------------------------------------------------------------------
@@ -242,18 +263,15 @@ int NavTileHandle::raycast(int layer, const Position3D& start, const Position3D&
 	std::vector<MapSearchNode> vec;
 	bresenhamLine(nodeStart, nodeEnd, vec);
 	
-	if(vec.size() > 0)
-	{
-		vec.erase(vec.begin());
-	}
-
 	std::vector<MapSearchNode>::iterator iter = vec.begin();
+	if (iter != vec.end())
+		++iter;
 	for(; iter != vec.end(); iter++)
 	{
 		if(getMap((*iter).x, (*iter).y) == TILE_STATE_CLOSED)
 			break;
 
-		hitPointVec.push_back(Position3D(float((*iter).x * pTilemap->GetTileWidth()), start.y, float((*iter).y * pTilemap->GetTileWidth())));
+		hitPointVec.push_back(Position3D(float((*iter).x * pTilemap->GetTileWidth()), start.y, float((*iter).y * pTilemap->GetTileHeight())));
 	}
 
 	return 1;
@@ -272,19 +290,16 @@ int NavTileHandle::findRandomPointAroundCircle(int layer, const Position3D& cent
 		return NAV_ERROR;
 	}
 	
-	Position3D currpos;
-	
 	for (uint32 i = 0; i < max_points; i++)
 	{
-		float rnd = frand();
-		float a = maxRadius * rnd;						// 半径在maxRadius米内
-		float b = 360.0f * rnd;							// 随机一个角度
-		currpos.x = centerPos.x + (a * cos(b)); 		// 半径 * 正余玄
-		currpos.z = centerPos.z + (a * sin(b));
-		points.push_back(currpos);
+		// 圆面积与半径的平方成正比，按面积均匀采样，方向单独取弧度值。
+		const double radius = maxRadius * sqrt(frand());
+		const double angle = KBE_2PI * frand();
+		points.emplace_back(centerPos.x + float(radius * cos(angle)), centerPos.y,
+			centerPos.z + float(radius * sin(angle)));
 	}
 
-	return static_cast<int>(points.size());
+	return (int)points.size();
 }
 
 //-------------------------------------------------------------------------------------
@@ -430,7 +445,7 @@ bool NavTileHandle::MapSearchNode::IsSameState(MapSearchNode &rhs)
 void NavTileHandle::MapSearchNode::PrintNodeInfo()
 {
 	char str[100];
-	sprintf( str, "NavTileHandle::MapSearchNode::printNodeInfo(): Node position : (%d,%d)\n", 
+	kbe_snprintf( str, sizeof(str), "NavTileHandle::MapSearchNode::printNodeInfo(): Node position : (%d,%d)\n",
 		x, y);
 	
 	DEBUG_MSG(str);
@@ -592,4 +607,3 @@ float NavTileHandle::MapSearchNode::GetCost( MapSearchNode &successor )
 
 //-------------------------------------------------------------------------------------
 }
-

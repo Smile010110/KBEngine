@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_NETWORKCHANCEL_H
 #define KBE_NETWORKCHANCEL_H
@@ -14,6 +32,7 @@
 #include "network/endpoint.h"
 #include "network/packet.h"
 #include "network/common.h"
+#include "network/receive_window_policy.h"
 #include "network/bundle.h"
 #include "network/interfaces.h"
 #include "network/packet_filter.h"
@@ -28,9 +47,11 @@ class NetworkInterface;
 class MessageHandlers;
 class PacketReader;
 class PacketSender;
+class KcpUpdateScheduler;
 
 class Channel : public TimerHandler, public PoolObject
 {
+	friend class KcpUpdateScheduler;
 public:
 	typedef KBEShared_ptr< SmartPoolObject< Channel > > SmartPoolObjectPtr;
 	static SmartPoolObjectPtr createSmartPoolObj(const std::string& logPoint);
@@ -77,9 +98,9 @@ public:
 		const EndPoint * pEndPoint, 
 		Traits traits, 
 		ProtocolType pt = PROTOCOL_TCP, 
-		ProtocolSubType spt = SUB_PROTOCOL_DEFAULT,
 		PacketFilterPtr pFilter = NULL, 
-		ChannelID id = CHANNEL_ID_NULL);
+		ChannelID id = CHANNEL_ID_NULL,
+		ProtocolSubType protocolSubtype = SUB_PROTOCOL_DEFAULT);
 
 	virtual ~Channel();
 	
@@ -102,11 +123,24 @@ public:
 
 	NetworkInterface & networkInterface()			{ return *pNetworkInterface_; }
 	NetworkInterface* pNetworkInterface()			{ return pNetworkInterface_; }
+	const NetworkInterface* pNetworkInterface() const { return pNetworkInterface_; }
 	void pNetworkInterface(NetworkInterface* pNetworkInterface) { pNetworkInterface_ = pNetworkInterface; }
+	bool registeredInNetworkInterface() const { return registeredInNetworkInterface_; }
+	void registeredInNetworkInterface(bool value) { registeredInNetworkInterface_ = value; }
 
 	INLINE const Address& addr() const;
 	void pEndPoint(const EndPoint* pEndPoint);
 	INLINE EndPoint * pEndPoint() const;
+	// 暴露只读传输类型，使地址索引维护能够区分 TCP 与 UDP/KCP Channel，而不允许外部改写生命周期状态。
+	// Expose the transport type read-only so address-index maintenance can distinguish TCP from UDP/KCP channels without allowing external lifecycle mutation.
+	ProtocolType protocoltype() const { return protocoltype_; }
+	ProtocolSubType protocolSubtype() const { return protocolSubtype_; }
+	// 外部客户端在完成传输握手后通过该接口原子更新协议、会话号和 KCP 生命周期。
+	// External clients use this API to update protocol, conversation ID, and KCP lifetime atomically after transport negotiation.
+	bool configureTransport(ProtocolType protocolType, ProtocolSubType protocolSubtype, ChannelID channelID);
+	// 连接回退或复用前恢复默认 TCP 状态，避免旧 KCP 定时器和握手标志污染下一条连接。
+	// Restore default TCP state before fallback or reuse so stale KCP timers and handshake flags cannot contaminate the next connection.
+	void resetTransport();
 
 	typedef std::vector<Bundle*> Bundles;
 	Bundles & bundles();
@@ -119,23 +153,41 @@ public:
 	Bundle* createSendBundle();
 	void clearBundle();
 
+	INLINE void pushBundle(Bundle* pBundle);
+
 	int32 bundlesLength();
 
-	INLINE void pushBundle(Bundle* pBundle);
-	
-	bool sending() const;
+	bool sending() const { return (flags_ & FLAG_SENDING) > 0;}
 	void stopSend();
 
-	void send(Bundle* pBundle = NULL);
-	void sendto(bool reliable = true, Bundle* pBundle = NULL);
-	void sendCheck(uint32 bundleSize);
-
+	void send(Bundle * pBundle = NULL);
+	// reliable=true 时数据进入 KCP 可靠队列，否则直接作为 UDP 数据报发送。
+	// reliable=true queues data through KCP; false sends it directly as a UDP datagram.
+	void sendTo(bool reliable, Bundle* pBundle = NULL);
 	void delayedSend();
-	bool waitSend();
+	// 仅供可重建或可延后的生产者使用；可靠消息应保留在业务队列中等待恢复。
+	// Only deferrable producers use this signal; reliable messages stay in their business queue until recovery.
+	bool completionSendBackpressured();
 
-	ikcpcb* pKCP() const {
-		return pKCP_;
+	ikcpcb* pKCP() const { return pKCP_; }
+	bool isKcpTransport() const { return protocolSubtype_ == SUB_PROTOCOL_KCP && pKCP_ != NULL; }
+	uint32 kcpPendingSegments() const
+	{
+		return isKcpTransport() ? static_cast<uint32>(ikcp_waitsnd(pKCP_)) : 0;
 	}
+	uint64 kcpPendingPayloadBytes() const
+	{
+		return isKcpTransport() ? static_cast<uint64>(pKCP_->snd_queue_bytes + pKCP_->snd_buf_bytes) : 0;
+	}
+	// 资源验收读取调度器里的实际 active 项，不能只用 KCP Channel 数量推断。
+	// Resource validation reads the scheduler's active entry instead of inferring it only from KCP Channel count.
+	bool hasKcpUpdateTimer() const;
+	void scheduleKcpUpdate(int64 microseconds = 0);
+	void scheduleKcpAck();
+	void scheduleKcpReceive();
+	void flushKcpAcks();
+	void drainKcpReceive();
+
 
 	INLINE PacketReader* pPacketReader() const;
 	INLINE PacketSender* pPacketSender() const;
@@ -170,7 +222,7 @@ public:
 	void updateTick(KBEngine::Network::MessageHandlers* pMsgHandlers);
 	void processPackets(KBEngine::Network::MessageHandlers* pMsgHandlers, Packet* pPacket);
 
-	uint32 condemn() const
+	uint32 condemn() const 
 	{
 		if ((flags_ & FLAG_CONDEMN_AND_DESTROY) > 0)
 			return FLAG_CONDEMN_AND_DESTROY;
@@ -187,34 +239,55 @@ public:
 	bool hasHandshake() const { return (flags_ & FLAG_HANDSHAKE) > 0; }
 
 	void setFlags(bool add, uint32 flag)
-	{ 
-		if(add)
+	{
+		if (add)
 			flags_ |= flag;
 		else
 			flags_ &= ~flag;
 	}
-	
+
 	ENTITY_ID proxyID() const { return proxyID_; }
 	void proxyID(ENTITY_ID pid){ proxyID_ = pid; }
-
+	  
 	const std::string& extra() const { return strextra_; }
 	void extra(const std::string& s){ strextra_ = s; }
 
 	COMPONENT_ID componentID() const{ return componentID_; }
 	void componentID(COMPONENT_ID cid){ componentID_ = cid; }
+	// 每次 Channel 生命周期分配唯一会话号，供异步回调和跨组件授权拒绝旧连接重放。
+	// Each Channel lifetime receives a unique epoch so async callbacks and relay authorization can fence stale connections.
+	uint64 sessionEpoch() const { return sessionEpoch_; }
 
 	bool handshake(Packet* pPacket);
+	// 将 TLS 内存 BIO 的输出密文交给 completion poller，保持 socket IO 的单一所有权。
+	// Hand memory-BIO ciphertext to the completion poller so socket IO keeps a single owner.
+	bool flushSSLNetworkOutput();
+	// 处理一个已经完整解码的客户端 WebSocket close，并回送相同 payload。
+	// Handle a fully decoded client WebSocket close and echo the same payload.
+	bool handleWebSocketClose(const void* payload, size_t length);
+	// 以指定状态码启动服务端协议错误关闭，不回显无效的客户端 payload。
+	// Start a server protocol-error close with the given status code without echoing an invalid client payload.
+	bool handleWebSocketCloseError(uint16 closeCode);
+	// 对端 TLS close_notify 到达后回送本端通知，并进入有界的优雅关闭阶段。
+	// Reply to a peer TLS close_notify and enter the bounded graceful-close phase.
+	void handleTLSCloseNotify();
+	// 推进服务端主动关闭或等待对端关闭响应；返回 true 表示可以销毁 socket。
+	// Advance server-initiated close or wait for peer responses; true means the socket may be destroyed.
+	bool processGracefulClose();
+	bool isGracefulClosing() const { return gracefulCloseStarted_; }
 
 	KBEngine::Network::MessageHandlers* pMsgHandlers() const { return pMsgHandlers_; }
 	void pMsgHandlers(KBEngine::Network::MessageHandlers* pMsgHandlers) { pMsgHandlers_ = pMsgHandlers; }
+
+	bool waitSend();
 
 	bool initialize(NetworkInterface & networkInterface, 
 		const EndPoint * pEndPoint, 
 		Traits traits, 
 		ProtocolType pt = PROTOCOL_TCP, 
-		ProtocolSubType spt = SUB_PROTOCOL_DEFAULT,
 		PacketFilterPtr pFilter = NULL, 
-		ChannelID id = CHANNEL_ID_NULL);
+		ChannelID id = CHANNEL_ID_NULL,
+		ProtocolSubType protocolSubtype = SUB_PROTOCOL_DEFAULT);
 
 	bool finalise();
 
@@ -222,45 +295,31 @@ public:
 		return channelType_;;
 	}
 
-	bool init_kcp();
-	bool fina_kcp();
-	void kcpUpdate();
-	void addKcpUpdate(int64 microseconds = 1);
-
-	ProtocolType protocoltype() const { return protocoltype_; }
-	ProtocolSubType protocolSubtype() const { return protocolSubtype_; }
-
-	void protocoltype(ProtocolType v) { protocoltype_ = v; }
-	void protocolSubtype(ProtocolSubType v) { protocolSubtype_ = v; }
-
-	/**
-		round-trip time (RTT) Microseconds
-	*/
 	uint32 getRTT();
-
-private:
-	static int kcp_output(const char *buf, int len, ikcpcb *kcp, void *user);
-	static void kcp_writeLog(const char *log, struct IKCPCB *kcp, void *user);
 
 private:
 
 	enum TimeOutType
 	{
-		TIMEOUT_INACTIVITY_CHECK = 0,
-		KCP_UPDATE = 1
+		TIMEOUT_INACTIVITY_CHECK
 	};
 
 	virtual void handleTimeout(TimerHandle, void * pUser);
 	void clearState( bool warnOnDiscard = false );
 	EventDispatcher & dispatcher();
+	bool initKcp();
+	void finaliseKcp();
+	void updateKcp();
+	void prepareTickCounters();
+	static int kcpOutput(const char* buffer, int length, ikcpcb* kcp, void* user);
 
 private:
 	NetworkInterface * 			pNetworkInterface_;
-
+	bool						registeredInNetworkInterface_;
 	Traits						traits_;
 	ProtocolType				protocoltype_;
-	ProtocolSubType				protocolSubtype_;
-
+	ProtocolSubType			protocolSubtype_;
+		
 	ChannelID					id_;
 	
 	TimerHandle					inactivityTimerHandle_;
@@ -282,6 +341,7 @@ private:
 	uint32						numBytesReceived_;
 	uint32						lastTickBytesReceived_;
 	uint32						lastTickBytesSent_;
+	uint64						lastTickEpoch_;
 
 	PacketFilterPtr				pFilter_;
 	
@@ -299,17 +359,37 @@ private:
 	ChannelTypes				channelType_;
 
 	COMPONENT_ID				componentID_;
+	uint64					sessionEpoch_;
 
 	// 支持指定某个通道使用某个消息handlers
 	KBEngine::Network::MessageHandlers* pMsgHandlers_;
 
 	uint32						flags_;
-
 	ikcpcb*						pKCP_;
-	TimerHandle					kcpUpdateTimerHandle_;
-	bool						hasSetNextKcpUpdate_;
 
 	std::string					condemnReason_;
+	// 窗口告警采用状态边沿触发，避免积压期间每个 Bundle 都产生日志并进一步放大拥塞。
+	// Window warnings are edge-triggered so every Bundle cannot amplify an existing backlog through logging.
+	bool						sendWindowMessagesOverflowWarningActive_;
+	bool						sendWindowBytesOverflowWarningActive_;
+	bool						receiveWindowMessagesOverflowWarningActive_;
+	ReceiveWindowOverflowState receiveWindowMessagesOverflowState_;
+	// 只缓存不足以判定 TLS record header 的前 1-2 字节，避免首个 completion 过短时误判原生协议。
+	// Retain only the first 1-2 bytes needed to classify a TLS record header when the initial completion is too short.
+	std::vector<char>			tlsDetectionPrefix_;
+	bool						gracefulCloseStarted_;
+	bool						webSocketCloseSent_;
+	bool						webSocketCloseReceived_;
+	bool						tlsCloseNotifyReceived_;
+	uint64						gracefulCloseDeadline_;
+	bool						completionSendBackpressureActive_;
+
+	// 将已经完成协议封装的数据按当前 TLS/IO 后端发送，不再经过 PacketFilter 二次封装。
+	// Send protocol-framed bytes through the active TLS/IO backend without a second PacketFilter pass.
+	bool sendRawNetworkData(const void* data, int length);
+	bool startGracefulClose(const void* closePayload, size_t closePayloadLength, bool peerWebSocketClose);
+	bool sendWebSocketClose(const void* payload, size_t length);
+	bool hasPendingNetworkSend() const;
 };
 
 }

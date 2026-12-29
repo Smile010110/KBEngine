@@ -1,29 +1,20 @@
-# cmake_minimum_required(VERSION 3.20)
-# project(client_lib)
-
-# ---------------- 源文件 ----------------
-set(SRCS
+add_library(common STATIC
+    base64.cpp
     blowfish.cpp
     common.cpp
+    kbekey.cpp
+    kbeversion.cpp
+    md5.cpp
+    memorystream.cpp
+    rsa.cpp
+    sha1.cpp
+    ssl.cpp
+    strutil.cpp
     tasks.cpp
     timer.cpp
     timestamp.cpp
-    strutil.cpp
-	kbeversion.cpp
-	kbekey.cpp
-	md5.cpp
-	sha1.cpp
-	ssl.cpp
-	base64.cpp
-	rsa.cpp
-	memorystream.cpp
-)
-# ---------------- 创建静态库 ----------------
-add_library(common STATIC ${SRCS})
-
-
-
-target_link_libraries(common PUBLIC 
-	fmt::fmt
 )
 
+kbe_configure_target(common)
+find_package(utf8cpp CONFIG REQUIRED)
+target_link_libraries(common PUBLIC fmt::fmt OpenSSL::SSL OpenSSL::Crypto utf8cpp::utf8cpp)

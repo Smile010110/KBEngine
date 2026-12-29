@@ -1,4 +1,4 @@
-name: Release binaries
+name: Build and release
 
 on:
   push:
@@ -6,304 +6,1432 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
-      tag_name:
-        description: "Release tag name, for example v2.7.2"
+      test:
+        description: "Build and run CTest only; skip packaging, release, and GitCode"
         required: true
+        default: false
+        type: boolean
+      skip_release:
+        description: "Skip creating or updating the GitHub Release and release tag"
+        required: true
+        default: false
+        type: boolean
+      skip_dockerhub:
+        description: "Skip building and pushing the Docker Hub image"
+        required: true
+        default: false
+        type: boolean
+      skip_win:
+        description: "Skip the Windows build and package"
+        required: true
+        default: false
+        type: boolean
+      skip_linux:
+        description: "Skip Linux builds, packages, and package smoke tests"
+        required: true
+        default: false
+        type: boolean
+      skip_macos:
+        description: "Skip the macOS build and package"
+        required: true
+        default: false
+        type: boolean
+      skip_gitcode:
+        description: "Skip all GitCode synchronization"
+        required: true
+        default: false
+        type: boolean
+      tag_name:
+        description: "Required for a manual release unless test or skip_release is enabled, for example 3.0.8"
+        required: false
+        type: string
+      release_notes:
+        description: "Fallback notes when UPDATE.md has no non-empty section for the selected version"
+        required: false
+        default: "Release artifacts for the selected targets."
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
-defaults:
-  run:
-    shell: bash
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' }}
 
 env:
   BUILD_CONFIG: Release
+  CI: "true"
+  VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/.cache/vcpkg-binaries,readwrite"
+  VCPKG_DOWNLOADS: "${{ github.workspace }}/.cache/vcpkg-downloads"
 
 jobs:
+  metadata:
+    name: Resolve build metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      is_release: ${{ steps.release.outputs.is_release }}
+      should_package: ${{ steps.release.outputs.should_package }}
+      skip_dockerhub: ${{ steps.release.outputs.skip_dockerhub }}
+      skip_win: ${{ steps.release.outputs.skip_win }}
+      skip_linux: ${{ steps.release.outputs.skip_linux }}
+      skip_macos: ${{ steps.release.outputs.skip_macos }}
+      expected_package_count: ${{ steps.release.outputs.expected_package_count }}
+      has_platform_builds: ${{ steps.release.outputs.has_platform_builds }}
+      build_matrix: ${{ steps.release.outputs.build_matrix }}
+      sync_gitcode: ${{ steps.release.outputs.sync_gitcode }}
+
+    steps:
+      - name: Resolve version and release mode
+        id: release
+        shell: pwsh
+        env:
+          TEST_INPUT: ${{ inputs.test }}
+          SKIP_RELEASE_INPUT: ${{ inputs.skip_release }}
+          SKIP_DOCKERHUB_INPUT: ${{ inputs.skip_dockerhub }}
+          SKIP_WIN_INPUT: ${{ inputs.skip_win }}
+          SKIP_LINUX_INPUT: ${{ inputs.skip_linux }}
+          SKIP_MACOS_INPUT: ${{ inputs.skip_macos }}
+          SKIP_GITCODE_INPUT: ${{ inputs.skip_gitcode }}
+          TAG_NAME_INPUT: ${{ inputs.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $manualTag = if ($env:TAG_NAME_INPUT) { $env:TAG_NAME_INPUT.Trim() } else { "" }
+          $isTag = "${{ github.ref_type }}" -eq "tag"
+          $isManual = "${{ github.event_name }}" -eq "workflow_dispatch"
+          $isTest = $isManual -and $env:TEST_INPUT -eq "true"
+          $skipRelease = $isManual -and $env:SKIP_RELEASE_INPUT -eq "true"
+          $skipDockerHub = $isManual -and $env:SKIP_DOCKERHUB_INPUT -eq "true"
+          $skipWin = $isManual -and $env:SKIP_WIN_INPUT -eq "true"
+          $skipLinux = $isManual -and $env:SKIP_LINUX_INPUT -eq "true"
+          $skipMacOS = $isManual -and $env:SKIP_MACOS_INPUT -eq "true"
+          $skipGitCode = $isManual -and $env:SKIP_GITCODE_INPUT -eq "true"
+          $shouldPackage = -not $isTest
+          $syncGitCode = -not $isTest -and -not $skipGitCode
+
+          $buildEntries = @(
+            [pscustomobject]@{
+              platform = "windows-x64"
+              os = "windows-2022"
+              cache_os = "windows-2022"
+              test_preset = "windows-ninja-release"
+              archive_ext = "zip"
+            }
+            [pscustomobject]@{
+              platform = "linux-ubuntu"
+              os = "ubuntu-24.04"
+              container = "ubuntu:22.04"
+              cache_os = "ubuntu-22.04"
+              package_format = "deb"
+              include_tarball = $true
+              test_preset = "linux-release"
+              archive_ext = "tar.gz"
+            }
+            [pscustomobject]@{
+              platform = "linux-rocky"
+              os = "ubuntu-24.04"
+              container = "rockylinux:9"
+              cache_os = "rockylinux-9"
+              package_format = "rpm"
+              include_tarball = $false
+              test_preset = "linux-release"
+              archive_ext = "tar.gz"
+            }
+            [pscustomobject]@{
+              platform = "macos"
+              os = "macos-latest"
+              cache_os = "macos"
+              test_preset = "macos-release"
+              archive_ext = "tar.gz"
+            }
+          )
+          $selectedBuildEntries = @()
+          if (-not $skipWin) { $selectedBuildEntries += $buildEntries[0] }
+          if (-not $skipLinux) {
+            $selectedBuildEntries += $buildEntries[1]
+            $selectedBuildEntries += $buildEntries[2]
+          }
+          if (-not $skipMacOS) { $selectedBuildEntries += $buildEntries[3] }
+          $buildMatrix = ConvertTo-Json -InputObject $selectedBuildEntries -Depth 5 -Compress
+          $hasPlatformBuilds = $selectedBuildEntries.Count -gt 0
+
+          $expectedPackageCount = 0
+          if (-not $skipWin) { $expectedPackageCount += 1 }
+          if (-not $skipLinux) { $expectedPackageCount += 3 }
+          if (-not $skipMacOS) { $expectedPackageCount += 1 }
+
+          if ($isTest) {
+            $sha = "${{ github.sha }}"
+            $version = "dev-$($sha.Substring(0, 7))"
+            $isRelease = $false
+          } elseif ($isManual -and $skipRelease) {
+            $sha = "${{ github.sha }}"
+            $version = "dev-$($sha.Substring(0, 7))"
+            $isRelease = $false
+          } elseif ($isTag) {
+            $version = $env:REF_NAME
+            if ($version -notmatch '^v[0-9A-Za-z][0-9A-Za-z._-]*$') {
+              throw "Release tag names must start with v and contain only letters, numbers, dots, underscores, or hyphens."
+            }
+            $isRelease = $true
+          } elseif ($isManual) {
+            if ($manualTag -notmatch '^v?[0-9A-Za-z][0-9A-Za-z._-]*$') {
+              throw "tag_name is required for a manual release unless test or skip_release is enabled; enter a version such as 3.0.8."
+            }
+            $version = if ($manualTag.StartsWith('v')) { $manualTag } else { "v$manualTag" }
+            $isRelease = $true
+          } else {
+            $sha = "${{ github.sha }}"
+            $version = "dev-$($sha.Substring(0, 7))"
+            $isRelease = $false
+          }
+
+          $willPublishDocker = $isRelease -and -not $skipDockerHub
+          if ($isRelease -and $skipWin -and $skipLinux -and $skipMacOS -and $skipDockerHub) {
+            throw "All platform builds and Docker Hub publishing are skipped; enable at least one release target."
+          }
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "is_release=$($isRelease.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "should_package=$($shouldPackage.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "skip_dockerhub=$($skipDockerHub.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "skip_win=$($skipWin.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "skip_linux=$($skipLinux.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "skip_macos=$($skipMacOS.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "expected_package_count=$expectedPackageCount" >> $env:GITHUB_OUTPUT
+          "has_platform_builds=$($hasPlatformBuilds.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "build_matrix=$buildMatrix" >> $env:GITHUB_OUTPUT
+          "sync_gitcode=$($syncGitCode.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          if ($isTest) { Write-Host "::notice::Test mode enabled; packaging, releases, tags, and GitCode synchronization are disabled." }
+
   build:
     name: Build ${{ matrix.platform }}
+    if: needs.metadata.outputs.has_platform_builds == 'true'
+    needs: metadata
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container || null }}
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: windows-x64
-            os: windows-2022
-            archive_ext: zip
-          # 暂时关闭 macOS 构建，等 mongo-c-driver 兼容 CMake 4 后再恢复
-          # - platform: macos
-          #   os: macos-latest
-          #   archive_ext: tar.gz
-          - platform: linux
-            os: ubuntu-22.04
-            archive_ext: tar.gz
+        include: ${{ fromJSON(needs.metadata.outputs.build_matrix) }}
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Resolve release version
-        id: version
+      - name: Prepare Ubuntu Linux container
+        if: runner.os == 'Linux' && matrix.container == 'ubuntu:22.04'
+        shell: bash
         run: |
-          if [ -n "${{ github.event.inputs.tag_name }}" ]; then
-            VERSION="${{ github.event.inputs.tag_name }}"
-          else
-            VERSION="${GITHUB_REF_NAME}"
-          fi
-          if [ -z "$VERSION" ]; then
-            VERSION="dev-${GITHUB_SHA::7}"
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y git curl jq zstd python3
+          python3 --version
+
+      - name: Prepare Rocky Linux 9 container
+        if: runner.os == 'Linux' && matrix.container == 'rockylinux:9'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dnf install -y git curl-minimal jq zstd python3
+          python3 --version
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned vcpkg revision on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          baseline="$(jq -er '."builtin-baseline"' kbe/src/vcpkg.json)"
+          echo "KBE_VCPKG_REF=$baseline" >> "$GITHUB_ENV"
+
+      - name: Resolve pinned vcpkg revision on Windows and macOS
+        if: runner.os != 'Linux'
+        shell: pwsh
+        run: |
+          $mainManifest = Get-Content "kbe/src/vcpkg.json" -Raw | ConvertFrom-Json
+          $mainBaseline = $mainManifest.'builtin-baseline'
+          if (-not $mainBaseline) {
+            throw "kbe/src/vcpkg.json does not define builtin-baseline."
+          }
+          "KBE_VCPKG_REF=$mainBaseline" >> $env:GITHUB_ENV
+
+      - name: Restore vcpkg caches
+        uses: actions/cache@v6
+        with:
+          path: |
+            .cache/vcpkg-binaries
+            .cache/vcpkg-downloads
+          key: vcpkg-${{ matrix.cache_os }}-${{ runner.arch }}-${{ hashFiles('kbe/src/vcpkg.json', 'kbe/src/cmake/vcpkg-triplets/*.cmake') }}
+          restore-keys: |
+            vcpkg-${{ matrix.cache_os }}-${{ runner.arch }}-
+
+      - name: Prepare vcpkg cache directories on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          downloads="${GITHUB_WORKSPACE}/.cache/vcpkg-downloads"
+          binary_cache="${GITHUB_WORKSPACE}/.cache/vcpkg-binaries"
+          mkdir -p "$downloads" "$binary_cache"
+          echo "VCPKG_DOWNLOADS=$downloads" >> "$GITHUB_ENV"
+          echo "VCPKG_BINARY_SOURCES=clear;files,$binary_cache,readwrite" >> "$GITHUB_ENV"
+
+      - name: Prepare vcpkg cache directories on Windows and macOS
+        if: runner.os != 'Linux'
+        shell: pwsh
+        run: |
+          $binaryCache = Join-Path $env:GITHUB_WORKSPACE ".cache/vcpkg-binaries"
+          foreach ($path in @($env:VCPKG_DOWNLOADS, $binaryCache)) {
+            if (-not $path) {
+              throw "A vcpkg cache path is empty."
+            }
+            New-Item -ItemType Directory -Path $path -Force | Out-Null
+          }
 
       - name: Build on Linux
         if: runner.os == 'Linux'
-        run: |
-          bash ./install/install_linux.sh "$BUILD_CONFIG"
+        shell: sh
+        run: sh ./install/install_linux.sh "$BUILD_CONFIG"
 
-      # 暂时关闭 macOS 构建，等 mongo-c-driver 兼容 CMake 4 后再恢复
-      # - name: Build on macOS
-      #   if: runner.os == 'macOS'
-      #   run: |
-      #     bash ./install/install_macos.sh "$BUILD_CONFIG"
+      - name: Build on macOS
+        if: runner.os == 'macOS'
+        shell: sh
+        run: sh ./install/install_macos.sh "$BUILD_CONFIG"
 
       - name: Build on Windows
         if: runner.os == 'Windows'
         shell: cmd
         run: |
+          set "VSDEVCMD=%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat"
+          if not exist "%VSDEVCMD%" set "VSDEVCMD=%ProgramFiles%\Microsoft Visual Studio\2022\Professional\Common7\Tools\VsDevCmd.bat"
+          if not exist "%VSDEVCMD%" set "VSDEVCMD=%ProgramFiles%\Microsoft Visual Studio\2022\Community\Common7\Tools\VsDevCmd.bat"
+          if not exist "%VSDEVCMD%" (
+            echo [ERROR] Visual Studio 2022 with C++ tools was not found.
+            exit /b 1
+          )
+          call "%VSDEVCMD%" -no_logo -arch=x64 -host_arch=x64
+          if errorlevel 1 exit /b %errorlevel%
           call install\install_windows.bat %BUILD_CONFIG%
+          if errorlevel 1 exit /b %errorlevel%
 
-      - name: Build GUICONSOLE on Windows
-        if: runner.os == 'Windows'
-        shell: cmd
+      - name: Select vcpkg CTest on Ubuntu
+        if: matrix.platform == 'linux-ubuntu'
+        shell: bash
         run: |
-          call install\install_windows.bat %BUILD_CONFIG% "" GUICONSOLE
+          set -euo pipefail
+          cmake_path="$(kbe/vcpkg/vcpkg fetch cmake --x-stderr-status | tail -n 1)"
+          cmake_bin_dir="$(dirname "$cmake_path")"
+          if [[ ! -x "$cmake_bin_dir/ctest" ]]; then
+            echo "[ERROR] CTest was not found next to the vcpkg-managed CMake: $cmake_bin_dir" >&2
+            exit 1
+          fi
+          echo "$cmake_bin_dir" >> "$GITHUB_PATH"
 
-      - name: Verify server binaries
+      - name: Run CTest on Linux
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
-          test -d kbe/bin/server
-          find kbe/bin/server -maxdepth 1 -type f | sort
+          set -euo pipefail
+          ctest --version
+          cd kbe/src
+          ctest --preset "${{ matrix.test_preset }}"
+
+      - name: Run CTest on Windows and macOS
+        if: runner.os != 'Linux'
+        shell: pwsh
+        run: |
+          Push-Location "kbe/src"
+          try {
+            ctest --preset "${{ matrix.test_preset }}"
+            if ($LASTEXITCODE -ne 0) {
+              throw "CTest failed with exit code $LASTEXITCODE."
+            }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Upload test diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-diagnostics-${{ matrix.platform }}
+          path: |
+            kbe/src/out/build/**/Testing/Temporary/
+            kbe/src/out/build/**/Testing/**/*.xml
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Verify Linux server binaries
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in machine baseappmgr cellappmgr dbmgr loginapp baseapp cellapp bots logger interfaces kbcmd; do
+            test -f "kbe/bin/server/$name" || {
+              echo "[ERROR] Missing server binary: kbe/bin/server/$name" >&2
+              exit 1
+            }
+          done
+          find kbe/bin/server -maxdepth 1 -type f -printf '%f %s bytes\n' | sort
+
+      - name: Verify Windows and macOS server binaries
+        if: runner.os != 'Linux'
+        shell: pwsh
+        run: |
+          $suffix = if ("${{ runner.os }}" -eq "Windows") { ".exe" } else { "" }
+          $required = @(
+            "machine", "baseappmgr", "cellappmgr", "dbmgr", "loginapp",
+            "baseapp", "cellapp", "bots", "logger", "interfaces", "kbcmd"
+          )
+          foreach ($name in $required) {
+            $path = Join-Path "kbe/bin/server" "$name$suffix"
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Missing server binary: $path"
+            }
+          }
+          Get-ChildItem -LiteralPath "kbe/bin/server" -File |
+            Sort-Object Name |
+            Select-Object Name, Length
 
       - name: Audit Linux runtime dependencies
         if: runner.os == 'Linux'
+        shell: sh
         run: |
-          set -e
-          for bin in kbe/bin/server/*; do
-            if [ -f "$bin" ] && file "$bin" | grep -q "ELF"; then
-              echo "::group::ldd $bin"
-              ldd "$bin"
+          set -eu
+          for binary in kbe/bin/server/*; do
+            if [ -f "$binary" ] && file "$binary" | grep -q "ELF"; then
+              echo "::group::ldd $binary"
+              dependencies="$(ldd "$binary")"
+              printf '%s\n' "$dependencies"
               echo "::endgroup::"
+              if printf '%s\n' "$dependencies" | grep -q "not found"; then
+                echo "[ERROR] Missing runtime dependency for $binary" >&2
+                exit 1
+              fi
+              dynamic_tags="$(readelf -d "$binary")"
+              if printf '%s\n' "$dynamic_tags" | grep -Eq 'vcpkg_installed|/home/runner/work'; then
+                echo "[ERROR] Non-relocatable Linux runtime path in $binary" >&2
+                exit 1
+              fi
+              case "$(basename "$binary")" in
+                libpython3*.so*) ;;
+                *)
+                  origin_token="$(printf '\044ORIGIN')"
+                  if ! printf '%s\n' "$dynamic_tags" | grep -E '(RPATH|RUNPATH)' | grep -Fq "$origin_token"; then
+                    echo "[ERROR] Missing relocatable \$ORIGIN runtime path in $binary" >&2
+                    exit 1
+                  fi
+                  ;;
+              esac
             fi
           done
 
-      - name: Bundle Linux runtime libraries
-        if: runner.os == 'Linux'
+      - name: Install Linux packaging tools
+        if: runner.os == 'Linux' && needs.metadata.outputs.should_package == 'true'
+        shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update -y
-          sudo apt-get install -y patchelf
-          lib_dir="kbe/bin/server/lib"
-          mkdir -p "$lib_dir"
-          : > /tmp/kbe-runtime-libs.txt
-          for bin in kbe/bin/server/*; do
-            if [ -f "$bin" ] && file "$bin" | grep -q "ELF"; then
-              ldd "$bin" | awk '
-                /=> \// { print $3 }
-                /^[[:space:]]*\// { print $1 }
-              ' >> /tmp/kbe-runtime-libs.txt
+          if command -v dnf >/dev/null 2>&1; then
+            dnf install -y epel-release
+            dnf install -y patchelf
+          elif command -v apt-get >/dev/null 2>&1; then
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y patchelf
+          else
+            echo "[ERROR] Unsupported Linux package manager for packaging tools." >&2
+            exit 1
+          fi
+          version="2.49.0"
+          archive="nfpm_${version}_Linux_x86_64.tar.gz"
+          base_url="https://github.com/goreleaser/nfpm/releases/download/v${version}"
+          curl --fail --location --retry 3 --output "$archive" "$base_url/$archive"
+          curl --fail --location --retry 3 --output checksums.txt "$base_url/checksums.txt"
+          sha256sum --ignore-missing --check checksums.txt
+          tar -xzf "$archive" nfpm
+          install -m 0755 nfpm /usr/local/bin/nfpm
+          command -v nfpm
+
+      - name: Audit macOS runtime dependencies
+        if: runner.os == 'macOS'
+        shell: sh
+        run: |
+          set -eu
+          for binary in kbe/bin/server/*; do
+            if [ -f "$binary" ] && file "$binary" | grep -q "Mach-O"; then
+              echo "::group::otool -L $binary"
+              dependencies="$(otool -L "$binary")"
+              printf '%s\n' "$dependencies"
+              echo "::endgroup::"
+              if printf '%s\n' "$dependencies" | grep -Eq 'vcpkg_installed|/Users/runner/work'; then
+                echo "[ERROR] Non-relocatable macOS dependency in $binary" >&2
+                exit 1
+              fi
             fi
           done
-          sort -u /tmp/kbe-runtime-libs.txt | while read -r lib; do
-            [ -n "$lib" ] || continue
-            [ -f "$lib" ] || continue
-            base="$(basename "$lib")"
-            case "$base" in
-              ld-linux*.so.*|libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libresolv.so.*|linux-vdso*.so.*)
-                continue ;;
-            esac
-            cp -L "$lib" "$lib_dir/"
-          done
-          for bin in kbe/bin/server/*; do
-            if [ -f "$bin" ] && file "$bin" | grep -q "ELF"; then
-              patchelf --set-rpath '$ORIGIN/lib:$ORIGIN' "$bin"
-            fi
-          done
-          echo "::group::bundled Linux runtime libraries"
-          find "$lib_dir" -maxdepth 1 -type f -printf '%f\n' | sort || true
-          echo "::endgroup::"
 
-      # 暂时关闭 macOS 构建，等 mongo-c-driver 兼容 CMake 4 后再恢复
-      # - name: Audit macOS runtime dependencies
-      #   if: runner.os == 'macOS'
-      #   run: |
-      #     set -e
-      #     for bin in kbe/bin/server/*; do
-      #       if [ -f "$bin" ] && file "$bin" | grep -q "Mach-O"; then
-      #         echo "::group::otool -L $bin"
-      #         otool -L "$bin"
-      #         echo "::endgroup::"
-      #       fi
-      #     done
-
-      - name: Package binaries
+      - name: Package distribution archive
+        if: needs.metadata.outputs.should_package == 'true' && runner.os != 'Linux'
         id: package
         shell: pwsh
         run: |
-          $version = "${{ steps.version.outputs.version }}"
+          $version = "${{ needs.metadata.outputs.version }}"
           $platform = "${{ matrix.platform }}"
-          if ($platform -eq "linux") {
-            $arch = (uname -m).Trim()
+          if ("${{ runner.os }}" -ne "Windows") {
+            $arch = (& uname -m).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $arch) {
+              throw "Unable to resolve the runner architecture."
+            }
             $platform = "$platform-$arch"
           }
           $packageName = "KBEngine-Nex-$version-$platform"
           $stageRoot = Join-Path $PWD "dist"
           $stageDir = Join-Path $stageRoot $packageName
           $kbeDir = Join-Path $stageDir "kbe"
+
           New-Item -ItemType Directory -Force -Path $kbeDir | Out-Null
-          foreach ($dir in @("docs")) {
-            if (Test-Path $dir) { Copy-Item -Path $dir -Destination $stageDir -Recurse -Force }
+          if (Test-Path "docs") {
+            Copy-Item "docs" -Destination $stageDir -Recurse -Force
           }
           foreach ($dir in @("bin", "res", "tools")) {
             $source = Join-Path "kbe" $dir
-            if (Test-Path $source) { Copy-Item -Path $source -Destination $kbeDir -Recurse -Force }
+            if (Test-Path $source) {
+              Copy-Item $source -Destination $kbeDir -Recurse -Force
+            }
           }
-          foreach ($file in @("new_assets.bat", "new_assets.sh", "UPDATE.md", "README.md")) {
-            if (Test-Path $file) { Copy-Item -Path $file -Destination $stageDir -Force }
+          foreach ($file in @(
+            "new_assets.bat", "new_assets.sh", "UPDATE.md", "README.md",
+            "GPL-LICENSE.txt", "LGPL-LICENSE.txt"
+          )) {
+            if (Test-Path $file) {
+              Copy-Item $file -Destination $stageDir -Force
+            }
           }
+          if ("${{ runner.os }}" -eq "macOS") {
+            # 脚本通过 ../../kbe 定位引擎，发布包需保留目录层级并显式设置执行权限。
+            $macosDir = Join-Path $stageDir "install/macos"
+            New-Item -ItemType Directory -Force -Path $macosDir | Out-Null
+            install -m 0755 "install/macos/fix-quarantine.sh" $macosDir
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to package install/macos/fix-quarantine.sh."
+            }
+          }
+
           $archivePath = Join-Path $stageRoot "$packageName.${{ matrix.archive_ext }}"
           if ("${{ matrix.archive_ext }}" -eq "zip") {
             Compress-Archive -Path $stageDir -DestinationPath $archivePath -Force
           } else {
             tar -czf $archivePath -C $stageRoot $packageName
+            if ($LASTEXITCODE -ne 0) {
+              throw "tar failed with exit code $LASTEXITCODE."
+            }
           }
+
           "archive=$archivePath" >> $env:GITHUB_OUTPUT
           "archive_name=$(Split-Path $archivePath -Leaf)" >> $env:GITHUB_OUTPUT
 
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload distribution archive
+        if: needs.metadata.outputs.should_package == 'true' && runner.os != 'Linux'
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.package.outputs.archive_name }}
           path: ${{ steps.package.outputs.archive }}
+          archive: false
           if-no-files-found: error
           retention-days: 14
 
-  publish:
-    name: Publish GitHub Release
-    needs: build
-    runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
-
-    steps:
-      - name: Resolve release version
-        id: version
+      - name: Package Linux distribution
+        if: runner.os == 'Linux' && needs.metadata.outputs.should_package == 'true'
+        shell: sh
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+          PACKAGE_FORMAT: ${{ matrix.package_format }}
+          INCLUDE_TARBALL: ${{ matrix.include_tarball }}
         run: |
-          if [ -n "${{ github.event.inputs.tag_name }}" ]; then
-            VERSION="${{ github.event.inputs.tag_name }}"
-          else
-            VERSION="${GITHUB_REF_NAME}"
+          set -eu
+          sh ./install/package_linux.sh "$VERSION" "$GITHUB_WORKSPACE/dist" "$PACKAGE_FORMAT" "$INCLUDE_TARBALL"
+          test -s "$GITHUB_WORKSPACE/dist/KBEngine-Nex-$VERSION-linux-x86_64.$PACKAGE_FORMAT"
+          if [ "$INCLUDE_TARBALL" = "true" ]; then
+            test -s "$GITHUB_WORKSPACE/dist/KBEngine-Nex-$VERSION-linux-x86_64.tar.gz"
           fi
 
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Download packaged binaries
-        uses: actions/download-artifact@v4
+      - name: Upload Linux tarball artifact
+        if: runner.os == 'Linux' && matrix.include_tarball && needs.metadata.outputs.should_package == 'true'
+        uses: actions/upload-artifact@v7
         with:
+          name: KBEngine-Nex-${{ needs.metadata.outputs.version }}-linux-x86_64.tar.gz
+          path: dist/KBEngine-Nex-${{ needs.metadata.outputs.version }}-linux-x86_64.tar.gz
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Linux DEB artifact
+        if: runner.os == 'Linux' && matrix.package_format == 'deb' && needs.metadata.outputs.should_package == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: KBEngine-Nex-${{ needs.metadata.outputs.version }}-linux-x86_64.deb
+          path: dist/KBEngine-Nex-${{ needs.metadata.outputs.version }}-linux-x86_64.deb
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Linux RPM artifact
+        if: runner.os == 'Linux' && matrix.package_format == 'rpm' && needs.metadata.outputs.should_package == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: KBEngine-Nex-${{ needs.metadata.outputs.version }}-linux-x86_64.rpm
+          path: dist/KBEngine-Nex-${{ needs.metadata.outputs.version }}-linux-x86_64.rpm
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+  package-smoke:
+    name: Install ${{ matrix.package }} on ${{ matrix.distro }} ${{ matrix.version }}
+    if: needs.metadata.outputs.should_package == 'true' && needs.metadata.outputs.skip_linux != 'true'
+    needs:
+      - metadata
+      - build
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: Ubuntu
+            version: "22.04"
+            image: ubuntu:22.04
+            package: deb
+          - distro: Ubuntu
+            version: "24.04"
+            image: ubuntu:24.04
+            package: deb
+          - distro: Ubuntu
+            version: "26.04"
+            image: ubuntu:26.04
+            package: deb
+          - distro: Debian
+            version: "12"
+            image: debian:12
+            package: deb
+          - distro: Debian
+            version: "13"
+            image: debian:13
+            package: deb
+          - distro: Rocky Linux
+            version: "9"
+            image: rockylinux:9
+            package: rpm
+          - distro: Rocky Linux
+            version: "10"
+            image: rockylinux:10
+            package: rpm
+          - distro: CentOS Stream
+            version: "9"
+            image: quay.io/centos/centos:stream9
+            package: rpm
+          - distro: CentOS Stream
+            version: "10"
+            image: quay.io/centos/centos:stream10
+            package: rpm
+          - distro: Red Hat UBI
+            version: "10"
+            image: registry.access.redhat.com/ubi10/ubi
+            package: rpm
+
+    steps:
+      - name: Prepare Debian package verification container
+        if: matrix.package == 'deb'
+        shell: sh
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y git
+
+      - name: Prepare RPM package verification container
+        if: matrix.package == 'rpm'
+        shell: sh
+        run: dnf install -y git
+
+      - name: Checkout verification script
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download Linux package artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: KBEngine-Nex-${{ needs.metadata.outputs.version }}-linux-x86_64.${{ matrix.package }}
           path: dist
+          skip-decompress: true
+
+      - name: Install and inspect Linux package
+        shell: sh
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          sh ./install/linux/verify_package.sh "./dist/KBEngine-Nex-$VERSION-linux-x86_64.$PACKAGE"
+
+  docker-build:
+    name: Build Docker image (${{ matrix.arch }})
+    if: needs.metadata.outputs.is_release == 'true' && needs.metadata.outputs.skip_dockerhub == 'false'
+    needs: metadata
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    env:
+      DOCKERHUB_IMAGE: kbenginelab/kbengine-nex
+
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Validate Docker Hub credentials
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME || secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "$DOCKERHUB_USERNAME" ]; then
+            echo "::error::Set DOCKERHUB_USERNAME as a GitHub Actions secret or variable to publish to Docker Hub."
+            exit 1
+          fi
+          if [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "::error::Repository secret DOCKERHUB_TOKEN is required to publish to Docker Hub."
+            exit 1
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Prepare vcpkg archive cache
+        shell: bash
+        run: mkdir -p .cache/docker-vcpkg-archives
+
+      - name: Cache vcpkg archives
+        uses: actions/cache@v6
+        with:
+          path: .cache/docker-vcpkg-archives
+          key: docker-vcpkg-${{ matrix.arch }}-${{ hashFiles('kbe/src/vcpkg.json') }}
+          restore-keys: |
+            docker-vcpkg-${{ matrix.arch }}-
+
+      - name: Restore BuildKit vcpkg cache mount
+        uses: reproducible-containers/buildkit-cache-dance@4b2444fec0c0fb9dbf175a96c094720a692ef810 # v2.1.4
+        with:
+          cache-source: .cache/docker-vcpkg-archives
+          cache-target: /root/.cache/vcpkg/archives
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME || secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push image by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: |
+            type=image,name=${{ env.DOCKERHUB_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+            type=docker,name=${{ env.DOCKERHUB_IMAGE }}:${{ needs.metadata.outputs.version }}-linux-${{ matrix.arch }},dest=${{ runner.temp }}/KBEngine-Nex-${{ needs.metadata.outputs.version }}-docker-linux-${{ matrix.arch }}.tar
+          cache-from: type=gha,scope=kbengine-nex-docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=kbengine-nex-docker-${{ matrix.arch }}
+
+      - name: Compress Docker image archive
+        shell: bash
+        env:
+          IMAGE_ARCHIVE: ${{ runner.temp }}/KBEngine-Nex-${{ needs.metadata.outputs.version }}-docker-linux-${{ matrix.arch }}.tar
+        run: |
+          set -euo pipefail
+          test -s "$IMAGE_ARCHIVE"
+          gzip -1 "$IMAGE_ARCHIVE"
+          gzip -t "$IMAGE_ARCHIVE.gz"
+
+      - name: Upload Docker image archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: KBEngine-Nex-${{ needs.metadata.outputs.version }}-docker-linux-${{ matrix.arch }}.tar.gz
+          path: ${{ runner.temp }}/KBEngine-Nex-${{ needs.metadata.outputs.version }}-docker-linux-${{ matrix.arch }}.tar.gz
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Save image digest
+        shell: bash
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          digest="${DIGEST#sha256:}"
+          if [[ ! "$digest" =~ ^[a-f0-9]{64}$ ]]; then
+            echo "[ERROR] Buildx returned an invalid image digest." >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/$digest"
+
+      - name: Upload image digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-publish:
+    name: Publish multi-platform Docker Hub image
+    if: >-
+      always() &&
+      needs.metadata.outputs.is_release == 'true' &&
+      needs.metadata.outputs.skip_dockerhub == 'false' &&
+      (
+        needs.build.result == 'success' ||
+        (
+          needs.build.result == 'skipped' &&
+          needs.metadata.outputs.skip_win == 'true' &&
+          needs.metadata.outputs.skip_linux == 'true' &&
+          needs.metadata.outputs.skip_macos == 'true'
+        )
+      ) &&
+      (
+        needs.package-smoke.result == 'success' ||
+        (
+          needs.package-smoke.result == 'skipped' &&
+          needs.metadata.outputs.skip_linux == 'true'
+        )
+      ) &&
+      needs.docker-build.result == 'success'
+    needs:
+      - metadata
+      - build
+      - package-smoke
+      - docker-build
+    runs-on: ubuntu-24.04
+    env:
+      DOCKERHUB_IMAGE: kbenginelab/kbengine-nex
+
+    steps:
+      - name: Download image digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: image-digest-*
+          path: ${{ runner.temp }}/digests
           merge-multiple: true
 
-      - name: Generate checksums
-        run: |
-          cd dist
-          sha256sum * > SHA256SUMS.txt
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME || secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Create or update release
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Publish multi-platform tags
+        shell: bash
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          digest_files=("$RUNNER_TEMP"/digests/*)
+          if [ "${#digest_files[@]}" -ne 2 ]; then
+            echo "::error::Expected image digests for amd64 and arm64."
+            exit 1
+          fi
+
+          image_refs=()
+          for digest_file in "${digest_files[@]}"; do
+            digest="$(basename "$digest_file")"
+            if [[ ! "$digest" =~ ^[a-f0-9]{64}$ ]]; then
+              echo "::error::Invalid image digest artifact: $digest"
+              exit 1
+            fi
+            image_refs+=("$DOCKERHUB_IMAGE@sha256:$digest")
+          done
+
+          docker buildx imagetools create \
+            --tag "$DOCKERHUB_IMAGE:$VERSION" \
+            --tag "$DOCKERHUB_IMAGE:latest" \
+            "${image_refs[@]}"
+
+      - name: Verify published platforms
+        shell: bash
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: |
+          set -euo pipefail
+          manifest="$(docker buildx imagetools inspect "$DOCKERHUB_IMAGE:$VERSION")"
+          printf '%s\n' "$manifest"
+          for platform in linux/amd64 linux/arm64; do
+            if ! printf '%s\n' "$manifest" | grep -Fq "$platform"; then
+              echo "::error::Published image is missing platform $platform."
+              exit 1
+            fi
+          done
+
+  publish:
+    name: Publish GitHub Release
+    if: >-
+      always() &&
+      needs.metadata.outputs.is_release == 'true' &&
+      (
+        needs.build.result == 'success' ||
+        (
+          needs.build.result == 'skipped' &&
+          needs.metadata.outputs.skip_win == 'true' &&
+          needs.metadata.outputs.skip_linux == 'true' &&
+          needs.metadata.outputs.skip_macos == 'true'
+        )
+      ) &&
+      (
+        needs.package-smoke.result == 'success' ||
+        (
+          needs.package-smoke.result == 'skipped' &&
+          needs.metadata.outputs.skip_linux == 'true'
+        )
+      ) &&
+      (
+        needs.docker-publish.result == 'success' ||
+        (
+          needs.docker-publish.result == 'skipped' &&
+          needs.metadata.outputs.skip_dockerhub == 'true'
+        )
+      )
+    needs:
+      - metadata
+      - build
+      - package-smoke
+      - docker-publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve release notes from UPDATE.md
+        id: resolved_notes
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+          RELEASE_NOTES_INPUT: ${{ inputs.release_notes }}
+        run: |
+          $versionKey = $env:VERSION -creplace '^v', ''
+          $fallbackNotes = $env:RELEASE_NOTES_INPUT
+          if ([string]::IsNullOrWhiteSpace($fallbackNotes)) {
+            $fallbackNotes = "Release artifacts for the selected targets."
+          }
+
+          $releaseNotes = $null
+          $updatePath = Join-Path $env:GITHUB_WORKSPACE "UPDATE.md"
+          if (Test-Path -LiteralPath $updatePath) {
+            $lines = [System.IO.File]::ReadAllLines($updatePath, [System.Text.Encoding]::UTF8)
+            $headingPattern = '^##[ \t]+(?<version>v?[0-9A-Za-z][0-9A-Za-z._-]*)[ \t]*$'
+            $sectionStart = -1
+
+            for ($index = 0; $index -lt $lines.Length; $index++) {
+              if ($lines[$index] -cmatch $headingPattern) {
+                $headingVersion = $Matches.version -creplace '^v', ''
+                if ($headingVersion -ceq $versionKey) {
+                  $sectionStart = $index + 1
+                  break
+                }
+              }
+            }
+
+            if ($sectionStart -ge 0) {
+              $sectionLines = [System.Collections.Generic.List[string]]::new()
+              for ($index = $sectionStart; $index -lt $lines.Length; $index++) {
+                if ($lines[$index] -cmatch '^##[ \t]+') {
+                  break
+                }
+                $sectionLines.Add($lines[$index])
+              }
+              $candidateNotes = ($sectionLines -join "`n").Trim()
+              if (-not [string]::IsNullOrWhiteSpace($candidateNotes)) {
+                $releaseNotes = $candidateNotes
+                Write-Host "::notice::Using UPDATE.md notes for $versionKey."
+              }
+            }
+          }
+
+          if ([string]::IsNullOrWhiteSpace($releaseNotes)) {
+            $releaseNotes = $fallbackNotes
+            Write-Host "::notice::No non-empty UPDATE.md section found for $versionKey; using the Release notes input."
+          }
+
+          $delimiter = "RELEASE_NOTES_$([guid]::NewGuid().ToString('N'))"
+          while (($releaseNotes -split "`n") -contains $delimiter) {
+            $delimiter = "RELEASE_NOTES_$([guid]::NewGuid().ToString('N'))"
+          }
+          $output = "body<<$delimiter`n$releaseNotes`n$delimiter`n"
+          [System.IO.File]::AppendAllText(
+            $env:GITHUB_OUTPUT,
+            $output,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: KBEngine-Nex-*
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+
+      - name: Generate checksums
+        shell: sh
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.metadata.outputs.version }}
+          SKIP_DOCKERHUB: ${{ needs.metadata.outputs.skip_dockerhub }}
+          EXPECTED_PACKAGE_COUNT: ${{ needs.metadata.outputs.expected_package_count }}
         run: |
-          if gh release view "$VERSION" >/dev/null 2>&1; then
-            gh release upload "$VERSION" dist/* --clobber
+          set -eu
+          cd dist
+          if [ "$SKIP_DOCKERHUB" = "true" ] && gh release view "$VERSION" >/dev/null 2>&1; then
+            existing_docker_assets="$(gh release view "$VERSION" --json assets --jq '.assets[].name' |
+              grep -E '^KBEngine-Nex-[^/]+-docker-linux-(amd64|arm64)\.tar\.gz$' || true)"
+            if [ -n "$existing_docker_assets" ]; then
+              while IFS= read -r asset; do
+                [ -n "$asset" ] || continue
+                gh release download "$VERSION" --dir . --pattern "$asset"
+              done <<EOF
+          $existing_docker_assets
+          EOF
+            fi
+          fi
+
+          find . -maxdepth 1 -type f \
+            \( -name 'KBEngine-Nex-*.zip' -o -name 'KBEngine-Nex-*.tar.gz' \
+              -o -name 'KBEngine-Nex-*.deb' -o -name 'KBEngine-Nex-*.rpm' \) \
+            ! -name 'KBEngine-Nex-*-docker-linux-*.tar.gz' \
+            -printf '%f\n' | sort > release-archives.txt
+          archive_count="$(wc -l < release-archives.txt | tr -d '[:space:]')"
+          if [ "$archive_count" -ne "$EXPECTED_PACKAGE_COUNT" ]; then
+            echo "[ERROR] Expected $EXPECTED_PACKAGE_COUNT release packages for the selected platforms, found $archive_count." >&2
+            find . -maxdepth 2 -print >&2
+            exit 1
+          fi
+
+          find . -maxdepth 1 -type f -name 'KBEngine-Nex-*-docker-linux-*.tar.gz' \
+            -printf '%f\n' | sort > docker-archives.txt
+          docker_archive_count="$(wc -l < docker-archives.txt | tr -d '[:space:]')"
+          if [ "$SKIP_DOCKERHUB" = "true" ]; then
+            if [ "$docker_archive_count" -ne 0 ] && [ "$docker_archive_count" -ne 2 ]; then
+              echo "[ERROR] Expected either zero or two preserved Docker image archives, found $docker_archive_count." >&2
+              find . -maxdepth 1 -type f -printf '%f\n' | sort >&2
+              exit 1
+            fi
           else
-            gh release create "$VERSION" dist/* \
-              --title "KBEngine-Nex $VERSION" \
-              --notes "Release binaries for Windows and Linux."
+            if [ "$docker_archive_count" -ne 2 ]; then
+              echo "[ERROR] Expected 2 Docker image archives, found $docker_archive_count." >&2
+              find . -maxdepth 1 -type f -printf '%f\n' | sort >&2
+              exit 1
+            fi
+          fi
+
+          cat release-archives.txt docker-archives.txt | sort -u > release-files.txt
+          while IFS= read -r file; do
+            size_bytes="$(stat -c '%s' "$file")"
+            if [ "$size_bytes" -ge 2147483648 ]; then
+              echo "[ERROR] Release asset exceeds GitHub's 2 GiB per-file limit: $file ($size_bytes bytes)." >&2
+              exit 1
+            fi
+          done < release-files.txt
+          xargs sha256sum < release-files.txt > SHA256SUMS.txt
+          rm release-archives.txt docker-archives.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.metadata.outputs.version }}
+          RELEASE_NOTES: ${{ steps.resolved_notes.outputs.body }}
+        run: |
+          set -euo pipefail
+          release_notes="${RELEASE_NOTES:-Release artifacts for the selected targets.}"
+          mapfile -t release_files < dist/release-files.txt
+          if [ "${#release_files[@]}" -eq 0 ]; then
+            echo "::error::No release packages or Docker image archives were produced."
+            exit 1
+          fi
+          release_assets=()
+          for file in "${release_files[@]}"; do
+            release_assets+=("dist/$file")
+          done
+          release_assets+=("dist/SHA256SUMS.txt")
+
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            existing_assets="$(gh release view "$VERSION" --json assets --jq '.assets[].name')"
+            while IFS= read -r asset; do
+              case "$asset" in
+                "KBEngine-Nex-$VERSION-"*.zip | \
+                "KBEngine-Nex-$VERSION-"*.tar.gz | \
+                "KBEngine-Nex-$VERSION-"*.deb | \
+                "KBEngine-Nex-$VERSION-"*.rpm)
+                  if ! grep -Fxq "$asset" dist/release-files.txt; then
+                    gh release delete-asset "$VERSION" "$asset" --yes
+                  fi
+                  ;;
+              esac
+            done <<< "$existing_assets"
+            gh release upload "$VERSION" "${release_assets[@]}" --clobber
+            gh release edit "$VERSION" --notes "$release_notes"
+          else
+            gh release create "$VERSION" \
+              "${release_assets[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "KBEngine Nex $VERSION" \
+              --notes "$release_notes"
           fi
 
   publish-gitcode:
-    name: Publish GitCode Release
-    needs: build
+    name: Synchronize GitCode
+    if: >-
+      always() &&
+      needs.metadata.outputs.sync_gitcode == 'true' &&
+      (
+        needs.build.result == 'success' ||
+        (
+          needs.build.result == 'skipped' &&
+          needs.metadata.outputs.skip_win == 'true' &&
+          needs.metadata.outputs.skip_linux == 'true' &&
+          needs.metadata.outputs.skip_macos == 'true'
+        )
+      ) &&
+      (
+        needs.package-smoke.result == 'success' ||
+        (
+          needs.package-smoke.result == 'skipped' &&
+          needs.metadata.outputs.skip_linux == 'true'
+        )
+      ) &&
+      (
+        needs.metadata.outputs.is_release != 'true' ||
+        needs.publish.result == 'success'
+      )
+    needs:
+      - metadata
+      - build
+      - package-smoke
+      - publish
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     env:
       GITCODE_OWNER: KBEngineLab
       GITCODE_REPO: KBEngine-Nex
       GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+      EXPECTED_PACKAGE_COUNT: ${{ needs.metadata.outputs.expected_package_count }}
 
     steps:
-      - name: Check GitCode token
+      - name: Validate GitCode credentials
+        shell: sh
         run: |
-          if [ -z "${GITCODE_TOKEN}" ]; then
-            echo "GITCODE_TOKEN not configured, skipping GitCode publish"
-            exit 0
-          fi
-
-      - name: Resolve release version
-        id: version
-        run: |
-          if [ -n "${{ github.event.inputs.tag_name }}" ]; then
-            VERSION="${{ github.event.inputs.tag_name }}"
-          else
-            VERSION="${GITHUB_REF_NAME}"
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Push tag to GitCode
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -e
-          git remote add gitcode "https://oauth2:${GITCODE_TOKEN}@gitcode.com/${GITCODE_OWNER}/${GITCODE_REPO}.git"
-          git config user.name  "GitHub Actions"
-          git config user.email "actions@github.com"
-
-          # Create tag locally if needed (workflow_dispatch doesn't have it yet)
-          if ! git rev-parse "refs/tags/${VERSION}" >/dev/null 2>&1; then
-            git tag "${VERSION}" -m "Release ${VERSION}"
-          fi
-
-          # Mirror all refs to gitcode
-          git push gitcode --all --force
-          git push gitcode --tags --force
-
-      - name: Create release on GitCode
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -e
-          RESP=$(curl -sS -w "\n%{http_code}" -X POST \
-            "https://api.gitcode.com/api/v5/repos/${GITCODE_OWNER}/${GITCODE_REPO}/releases?access_token=${GITCODE_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d "{\"tag_name\":\"${VERSION}\",\"name\":\"KBEngine-Nex ${VERSION}\",\"body\":\"Release binaries for Windows and Linux.\",\"release_status\":\"latest\"}")
-
-          HTTP_CODE=$(echo "$RESP" | tail -1)
-          BODY=$(echo "$RESP" | sed '$d')
-
-          echo "Create release: HTTP $HTTP_CODE"
-          if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "201" ]; then
-            echo "Release created"
-          elif [ "$HTTP_CODE" = "409" ]; then
-            echo "Release already exists, continuing"
-          else
-            echo "Failed: $BODY"
+          set -eu
+          if [ -z "$GITCODE_TOKEN" ]; then
+            echo "::error::Repository secret GITCODE_TOKEN is required to publish this release to GitCode."
             exit 1
           fi
 
+      - name: Checkout released source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
+      - name: Synchronize branches and tags to GitCode
+        shell: bash
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+          IS_RELEASE: ${{ needs.metadata.outputs.is_release }}
+        run: |
+          set -euo pipefail
+
+          git fetch --force --prune origin \
+            '+refs/heads/*:refs/remotes/origin/*' \
+            '+refs/tags/*:refs/tags/*'
+
+          if [ "$IS_RELEASE" = "true" ]; then
+            release_commit="$(git rev-parse HEAD)"
+            if ! git rev-parse --verify "refs/tags/$VERSION^{commit}" >/dev/null 2>&1; then
+              git tag --annotate "$VERSION" "$release_commit" --message "Release $VERSION"
+            fi
+
+            tag_commit="$(git rev-parse "refs/tags/$VERSION^{commit}")"
+            if [ "$tag_commit" != "$release_commit" ]; then
+              echo "::error::Release tag $VERSION points to $tag_commit instead of $release_commit."
+              exit 1
+            fi
+          fi
+
+          git remote add gitcode \
+            "https://oauth2:${GITCODE_TOKEN}@gitcode.com/${GITCODE_OWNER}/${GITCODE_REPO}.git"
+
+          mapfile -t branch_refspecs < <(
+            git for-each-ref \
+              --format='+%(refname):refs/heads/%(refname:lstrip=3)' \
+              refs/remotes/origin \
+              | grep -v '^+refs/remotes/origin/HEAD:'
+          )
+          if [ "${#branch_refspecs[@]}" -eq 0 ]; then
+            echo "::error::No GitHub branches were fetched for GitCode synchronization."
+            exit 1
+          fi
+
+          git push gitcode "${branch_refspecs[@]}"
+          if [ "$IS_RELEASE" = "true" ]; then
+            git push gitcode '+refs/tags/*:refs/tags/*'
+          else
+            echo "Release creation is disabled; synchronized branches without pushing tags."
+          fi
+
+      - name: Download published GitHub Release
+        if: needs.metadata.outputs.is_release == 'true'
+        shell: sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.metadata.outputs.version }}
+          SKIP_DOCKERHUB: ${{ needs.metadata.outputs.skip_dockerhub }}
+        run: |
+          set -eu
+          mkdir -p dist
+          gh release download "$VERSION" --dir dist --pattern 'SHA256SUMS.txt'
+          while read -r checksum asset; do
+            [ -n "$asset" ] || continue
+            gh release download "$VERSION" --dir dist --pattern "$asset"
+          done < dist/SHA256SUMS.txt
+          gh release view "$VERSION" --json name,body > github-release.json
+
+          archive_count="$(find dist -maxdepth 1 -type f \
+            \( -name 'KBEngine-Nex-*.zip' -o -name 'KBEngine-Nex-*.tar.gz' \
+              -o -name 'KBEngine-Nex-*.deb' -o -name 'KBEngine-Nex-*.rpm' \) \
+            ! -name 'KBEngine-Nex-*-docker-linux-*.tar.gz' \
+            -printf '.' | wc -c | tr -d '[:space:]')"
+          docker_archive_count="$(find dist -maxdepth 1 -type f \
+            -name 'KBEngine-Nex-*-docker-linux-*.tar.gz' \
+            -printf '.' | wc -c | tr -d '[:space:]')"
+          if [ "$SKIP_DOCKERHUB" = "true" ]; then
+            if [ "$docker_archive_count" -ne 0 ] && [ "$docker_archive_count" -ne 2 ]; then
+              echo "::error::Expected zero or two preserved Docker image archives from the GitHub Release."
+              find dist -maxdepth 1 -type f -printf '%f\n' | sort
+              exit 1
+            fi
+          else
+            if [ "$docker_archive_count" -ne 2 ]; then
+              echo "::error::Expected two Docker image archives from the GitHub Release."
+              find dist -maxdepth 1 -type f -printf '%f\n' | sort
+              exit 1
+            fi
+          fi
+          if [ "$archive_count" -ne "$EXPECTED_PACKAGE_COUNT" ] || [ ! -f dist/SHA256SUMS.txt ]; then
+            echo "::error::Expected $EXPECTED_PACKAGE_COUNT release packages and SHA256SUMS.txt from the GitHub Release."
+            find dist -maxdepth 1 -type f -printf '%f\n' | sort
+            exit 1
+          fi
+
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+
+      - name: Create GitCode Release
+        if: needs.metadata.outputs.is_release == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          release_payload="$(jq \
+            --arg version "$VERSION" \
+            '{
+              tag_name: $version,
+              name: (.name // ("KBEngine Nex " + $version)),
+              body: (.body // ""),
+              release_status: "latest"
+            }' github-release.json)"
+          response_file="$(mktemp)"
+          http_code="$(curl --silent --show-error \
+            --output "$response_file" \
+            --write-out '%{http_code}' \
+            --request POST \
+            --header 'Content-Type: application/json' \
+            --data "$release_payload" \
+            "https://api.gitcode.com/api/v5/repos/${GITCODE_OWNER}/${GITCODE_REPO}/releases?access_token=${GITCODE_TOKEN}")"
+
+          case "$http_code" in
+            200|201)
+              echo "Created GitCode Release $VERSION."
+              ;;
+            409)
+              echo "GitCode Release $VERSION already exists; updating its notes and refreshing attachments."
+              update_payload="$(jq \
+                --arg version "$VERSION" \
+                --arg body "$(jq -r '.body // ""' github-release.json)" \
+                '{
+                  name: (.name // ("KBEngine Nex " + $version)),
+                  body: $body,
+                  release_status: "latest"
+                }' github-release.json)"
+              update_file="$(mktemp)"
+              update_http_code="$(curl --silent --show-error \
+                --output "$update_file" \
+                --write-out '%{http_code}' \
+                --request PATCH \
+                --header 'Content-Type: application/json' \
+                --data "$update_payload" \
+                "https://api.gitcode.com/api/v5/repos/${GITCODE_OWNER}/${GITCODE_REPO}/releases/${VERSION}?access_token=${GITCODE_TOKEN}")"
+              if [ "$update_http_code" != "200" ]; then
+                echo "::error::Updating GitCode Release $VERSION failed with HTTP $update_http_code."
+                cat "$update_file"
+                exit 1
+              fi
+              rm -f "$update_file"
+              ;;
+            *)
+              echo "::error::Creating GitCode Release $VERSION failed with HTTP $http_code."
+              cat "$response_file"
+              exit 1
+              ;;
+          esac
+          rm -f "$response_file"
+
+      - name: Upload GitCode Release attachments
+        if: needs.metadata.outputs.is_release == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          api_base="https://api.gitcode.com/api/v5/repos/${GITCODE_OWNER}/${GITCODE_REPO}"
+          release_file="$(mktemp)"
+          release_http_code="$(curl --silent --show-error \
+            --output "$release_file" \
+            --write-out '%{http_code}' \
+            --get \
+            --data-urlencode "access_token=$GITCODE_TOKEN" \
+            "$api_base/releases/tags/$VERSION")"
+          if [ "$release_http_code" != "200" ]; then
+            echo "::error::Reading GitCode Release $VERSION failed with HTTP $release_http_code."
+            cat "$release_file"
+            exit 1
+          fi
+
+          mapfile -d '' release_files < <(find dist -maxdepth 1 -type f -print0 | sort -z)
+          docker_archive_count="$(find dist -maxdepth 1 -type f \
+            -name 'KBEngine-Nex-*-docker-linux-*.tar.gz' \
+            -printf '.' | wc -c | tr -d '[:space:]')"
+          if [ "$docker_archive_count" -ne 0 ] && [ "$docker_archive_count" -ne 2 ]; then
+            echo "::error::Expected zero or two Docker image archives in the GitCode Release."
+            exit 1
+          fi
+          expected_attachment_count=$((EXPECTED_PACKAGE_COUNT + 1 + docker_archive_count))
+          if [ "${#release_files[@]}" -ne "$expected_attachment_count" ]; then
+            echo "::error::Expected exactly $expected_attachment_count GitCode Release attachments."
+            exit 1
+          fi
+
+          for file in "${release_files[@]}"; do
+            file_name="$(basename "$file")"
+            echo "::group::Publishing $file_name"
+
+            mapfile -t existing_asset_ids < <(
+              jq -r --arg file_name "$file_name" \
+                '.assets[]? | select(.type == "attach" and .name == $file_name) | .id' \
+                "$release_file"
+            )
+            for asset_id in "${existing_asset_ids[@]}"; do
+              delete_response="$(mktemp)"
+              delete_http_code="$(curl --silent --show-error \
+                --output "$delete_response" \
+                --write-out '%{http_code}' \
+                --request DELETE \
+                --get \
+                --data-urlencode "access_token=$GITCODE_TOKEN" \
+                "$api_base/releases/$VERSION/attach_files/$asset_id")"
+              case "$delete_http_code" in
+                200|204) ;;
+                *)
+                  echo "::error::Deleting existing attachment $file_name failed with HTTP $delete_http_code."
+                  cat "$delete_response"
+                  exit 1
+                  ;;
+              esac
+              rm -f "$delete_response"
+            done
+
+            upload_info_file="$(mktemp)"
+            upload_info_http_code="$(curl --silent --show-error \
+              --output "$upload_info_file" \
+              --write-out '%{http_code}' \
+              --get \
+              --data-urlencode "access_token=$GITCODE_TOKEN" \
+              --data-urlencode "file_name=$file_name" \
+              "$api_base/releases/$VERSION/upload_url")"
+            if [ "$upload_info_http_code" != "200" ]; then
+              echo "::error::Getting an upload URL for $file_name failed with HTTP $upload_info_http_code."
+              cat "$upload_info_file"
+              exit 1
+            fi
+
+            upload_url="$(jq -er '.url | select(type == "string" and length > 0)' "$upload_info_file")"
+            upload_args=(
+              --silent
+              --show-error
+              --retry 3
+              --retry-delay 5
+              --retry-all-errors
+              --connect-timeout 30
+              --request PUT
+              --data-binary "@$file"
+            )
+            while IFS= read -r header; do
+              upload_args+=(--header "$header")
+            done < <(
+              jq -r '.headers // {} | to_entries[] | "\(.key): \(.value)"' "$upload_info_file"
+            )
+
+            upload_response="$(mktemp)"
+            upload_http_code="$(curl "${upload_args[@]}" \
+              --output "$upload_response" \
+              --write-out '%{http_code}' \
+              "$upload_url")"
+            case "$upload_http_code" in
+              200|201|204)
+                echo "Uploaded $file_name."
+                ;;
+              *)
+                echo "::error::Uploading $file_name failed with HTTP $upload_http_code."
+                cat "$upload_response"
+                exit 1
+                ;;
+            esac
+
+            rm -f "$upload_info_file" "$upload_response"
+            echo "::endgroup::"
+          done
+
+          rm -f "$release_file"

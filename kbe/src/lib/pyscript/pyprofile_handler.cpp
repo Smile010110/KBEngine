@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "pyprofile_handler.h"
@@ -74,12 +92,17 @@ void PyProfileHandler::sendStream(MemoryStream* s)
 
 //-------------------------------------------------------------------------------------
 PyTickProfileHandler::PyTickProfileHandler(Network::NetworkInterface & networkInterface, uint32 timinglen,
-	std::string name, const Network::Address& addr) :
-	ProfileHandler(networkInterface, timinglen, name, addr)
+std::string name, const Network::Address& addr) :
+	ProfileHandler(networkInterface, timinglen, name, addr),
+	stopped_(false),
+	nextProcessStamp_(timestamp()),
+	processIntervalStamps_(std::max<uint64>(
+		stampsPerSecond() / std::max<uint64>(1, static_cast<uint64>(g_kbeSrvConfig.gameUpdateHertz())),
+		uint64(1)))
 {
 	DEBUG_MSG(fmt::format("PyTickProfileHandler::PyTickProfileHandler(), name = {}, timinglen = {}\n", name_, timinglen));
 	networkInterface_.dispatcher().addTask(this);
-	script::PyProfile::start(name_);
+	script::PyProfile::start(name_, false);
 }
 
 //-------------------------------------------------------------------------------------
@@ -93,19 +116,40 @@ PyTickProfileHandler::~PyTickProfileHandler()
 //-------------------------------------------------------------------------------------
 void PyTickProfileHandler::timeout()
 {
-	script::PyProfile::stop(name_);
+	if(stopped_)
+		return;
+
+	stopped_ = true;
+	script::PyProfile::stop(name_, false);
 }
 
 //-------------------------------------------------------------------------------------
 bool PyTickProfileHandler::process()
 {
+	if(stopped_)
+		return false;
+
+	uint64 now = timestamp();
+	if (now < nextProcessStamp_)
+	{
+		return true;
+	}
+	nextProcessStamp_ = now + processIntervalStamps_;
+
 	MemoryStream s;
-	script::PyProfile::stop(name_);
-	script::PyProfile::addToStream(name_, &s);
+	script::PyProfile::stop(name_, false);
+	size_t payloadSize = script::PyProfile::addToStream(name_, &s);
 	script::PyProfile::remove(name_);
-	script::PyProfile::start(name_);
+	script::PyProfile::start(name_, false);
+
+	if (payloadSize == 0)
+	{
+		WARNING_MSG(fmt::format("PyTickProfileHandler::process: empty profile payload for {}.\n", name_));
+		return !stopped_;
+	}
+
 	sendStream(&s);
-	return true;
+	return !stopped_;
 }
 
 //-------------------------------------------------------------------------------------
@@ -116,6 +160,8 @@ void PyTickProfileHandler::sendStream(MemoryStream* s)
 	{
 		WARNING_MSG(fmt::format("PyTickProfileHandler::sendStream: not found {} addr({})\n",
 			name_, addr_.c_str()));
+		// Do not remove this task synchronously while Tasks::process() is iterating it.
+		// 不能在 Tasks::process() 迭代当前任务期间同步移除自身，否则会使外层迭代器失效。
 		timeout();
 		return;
 	}

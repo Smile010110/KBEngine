@@ -1,20 +1,35 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "scriptdef_module.h"
 #include "entitydef.h"
-#include "py_entitydef.h"
 #include "datatypes.h"
 #include "common.h"
 #include "common/smartpointer.h"
 #include "entitydef/entity_call.h"
 #include "resmgr/resmgr.h"
-#include "resmgr/plugins/plugin_manager.h"
 #include "pyscript/script.h"
 #include "server/serverconfig.h"
 #include "client_lib/config.h"
 #include "network/bundle.h"
-#include <algorithm>
 
 #ifndef CODE_INLINE
 #include "scriptdef_module.inl"
@@ -22,89 +37,6 @@
 
 
 namespace KBEngine{
-
-namespace
-{
-
-std::string normalizePluginPath(std::string path)
-{
-	std::replace(path.begin(), path.end(), '\\', '/');
-	return path;
-}
-
-bool pluginFileExists(const std::string& path)
-{
-	return access(path.c_str(), 0) == 0;
-}
-
-std::string componentPluginFolder(COMPONENT_TYPE componentType)
-{
-	if (componentType == BASEAPP_TYPE)
-		return "base";
-	if (componentType == CELLAPP_TYPE)
-		return "cell";
-	if (componentType == CLIENT_TYPE)
-		return "client";
-	if (componentType == BOTS_TYPE)
-		return "bots";
-	return "";
-}
-
-const PluginEntityDescriptor* findPluginEntityInLoadedPlugins(const std::string& entityName, const PluginDescriptor** plugin)
-{
-	const std::vector<PluginDescriptor>& plugins = PluginManager::instance().plugins();
-	for (std::vector<PluginDescriptor>::const_iterator iter = plugins.begin(); iter != plugins.end(); ++iter)
-	{
-		for (std::vector<PluginEntityDescriptor>::const_iterator entityIter = iter->entities.begin(); entityIter != iter->entities.end(); ++entityIter)
-		{
-			if (entityIter->name == entityName)
-			{
-				if (plugin)
-					*plugin = &(*iter);
-				return &(*entityIter);
-			}
-		}
-	}
-
-	return NULL;
-}
-
-bool hasPluginComponentScript(const std::string& entityName, COMPONENT_TYPE componentType)
-{
-	const PluginDescriptor* plugin = NULL;
-	if (!findPluginEntityInLoadedPlugins(entityName, &plugin))
-		return false;
-
-	std::string folder = componentPluginFolder(componentType);
-	if (folder.empty())
-		return false;
-
-	std::string file = normalizePluginPath(plugin->rootPath + "/" + folder + "/" + entityName + ".py");
-	return pluginFileExists(file) || pluginFileExists(file + "c");
-}
-
-bool hasPluginEntityComponentScript(const std::string& componentName, COMPONENT_TYPE componentType)
-{
-	std::string folder = componentPluginFolder(componentType);
-	if (folder.empty())
-		return false;
-
-	const std::vector<PluginDescriptor>& plugins = PluginManager::instance().plugins();
-	for (std::vector<PluginDescriptor>::const_iterator iter = plugins.begin(); iter != plugins.end(); ++iter)
-	{
-		std::string file = normalizePluginPath(iter->rootPath + "/" + folder + "/components/" + componentName + ".py");
-		if (pluginFileExists(file) || pluginFileExists(file + "c"))
-		{
-			INFO_MSG(fmt::format("ScriptDefModule::autoMatchCompOwn: component [{}] uses plugin [{}] script [{}].\n",
-				componentName, iter->name, file));
-			return true;
-		}
-	}
-
-	return false;
-}
-
-}
 
 //-------------------------------------------------------------------------------------
 ScriptDefModule::ScriptDefModule(std::string name, ENTITY_SCRIPT_UID utype):
@@ -134,14 +66,12 @@ hasClient_(false),
 pVolatileinfo_(new VolatileInfo()),
 name_(name),
 defSourceFile_(),
-usePropertyDescrAlias_(false),
-useMethodDescrAlias_(false),
-useComponentDescrAlias_(false),
 componentDescr_uidmap_(),
 componentDescr_(),
-componentPropertyDescr_(),
-persistent_(true),
-isComponentModule_(false)
+componentDescrVec_(),
+isComponentModule_(false),
+usePropertyDescrAlias_(false),
+useMethodDescrAlias_(false)
 {
 	EntityDef::md5().append((void*)name.c_str(), (int)name.size());
 }
@@ -150,6 +80,34 @@ isComponentModule_(false)
 ScriptDefModule::~ScriptDefModule()
 {
 	finalise();
+}
+
+//-------------------------------------------------------------------------------------
+void ScriptDefModule::addTempProperty(const char* name)
+{
+	tempProperties_.emplace(name);
+}
+
+//-------------------------------------------------------------------------------------
+bool ScriptDefModule::isTempProperty(std::string_view name) const
+{
+	return tempProperties_.find(name) != tempProperties_.end();
+}
+
+//-------------------------------------------------------------------------------------
+bool ScriptDefModule::markUndeclaredPropertyWarning(std::string_view name)
+{
+	// 脚本可动态生成属性名，限制每个类型的日志条数与去重集合的大小。
+	constexpr size_t MAX_WARNED_PROPERTIES = 64;
+	if (warnedUndeclaredProperties_.size() >= MAX_WARNED_PROPERTIES)
+		return false;
+
+	const auto next = warnedUndeclaredProperties_.lower_bound(name);
+	if (next != warnedUndeclaredProperties_.end() && *next == name)
+		return false;
+
+	warnedUndeclaredProperties_.emplace_hint(next, name);
+	return true;
 }
 
 //-------------------------------------------------------------------------------------
@@ -201,8 +159,7 @@ void ScriptDefModule::onLoaded(void)
 	if(EntityDef::entitydefAliasID())
 	{
 		int aliasID = ENTITY_BASE_PROPERTY_ALIASID_MAX;
-
-		PROPERTYDESCRIPTION_MAP::iterator iter1 = clientPropertyDescr_.begin();
+		 PROPERTYDESCRIPTION_MAP::iterator iter1 = clientPropertyDescr_.begin();
 		for(; iter1 != clientPropertyDescr_.end(); ++iter1)
 		{
 			if(iter1->second->hasClient())
@@ -230,8 +187,7 @@ void ScriptDefModule::onLoaded(void)
 			usePropertyDescrAlias_ = true;
 		}
 
-		// 不能为0，0表示不可用，至少是1
-		aliasID = 1;
+		aliasID = 0;
 
 		METHODDESCRIPTION_MAP::iterator iter2 = methodClientDescr_.begin();
 		for(; iter2 != methodClientDescr_.end(); ++iter2)
@@ -252,25 +208,6 @@ void ScriptDefModule::onLoaded(void)
 		else
 		{
 			useMethodDescrAlias_ = true;
-		}
-
-		// 组件是否使用aliasID
-		if (componentDescr_.size() <= 255)
-		{
-			useComponentDescrAlias_ = true;
-
-			COMPONENTDESCRIPTION_MAP::iterator iter3 = componentDescr_.begin();
-			for (; iter3 != componentDescr_.end(); ++iter3)
-			{
-				componentDescrVec_.push_back(iter3->second);
-			}
-		}
-
-		COMPONENTDESCRIPTION_MAP::iterator comp_iter =	componentDescr_.begin();
-		for (; comp_iter != componentDescr_.end(); ++comp_iter)
-		{
-			// 组件内的属性和方法计算aliasID
-			comp_iter->second->onLoaded();
 		}
 	}
 
@@ -387,35 +324,35 @@ PyObject* ScriptDefModule::getInitDict(void)
 //-------------------------------------------------------------------------------------
 void ScriptDefModule::autoMatchCompOwn()
 {
+	const std::string scriptsPrefix = Resmgr::getSingleton().isKBEngineNexAssets() ? "" : "scripts/";
+
 	if (isComponentModule())
 	{
-		
-		// std::string fmodule = "scripts/base/components/" + name_ + ".py";
-		std::string fmodule = (Resmgr::getSingleton().isKBEngineNexAssets() ? "" : "scripts/") + ("base/components/" + name_ + ".py");
+		// 组件脚本位于各运行时目录的 components 子目录中，不能复用实体模块的直接路径规则。
+		// Component scripts live below each runtime folder's components directory, so they need a dedicated path rule.
+		std::string fmodule = scriptsPrefix + "base/components/" + name_ + ".py";
 		std::string fmodule_pyc = fmodule + "c";
-		if (hasPluginEntityComponentScript(name_, BASEAPP_TYPE) ||
-			Resmgr::getSingleton().matchRes(fmodule) != fmodule ||
+		if (Resmgr::getSingleton().matchRes(fmodule) != fmodule ||
 			Resmgr::getSingleton().matchRes(fmodule_pyc) != fmodule_pyc)
 		{
 			setBase(true);
 		}
 
-		// fmodule = "scripts/cell/components/" + name_ + ".py";
-		fmodule = (Resmgr::getSingleton().isKBEngineNexAssets() ? "" : "scripts/") + ("cell/components/" + name_ + ".py");
+		fmodule = scriptsPrefix + "cell/components/" + name_ + ".py";
 		fmodule_pyc = fmodule + "c";
-		if (hasPluginEntityComponentScript(name_, CELLAPP_TYPE) ||
-			Resmgr::getSingleton().matchRes(fmodule) != fmodule ||
+		if (Resmgr::getSingleton().matchRes(fmodule) != fmodule ||
 			Resmgr::getSingleton().matchRes(fmodule_pyc) != fmodule_pyc)
 		{
 			setCell(true);
 		}
 
-		if (!hasClient())
+		// 服务器暴露的方法需要客户端模块，即使组件没有单独的 client 脚本也必须生成客户端描述。
+		// Exposed server methods require a client module, even when the component has no separate client script.
+		if (!hasClient() &&
+			((hasBase() && !getBaseExposedMethodDescriptions().empty()) ||
+			 (hasCell() && !getCellExposedMethodDescriptions().empty())))
 		{
-			// 如果是组件， 并且服务器上没有脚本或者exposed方法不需要产生代码
-			if ((hasBase() && getBaseExposedMethodDescriptions().size() > 0) ||
-				(hasCell() && getCellExposedMethodDescriptions().size() > 0))
-				setClient(true);
+			setClient(true);
 		}
 
 		return;
@@ -429,106 +366,68 @@ void ScriptDefModule::autoMatchCompOwn()
 			entities.xml， <Spaces hasCell="true" hasClient="false", hasBase="true"></Spaces>
 	*/
 
+	std::string entitiesFile = Resmgr::getSingleton().getPyUserScriptsPath() + "entities.xml";
+
+	// 打开这个entities.xml文件
+	SmartPointer<XML> xml(new XML());
+	if(!xml->openSection(entitiesFile.c_str()) || !xml->isGood())
+		return;
+	
+	// 获得entities.xml根节点, 如果没有定义一个entity那么直接返回true
+	TiXmlNode* node = xml->getRootNode();
+	if(node == NULL)
+		return;
+
 	int assertionHasClient = -1;
 	int assertionHasBase = -1;
 	int assertionHasCell = -1;
 
-	// 插件实体不在 entities.xml 中声明 hasBase/hasCell/hasClient，
-	// 因此这里从 manifest 读取组件断言，并像 entities.xml 属性一样写入 MD5。
-	const PluginEntityDescriptor* pluginEntityInfo = findPluginEntityInLoadedPlugins(name_, NULL);
-	if (pluginEntityInfo)
+	// 开始遍历所有的entity节点
+	XML_FOR_BEGIN(node)
 	{
-		assertionHasBase = pluginEntityInfo->hasBase ? 1 : 0;
-		assertionHasCell = pluginEntityInfo->hasCell ? 1 : 0;
-		assertionHasClient = pluginEntityInfo->hasClient ? 1 : 0;
-
-		EntityDef::md5().append((void*)&assertionHasClient, sizeof(int));
-		EntityDef::md5().append((void*)&assertionHasCell, sizeof(int));
-		EntityDef::md5().append((void*)&assertionHasBase, sizeof(int));
-	}
-
-	std::string entitiesFile = Resmgr::getSingleton().getPyUserScriptsPath() + "entities.xml";
-
-	// 打开这个entities.xml文件
-	// 允许纯脚本定义，则可能没有这个文件
-	if (access(entitiesFile.c_str(), 0) == 0)
-	{
-		SmartPointer<XML> xml(new XML());
-		if (!xml->openSection(entitiesFile.c_str()) || !xml->isGood())
-			return;
-
-		// 获得entities.xml根节点, 如果没有定义一个entity那么直接返回true
-		TiXmlNode* node = xml->getRootNode();
-		if (node == NULL)
-			return;
-
-		// 开始遍历所有的entity节点
-		XML_FOR_BEGIN(node)
+		std::string moduleName = xml.get()->getKey(node);
+		if(name_ == moduleName)
 		{
-			std::string moduleName = xml.get()->getKey(node);
-			if (name_ == moduleName)
+			const char* val = node->ToElement()->Attribute("hasClient");
+			if(val)
 			{
-				const char* val = node->ToElement()->Attribute("hasClient");
-				if (val)
-				{
-					if (kbe_strnicmp(val, "true", strlen(val)) == 0)
-						assertionHasClient = 1;
-					else
-						assertionHasClient = 0;
-				}
-
-				EntityDef::md5().append((void*)&assertionHasClient, sizeof(int));
-
-				val = node->ToElement()->Attribute("hasCell");
-				if (val)
-				{
-					if (kbe_strnicmp(val, "true", strlen(val)) == 0)
-						assertionHasCell = 1;
-					else
-						assertionHasCell = 0;
-				}
-
-				EntityDef::md5().append((void*)&assertionHasCell, sizeof(int));
-
-				val = node->ToElement()->Attribute("hasBase");
-				if (val)
-				{
-					if (kbe_strnicmp(val, "true", strlen(val)) == 0)
-						assertionHasBase = 1;
-					else
-						assertionHasBase = 0;
-				}
-
-				EntityDef::md5().append((void*)&assertionHasBase, sizeof(int));
-				break;
+				if(kbe_strnicmp(val, "true", strlen(val)) == 0)
+					assertionHasClient = 1;
+				else
+					assertionHasClient = 0;
 			}
+
+			EntityDef::md5().append((void*)&assertionHasClient, sizeof(int));
+
+			val = node->ToElement()->Attribute("hasCell");
+			if(val)
+			{
+				if(kbe_strnicmp(val, "true", strlen(val)) == 0)
+					assertionHasCell = 1;
+				else
+					assertionHasCell = 0;
+			}
+
+			EntityDef::md5().append((void*)&assertionHasCell, sizeof(int));
+
+			val = node->ToElement()->Attribute("hasBase");
+			if(val)
+			{
+				if(kbe_strnicmp(val, "true", strlen(val)) == 0)
+					assertionHasBase = 1;
+				else
+					assertionHasBase = 0;
+			}
+
+			EntityDef::md5().append((void*)&assertionHasBase, sizeof(int));
+			break;
 		}
-		XML_FOR_END(node);
 	}
+	XML_FOR_END(node);
 
-	// 检查PyEntityDef
-	script::entitydef::DefContext* pDefContext = script::entitydef::DefContext::findDefContext(name_);
-	if (pDefContext)
-	{
-		if (pDefContext->hasClient)
-			assertionHasClient = 1;
-		else
-			assertionHasClient = 0;
-
-		EntityDef::md5().append((void*)&assertionHasClient, sizeof(int));
-	}
-
-	// 原逻辑只检查根目录 client/base/cell/<Entity>.py。
-	// 插件实体脚本保持在 plugins/<Plugin>/<component>/<Entity>.py，所以额外检查插件目录。
-	bool pluginHasClientScript = pluginEntityInfo && hasPluginComponentScript(name_, CLIENT_TYPE);
-	bool pluginHasBaseScript = pluginEntityInfo && hasPluginComponentScript(name_, BASEAPP_TYPE);
-	bool pluginHasCellScript = pluginEntityInfo && hasPluginComponentScript(name_, CELLAPP_TYPE);
-
-	std::string fmodule = (Resmgr::getSingleton().isKBEngineNexAssets() ? "" : "scripts/") + ("client/" + name_ + ".py");
-	// std::string fmodule = "scripts/client/" + name_ + ".py";
+	std::string fmodule = scriptsPrefix + "client/" + name_ + ".py";
 	std::string fmodule_pyc = fmodule + "c";
-	if(pluginHasClientScript ||
-		Resmgr::getSingleton().matchRes(fmodule) != fmodule ||
+	if(Resmgr::getSingleton().matchRes(fmodule) != fmodule ||
 		Resmgr::getSingleton().matchRes(fmodule_pyc) != fmodule_pyc)
 	{
 		if (assertionHasClient < 0)
@@ -569,11 +468,9 @@ void ScriptDefModule::autoMatchCompOwn()
 		return;
 	}
 
-	fmodule = (Resmgr::getSingleton().isKBEngineNexAssets() ? "" : "scripts/") + ("base/" + name_ + ".py");
-	// fmodule = "scripts/base/" + name_ + ".py";
+	fmodule = scriptsPrefix + "base/" + name_ + ".py";
 	fmodule_pyc = fmodule + "c";
-	if(pluginHasBaseScript ||
-		Resmgr::getSingleton().matchRes(fmodule) != fmodule ||
+	if(Resmgr::getSingleton().matchRes(fmodule) != fmodule ||
 		Resmgr::getSingleton().matchRes(fmodule_pyc) != fmodule_pyc)
 	{
 		if (assertionHasBase < 0)
@@ -607,11 +504,9 @@ void ScriptDefModule::autoMatchCompOwn()
 		}
 	}
 
-	fmodule = (Resmgr::getSingleton().isKBEngineNexAssets() ? "" : "scripts/") + ("cell/" + name_ + ".py");
-	// fmodule = "scripts/cell/" + name_ + ".py";
+	fmodule = scriptsPrefix + "cell/" + name_ + ".py";
 	fmodule_pyc = fmodule + "c";
-	if(pluginHasCellScript ||
-		Resmgr::getSingleton().matchRes(fmodule) != fmodule ||
+	if(Resmgr::getSingleton().matchRes(fmodule) != fmodule ||
 		Resmgr::getSingleton().matchRes(fmodule_pyc) != fmodule_pyc)
 	{
 		if (assertionHasCell < 0)
@@ -649,9 +544,9 @@ void ScriptDefModule::autoMatchCompOwn()
 //-------------------------------------------------------------------------------------
 bool ScriptDefModule::addPropertyDescription(const char* attrName, 
 										  PropertyDescription* propertyDescription, 
-										  COMPONENT_TYPE componentType, bool ignoreConflict)
+										  COMPONENT_TYPE componentType)
 {
-	if(!ignoreConflict && hasMethodName(attrName))
+	if(hasMethodName(attrName))
 	{
 		ERROR_MSG(fmt::format("ScriptDefModule::addPropertyDescription: There is a method[{}] name conflict! componentType={}.\n",
 			attrName, static_cast<int>(componentType)));
@@ -659,17 +554,6 @@ bool ScriptDefModule::addPropertyDescription(const char* attrName,
 		return false;
 	}
 	
-	if (!ignoreConflict && hasComponentName(attrName))
-	{
-		ERROR_MSG(fmt::format("ScriptDefModule::addPropertyDescription: There is a component[{}] name conflict!\n",
-			attrName));
-
-		return false;
-	}
-
-	bool isEntityComponent = propertyDescription->getDataType() && 
-		std::string("ENTITY_COMPONENT") == propertyDescription->getDataType()->getName();
-
 	PropertyDescription* f_propertyDescription = NULL;
 	PROPERTYDESCRIPTION_MAP*  propertyDescr;
 	PROPERTYDESCRIPTION_UIDMAP*  propertyDescr_uidmap;
@@ -714,8 +598,6 @@ bool ScriptDefModule::addPropertyDescription(const char* attrName,
 	(*propertyDescr_uidmap)[propertyDescription->getUType()] = propertyDescription;
 	propertyDescription->incRef();
 
-	if(isEntityComponent)
-		componentPropertyDescr_[attrName] = propertyDescription;
 
 	// 判断是否是存储属性， 是就存储到persistentPropertyDescr_
 	if(propertyDescription->isPersistent())
@@ -982,14 +864,6 @@ bool ScriptDefModule::addCellMethodDescription(const char* attrName,
 		return false;
 	}
 	
-	if (hasComponentName(attrName))
-	{
-		ERROR_MSG(fmt::format("ScriptDefModule::addCellMethodDescription: There is a component[{}] name conflict!\n",
-			attrName));
-
-		return false;
-	}
-
 	MethodDescription* f_methodDescription = findCellMethodDescription(attrName);
 	if(f_methodDescription)
 	{
@@ -1016,7 +890,6 @@ MethodDescription* ScriptDefModule::findBaseMethodDescription(const char* attrNa
 		//ERROR_MSG("ScriptDefModule::findBaseMethodDescription: [%s] not found!\n", attrName);
 		return NULL;
 	}
-
 	return iter->second;
 }
 
@@ -1029,7 +902,6 @@ MethodDescription* ScriptDefModule::findBaseMethodDescription(ENTITY_METHOD_UID 
 		//ERROR_MSG("ScriptDefModule::findBaseMethodDescription: [%ld] not found!\n", utype);
 		return NULL;
 	}
-
 	return iter->second;
 }
 
@@ -1045,14 +917,6 @@ bool ScriptDefModule::addBaseMethodDescription(const char* attrName,
 		return false;
 	}
 	
-	if (hasComponentName(attrName))
-	{
-		ERROR_MSG(fmt::format("ScriptDefModule::addBaseMethodDescription: There is a component[{}] name conflict!\n",
-			attrName));
-
-		return false;
-	}
-
 	MethodDescription* f_methodDescription = findBaseMethodDescription(attrName);
 	if(f_methodDescription)
 	{
@@ -1081,7 +945,6 @@ MethodDescription* ScriptDefModule::findClientMethodDescription(const char* attr
 		//ERROR_MSG("ScriptDefModule::findClientMethodDescription: [%s] not found!\n", attrName);
 		return NULL;
 	}
-
 	return iter->second;
 }
 
@@ -1094,7 +957,6 @@ MethodDescription* ScriptDefModule::findClientMethodDescription(ENTITY_METHOD_UI
 		//ERROR_MSG("ScriptDefModule::findClientMethodDescription: [%ld] not found!\n", utype);
 		return NULL;
 	}
-
 	return iter->second;
 }
 
@@ -1110,14 +972,6 @@ bool ScriptDefModule::addClientMethodDescription(const char* attrName,
 		return false;
 	}
 	
-	if (hasComponentName(attrName))
-	{
-		ERROR_MSG(fmt::format("ScriptDefModule::addClientMethodDescription: There is a component[{}] name conflict!\n",
-			attrName));
-
-		return false;
-	}
-
 	MethodDescription* f_methodDescription = findClientMethodDescription(attrName);
 	if(f_methodDescription)
 	{
@@ -1170,75 +1024,78 @@ bool ScriptDefModule::hasMethodName(const std::string& name)
 		findMethodDescription(name.c_str(), CLIENT_TYPE);
 }
 
-//-------------------------------------------------------------------------------------
+// 组件名称必须参与冲突检查，避免脚本侧属性覆盖组件命名空间。
+// Component names participate in conflict checks so script properties cannot shadow the component namespace.
 bool ScriptDefModule::hasComponentName(const std::string& name)
 {
-	return findComponentDescription(name.c_str());
+	return findComponentDescription(name.c_str()) != NULL;
 }
 
-//-------------------------------------------------------------------------------------
+// SDK 和定义加载器需要统一判断一个名称是否已被模块占用。
+// The SDK and definition loader share one predicate for checking whether a module name is occupied.
 bool ScriptDefModule::hasName(const std::string& name)
 {
 	return hasPropertyName(name) || hasMethodName(name) || hasComponentName(name);
 }
 
-//-------------------------------------------------------------------------------------
+// 注册组件描述并建立名称和 UID 两套索引，保持生成器查找为 O(log n)。
+// Register a component descriptor in name and UID indexes so generator lookups remain O(log n).
 bool ScriptDefModule::addComponentDescription(const char* compName,
 	ScriptDefModule* compDescription)
 {
+	// 组件属性会在调用本函数前以同名属性注册，因此属性名本身不是冲突；方法和已有组件名仍然禁止复用。
+	// The component property is registered under the same name before this call, so a property match is valid; methods and existing components remain conflicts.
+	if (compName == NULL || compDescription == NULL ||
+		hasMethodName(compName) || hasComponentName(compName))
+		return false;
+
 	componentDescr_[compName] = compDescription;
-	componentDescr_uidmap_[compDescription->getUType()] = compDescription;
+	componentDescr_uidmap_[static_cast<ENTITY_COMPONENT_UID>(compDescription->getUType())] = compDescription;
 	return true;
 }
 
-//-------------------------------------------------------------------------------------
+// 按组件名称查找描述，未找到时返回空指针而不产生脚本错误。
+// Find a component descriptor by name and return null without raising a script error when absent.
 ScriptDefModule* ScriptDefModule::findComponentDescription(const char* compName)
 {
-	COMPONENTDESCRIPTION_MAP::iterator iter = componentDescr_.find(compName);
-	if (iter == componentDescr_.end())
-	{
-		//ERROR_MSG("ScriptDefModule::findComponentDescription: [{}] not found!\n", compName);
+	if (compName == NULL)
 		return NULL;
-	}
 
-	return iter->second;
+	COMPONENTDESCRIPTION_MAP::iterator iter = componentDescr_.find(compName);
+	return iter == componentDescr_.end() ? NULL : iter->second;
 }
 
-//-------------------------------------------------------------------------------------
-ScriptDefModule* ScriptDefModule::findComponentDescription(ENTITY_PROPERTY_UID utype)
+// 按组件 UID 查找描述，供协议编解码和 SDK 生成器使用。
+// Find a component descriptor by UID for protocol encoding and SDK generation.
+ScriptDefModule* ScriptDefModule::findComponentDescription(ENTITY_COMPONENT_UID utype)
 {
 	COMPONENTDESCRIPTION_UIDMAP::iterator iter = componentDescr_uidmap_.find(utype);
-	if (iter == componentDescr_uidmap_.end())
-	{
-		//ERROR_MSG("ScriptDefModule::findComponentDescription: [%ld] not found!\n", utype);
-		return NULL;
-	}
-
-	return iter->second;
+	return iter == componentDescr_uidmap_.end() ? NULL : iter->second;
 }
 
-//-------------------------------------------------------------------------------------
-ScriptDefModule* ScriptDefModule::findComponentDescription(ENTITY_COMPONENT_ALIASID aliasID)
-{
-	if (componentDescrVec_.size() <= aliasID)
-	{
-		//ERROR_MSG("ScriptDefModule::findComponentDescription: [%s] not found!\n", aliasID);
-		return NULL;
-	}
-
-	return componentDescrVec_[aliasID];
-}
-
-//-------------------------------------------------------------------------------------
+// 查找组件自身的属性描述；普通属性仍由原有分区索引负责。
+// Find a component-owned property descriptor while ordinary properties keep their existing partition indexes.
 PropertyDescription* ScriptDefModule::findComponentPropertyDescription(const char* attrName)
 {
-	COMPONENTPROPERTYDESCRIPTION_MAP::iterator iter = componentPropertyDescr_.find(attrName);
-	if (iter == componentPropertyDescr_.end())
-	{
-		//ERROR_MSG("ScriptDefModule::findComponentPropertyDescription: [%s] not found!\n", attrName);
+	if (attrName == NULL)
 		return NULL;
-	}
-	return iter->second;
+
+	PROPERTYDESCRIPTION_MAP::iterator iter = cellPropertyDescr_.find(attrName);
+	if (iter != cellPropertyDescr_.end() && iter->second->getDataType() != NULL &&
+		iter->second->getDataType()->type() == DATA_TYPE_ENTITY_COMPONENT)
+		return iter->second;
+
+	iter = basePropertyDescr_.find(attrName);
+	if (iter != basePropertyDescr_.end() && iter->second->getDataType() != NULL &&
+		iter->second->getDataType()->type() == DATA_TYPE_ENTITY_COMPONENT)
+		return iter->second;
+
+	iter = clientPropertyDescr_.find(attrName);
+	if (iter != clientPropertyDescr_.end() && iter->second->getDataType() != NULL &&
+		iter->second->getDataType()->type() == DATA_TYPE_ENTITY_COMPONENT)
+		return iter->second;
+
+	return NULL;
 }
 
 //-------------------------------------------------------------------------------------

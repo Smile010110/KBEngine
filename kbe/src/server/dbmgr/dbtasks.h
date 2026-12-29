@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_DBTASKS_H
 #define KBE_DBTASKS_H
@@ -15,6 +33,7 @@
 
 namespace KBEngine{ 
 
+namespace Network { class Channel; }
 class DBInterface;
 class Buffered_DBTasks;
 struct ACCOUNT_INFOS;
@@ -31,32 +50,39 @@ public:
 	DBTask(const Network::Address& addr):
 	DBTaskBase(),
 	pDatas_(0),
-	initialDataRpos_(0),
-	addr_(addr)
+	addr_(addr),
+	routeComponentID_(0)
 	{
 	}
 
 	DBTask():
 	DBTaskBase(),
 	pDatas_(0),
-	initialDataRpos_(0),
-	addr_()
+	addr_(),
+	routeComponentID_(0)
 	{
 	}
 	
 	virtual ~DBTask();
-	virtual void resetForRetry();
 
 	bool send(Network::Bundle* pBundle);
+
+	virtual thread::TPTask::TPTaskState presentMainThread() final;
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
+	virtual thread::TPTask::TPTaskState presentMainThreadFailed();
 
 	virtual std::string name() const {
 		return "DBTask";
 	}
 
 protected:
+	std::string transactionFailureError() const;
+	void executeRawCommand(const std::string& command, MemoryStream* result, std::string& error);
+	void bindRouteComponent(COMPONENT_ID componentID) { routeComponentID_ = componentID; }
+
 	MemoryStream* pDatas_;
-	size_t initialDataRpos_;
 	Network::Address addr_;
+	COMPONENT_ID routeComponentID_;
 };
 
 /*
@@ -87,7 +113,7 @@ public:
 	DBID EntityDBTask_entityDBID() const { return _entityDBID; }
 	
 	void pBuffered_DBTasks(Buffered_DBTasks* v){ _pBuffered_DBTasks = v; }
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
 
 	DBTask* tryGetNextTask();
 
@@ -110,9 +136,8 @@ public:
 	DBTaskExecuteRawDatabaseCommand(const Network::Address& addr, MemoryStream& datas);
 	virtual ~DBTaskExecuteRawDatabaseCommand();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
-	virtual void resetForRetry();
-	virtual void onDatabaseFailure(const std::string& error);
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
+	virtual thread::TPTask::TPTaskState presentMainThreadFailed();
 
 	virtual std::string name() const {
 		return "DBTaskExecuteRawDatabaseCommand";
@@ -137,9 +162,8 @@ public:
 	DBTaskExecuteRawDatabaseCommandByEntity(const Network::Address& addr, MemoryStream& datas, ENTITY_ID entityID);
 	virtual ~DBTaskExecuteRawDatabaseCommandByEntity();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
-	virtual void resetForRetry();
-	virtual void onDatabaseFailure(const std::string& error);
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
+	virtual thread::TPTask::TPTaskState presentMainThreadFailed();
 
 	virtual std::string name() const {
 		return "DBTaskExecuteRawDatabaseCommandByEntity";
@@ -165,9 +189,8 @@ public:
 
 	virtual ~DBTaskWriteEntity();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
-	virtual void resetForRetry();
-	virtual void onDatabaseFailure(const std::string& error);
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
+	virtual thread::TPTask::TPTaskState presentMainThreadFailed();
 
 	virtual std::string name() const {
 		return "DBTaskWriteEntity";
@@ -177,10 +200,10 @@ protected:
 	COMPONENT_ID componentID_;
 	ENTITY_ID eid_;
 	DBID entityDBID_;
-	DBID initialEntityDBID_;
 	ENTITY_SCRIPT_UID sid_;
 	CALLBACK_ID callbackID_;
 	int8 shouldAutoLoad_;
+	size_t payloadStart_;
 	bool success_;
 };
 
@@ -195,7 +218,7 @@ public:
 
 	virtual ~DBTaskRemoveEntity();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
 
 	virtual std::string name() const {
 		return "DBTaskRemoveEntity";
@@ -219,7 +242,8 @@ public:
 
 	virtual ~DBTaskDeleteEntityByDBID();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
+	virtual thread::TPTask::TPTaskState presentMainThreadFailed();
 
 	virtual std::string name() const {
 		return "DBTaskDeleteEntityByDBID";
@@ -246,7 +270,9 @@ public:
 
 	virtual ~DBTaskEntityAutoLoad();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
+	thread::TPTask::TPTaskState presentMainThreadFailed() override;
+	thread::TPTask::TPTaskState sendResult(int size);
 
 	virtual std::string name() const {
 		return "DBTaskEntityAutoLoad";
@@ -271,7 +297,8 @@ public:
 
 	virtual ~DBTaskLookUpEntityByDBID();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
+	virtual thread::TPTask::TPTaskState presentMainThreadFailed();
 
 	virtual std::string name() const {
 		return "DBTaskLookUpEntityByDBID";
@@ -294,11 +321,13 @@ protected:
 class DBTaskCreateAccount : public DBTask
 {
 public:
-	DBTaskCreateAccount(const Network::Address& addr, std::string& registerName, std::string& accountName, 
+	DBTaskCreateAccount(const Network::Address& addr, COMPONENT_ID routeComponentID,
+		std::string& registerName, std::string& accountName,
 		std::string& password, std::string& postdatas, std::string& getdatas);
 	virtual ~DBTaskCreateAccount();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
+	virtual thread::TPTask::TPTaskState presentMainThreadFailed();
 
 	static bool writeAccount(DBInterface* pdbi, const std::string& accountName, 
 		const std::string& passwd, const std::string& datas, ACCOUNT_INFOS& info);
@@ -322,11 +351,13 @@ protected:
 class DBTaskCreateMailAccount : public DBTask
 {
 public:
-	DBTaskCreateMailAccount(const Network::Address& addr, std::string& registerName, std::string& accountName, 
+	DBTaskCreateMailAccount(const Network::Address& addr, COMPONENT_ID routeComponentID,
+		std::string& registerName, std::string& accountName,
 		std::string& password, std::string& postdatas, std::string& getdatas);
 	virtual ~DBTaskCreateMailAccount();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
+	virtual thread::TPTask::TPTaskState presentMainThreadFailed();
 
 	virtual std::string name() const {
 		return "DBTaskCreateMailAccount";
@@ -347,10 +378,12 @@ protected:
 class DBTaskActivateAccount : public DBTask
 {
 public:
-	DBTaskActivateAccount(const Network::Address& addr, std::string& code);
+	DBTaskActivateAccount(const Network::Address& addr, COMPONENT_ID routeComponentID,
+		std::string& code);
 	virtual ~DBTaskActivateAccount();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
+	virtual thread::TPTask::TPTaskState presentMainThreadFailed();
 
 	virtual std::string name() const {
 		return "DBTaskActivateAccount";
@@ -368,10 +401,12 @@ protected:
 class DBTaskReqAccountResetPassword : public DBTask
 {
 public:
-	DBTaskReqAccountResetPassword(const Network::Address& addr, std::string& accountName);
+	DBTaskReqAccountResetPassword(const Network::Address& addr, COMPONENT_ID routeComponentID,
+		std::string& accountName);
 	virtual ~DBTaskReqAccountResetPassword();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
+	virtual thread::TPTask::TPTaskState presentMainThreadFailed();
 
 	virtual std::string name() const {
 		return "DBTaskReqAccountResetPassword";
@@ -391,11 +426,13 @@ protected:
 class DBTaskAccountResetPassword : public DBTask
 {
 public:
-	DBTaskAccountResetPassword(const Network::Address& addr, std::string& accountName, 
+	DBTaskAccountResetPassword(const Network::Address& addr, COMPONENT_ID routeComponentID,
+		std::string& accountName,
 		std::string& newpassword, std::string& code);
 	virtual ~DBTaskAccountResetPassword();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
+	virtual thread::TPTask::TPTaskState presentMainThreadFailed();
 
 	virtual std::string name() const {
 		return "DBTaskAccountResetPassword";
@@ -415,11 +452,13 @@ protected:
 class DBTaskReqAccountBindEmail : public DBTask
 {
 public:
-	DBTaskReqAccountBindEmail(const Network::Address& addr, ENTITY_ID entityID, std::string& accountName, 
+	DBTaskReqAccountBindEmail(const Network::Address& addr, COMPONENT_ID routeComponentID,
+		ENTITY_ID entityID, std::string& accountName,
 		std::string password,std::string& email);
 	virtual ~DBTaskReqAccountBindEmail();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
+	virtual thread::TPTask::TPTaskState presentMainThreadFailed();
 
 	virtual std::string name() const {
 		return "DBTaskReqAccountBindEmail";
@@ -441,11 +480,13 @@ protected:
 class DBTaskAccountBindEmail : public DBTask
 {
 public:
-	DBTaskAccountBindEmail(const Network::Address& addr, std::string& accountName, 
+	DBTaskAccountBindEmail(const Network::Address& addr, COMPONENT_ID routeComponentID,
+		std::string& accountName,
 		std::string& code);
 	virtual ~DBTaskAccountBindEmail();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
+	virtual thread::TPTask::TPTaskState presentMainThreadFailed();
 
 	virtual std::string name() const {
 		return "DBTaskAccountBindEmail";
@@ -463,11 +504,13 @@ protected:
 class DBTaskAccountNewPassword : public DBTask
 {
 public:
-	DBTaskAccountNewPassword(const Network::Address& addr, ENTITY_ID entityID, std::string& accountName, 
+	DBTaskAccountNewPassword(const Network::Address& addr, COMPONENT_ID routeComponentID,
+		ENTITY_ID entityID, std::string& accountName,
 		std::string& oldpassword_, std::string& newpassword);
 	virtual ~DBTaskAccountNewPassword();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
+	virtual thread::TPTask::TPTaskState presentMainThreadFailed();
 
 	virtual std::string name() const {
 		return "DBTaskAccountNewPassword";
@@ -490,7 +533,8 @@ public:
 		COMPONENT_ID componentID, ENTITY_ID entityID, DBID entityDBID, uint32 ip, uint16 port);
 	virtual ~DBTaskQueryAccount();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
+	virtual thread::TPTask::TPTaskState presentMainThreadFailed();
 
 	virtual std::string name() const {
 		return "DBTaskQueryAccount";
@@ -525,7 +569,7 @@ public:
 		COMPONENT_ID componentID, ENTITY_ID entityID);
 	virtual ~DBTaskAccountOnline();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
 
 	virtual std::string name() const {
 		return "DBTaskAccountOnline";
@@ -543,10 +587,11 @@ protected:
 class DBTaskEntityOffline : public EntityDBTask
 {
 public:
-	DBTaskEntityOffline(const Network::Address& addr, DBID dbid, ENTITY_SCRIPT_UID sid);
+	DBTaskEntityOffline(const Network::Address& addr, DBID dbid, ENTITY_SCRIPT_UID sid,
+		COMPONENT_ID ownerID = 0, ENTITY_ID entityID = 0);
 	virtual ~DBTaskEntityOffline();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
 
 	virtual std::string name() const {
 		return "DBTaskEntityOffline";
@@ -554,6 +599,7 @@ public:
 
 protected:
 	ENTITY_SCRIPT_UID sid_;
+	COMPONENT_ID ownerID_;
 };
 
 
@@ -563,13 +609,15 @@ protected:
 class DBTaskAccountLogin : public DBTask
 {
 public:
-	DBTaskAccountLogin(const Network::Address& addr, std::string& loginName, 
+	DBTaskAccountLogin(const Network::Address& addr, COMPONENT_ID routeComponentID,
+		std::string& loginName,
 		std::string& accountName, std::string& password, SERVER_ERROR_CODE retcode, std::string& postdatas, 
 		std::string& getdatas, bool needCheckPassword);
 
 	virtual ~DBTaskAccountLogin();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
+	virtual thread::TPTask::TPTaskState presentMainThreadFailed();
 
 	virtual std::string name() const {
 		return "DBTaskAccountLogin";
@@ -580,6 +628,9 @@ protected:
 	std::string accountName_;
 	std::string password_;
 	std::string postdatas_, getdatas_;
+	// 接口鉴权结果在数据库任务重放期间保持不变，不能与每次尝试产生的返回码共用状态。
+	// The interface authentication result remains immutable across database task replays and must not share state with per-attempt return codes.
+	SERVER_ERROR_CODE interfacesRetcode_;
 	SERVER_ERROR_CODE retcode_;
 	COMPONENT_ID componentID_;
 	ENTITY_ID entityID_;
@@ -596,14 +647,14 @@ protected:
 class DBTaskQueryEntity : public EntityDBTask
 {
 public:
-	DBTaskQueryEntity(const Network::Address& addr, int8 queryMode, std::string& entityType, DBID dbid, 
-		COMPONENT_ID componentID, CALLBACK_ID callbackID, ENTITY_ID entityID);
+	DBTaskQueryEntity(const Network::Channel& requester, const Network::Channel& owner, int8 queryMode,
+		const std::string& entityType, DBID dbid, CALLBACK_ID callbackID, ENTITY_ID entityID);
+	static Network::Bundle* newReply(int8 queryMode);
 
 	virtual ~DBTaskQueryEntity();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
-	virtual void resetForRetry();
-	virtual void onDatabaseFailure(const std::string& error);
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
+	virtual thread::TPTask::TPTaskState presentMainThreadFailed();
 
 	virtual std::string name() const {
 		return "DBTaskQueryEntity";
@@ -613,7 +664,11 @@ protected:
 	int8 queryMode_;
 	std::string entityType_;
 	DBID dbid_;
-	COMPONENT_ID componentID_;
+	Network::Address ownerAddress_;
+	COMPONENT_ID ownerID_;
+	uint64 requesterSession_;
+	uint64 ownerSession_;
+	ENTITY_SCRIPT_UID scriptID_;
 	CALLBACK_ID callbackID_;
 	bool success_;
 	MemoryStream* s_;
@@ -636,7 +691,7 @@ public:
 	DBTaskServerLog();
 	virtual ~DBTaskServerLog();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
 
 	virtual std::string name() const {
 		return "DBTaskServerLog";
@@ -650,11 +705,11 @@ protected:
 */
 class DBTaskEraseBaseappEntityLog : public DBTask
 {
-public: 
+public:
 	DBTaskEraseBaseappEntityLog(COMPONENT_ID componentID);
 	virtual ~DBTaskEraseBaseappEntityLog();
 	virtual bool db_thread_process();
-	virtual thread::TPTask::TPTaskState presentMainThread();
+	virtual thread::TPTask::TPTaskState presentMainThreadCommitted();
 
 	virtual std::string name() const {
 		return "DBTaskEraseBaseappEntityLog";

@@ -1,8 +1,29 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #ifndef KBE_SCRIPT_DEF_MODULE_H
 #define KBE_SCRIPT_DEF_MODULE_H
+
+#include <set>
+#include <string_view>
 
 #include "common/common.h"
 #if KBE_PLATFORM == PLATFORM_WIN32
@@ -11,6 +32,7 @@
 #endif
 
 #include "method.h"
+#include "aoi_filter.h"
 #include "property.h"
 #include "detaillevel.h"
 #include "volatileinfo.h"
@@ -31,25 +53,21 @@ public:
 	typedef std::map<std::string, PropertyDescription*> PROPERTYDESCRIPTION_MAP;
 	typedef std::map<std::string, MethodDescription*> METHODDESCRIPTION_MAP;
 	typedef std::map<std::string, ScriptDefModule*> COMPONENTDESCRIPTION_MAP;
-	typedef std::map<std::string, PropertyDescription*> COMPONENTPROPERTYDESCRIPTION_MAP;
-
+	typedef std::map<ENTITY_COMPONENT_UID, ScriptDefModule*> COMPONENTDESCRIPTION_UIDMAP;
+	typedef std::vector<ScriptDefModule*> COMPONENTDESCRIPTIONS;
 	typedef std::map<ENTITY_PROPERTY_UID, PropertyDescription*> PROPERTYDESCRIPTION_UIDMAP;
 	typedef std::map<ENTITY_METHOD_UID, MethodDescription*> METHODDESCRIPTION_UIDMAP;
-	typedef std::map<ENTITY_COMPONENT_UID, ScriptDefModule*> COMPONENTDESCRIPTION_UIDMAP;
-
 	typedef std::map<ENTITY_DEF_ALIASID, PropertyDescription*> PROPERTYDESCRIPTION_ALIASMAP;
 	typedef std::map<ENTITY_DEF_ALIASID, MethodDescription*> METHODDESCRIPTION_ALIASMAP;
-	typedef std::map<ENTITY_COMPONENT_ALIASID, ScriptDefModule*> COMPONENTDESCRIPTION_ALIASMAP;
-	
-	typedef std::map<ENTITY_COMPONENT_UID, ENTITY_COMPONENT_ALIASID> COMPONENTDESCRIPTION_TYPE2ALIASMAP;
-
-	typedef std::vector<ScriptDefModule*> COMPONENTDESCRIPTIONS;
 
 	ScriptDefModule(std::string name, ENTITY_SCRIPT_UID utype);
 	~ScriptDefModule();
 
 	void finalise(void);
 	void onLoaded(void);
+
+	const AOIFilter& aoiFilter() const { return aoiFilter_; }
+	void aoiFilter(AOIFilter value) { aoiFilter_ = std::move(value); }
 
 	void addSmartUTypeToStream(MemoryStream* pStream);
 	void addSmartUTypeToBundle(Network::Bundle* pBundle);
@@ -91,10 +109,6 @@ public:
 	PropertyDescription* findAliasPropertyDescription(ENTITY_DEF_ALIASID aliasID);
 	MethodDescription* findAliasMethodDescription(ENTITY_DEF_ALIASID aliasID);
 
-	size_t numPropertys() {
-		return getCellPropertyDescriptions().size() + getBasePropertyDescriptions().size();
-	}
-
 	INLINE PROPERTYDESCRIPTION_MAP& getCellPropertyDescriptions();
 	INLINE PROPERTYDESCRIPTION_MAP& getCellPropertyDescriptionsByDetailLevel(int8 detailLevel);
 	INLINE PROPERTYDESCRIPTION_MAP& getBasePropertyDescriptions();
@@ -108,9 +122,13 @@ public:
 
 	ScriptDefModule::PROPERTYDESCRIPTION_MAP& getPropertyDescrs();
 
+	void addTempProperty(const char* name);
+	bool isTempProperty(std::string_view name) const;
+	bool markUndeclaredPropertyWarning(std::string_view name);
+
 	bool addPropertyDescription(const char* attrName, 
 									PropertyDescription* propertyDescription, 
-									COMPONENT_TYPE componentType, bool ignoreConflict = false);
+									COMPONENT_TYPE componentType);
 
 	
 	MethodDescription* findCellMethodDescription(const char* attrName);
@@ -135,7 +153,7 @@ public:
 	bool hasMethodName(const std::string& name);
 	bool hasComponentName(const std::string& name);
 	bool hasName(const std::string& name);
-
+	
 	INLINE METHODDESCRIPTION_MAP& getBaseExposedMethodDescriptions(void);
 	INLINE METHODDESCRIPTION_MAP& getCellExposedMethodDescriptions(void);
 
@@ -143,35 +161,23 @@ public:
 	INLINE const std::string& getDefSourceFile() const;
 	INLINE void setDefSourceFile(const std::string& file);
 
+	bool addComponentDescription(const char* compName, ScriptDefModule* compDescription);
+	ScriptDefModule* findComponentDescription(const char* compName);
+	ScriptDefModule* findComponentDescription(ENTITY_COMPONENT_UID utype);
+	INLINE COMPONENTDESCRIPTION_MAP& getComponentDescrs();
+	INLINE bool isComponentModule() const;
+	INLINE void isComponentModule(bool value);
+	INLINE size_t numPropertys() const;
+
 	void autoMatchCompOwn();
 
 	INLINE bool isPersistent() const;
-	INLINE void isPersistent(bool v);
 
 	void c_str();
 
 	INLINE bool usePropertyDescrAlias() const;
 	INLINE bool useMethodDescrAlias() const;
 	
-	bool addComponentDescription(const char* compName,
-		ScriptDefModule* compDescription);
-
-	ScriptDefModule* findComponentDescription(const char* compName);
-	ScriptDefModule* findComponentDescription(ENTITY_PROPERTY_UID utype);
-	ScriptDefModule* findComponentDescription(ENTITY_COMPONENT_ALIASID aliasID);
-
-	ScriptDefModule::COMPONENTDESCRIPTION_MAP& getComponentDescrs() {
-		return componentDescr_;
-	}
-
-	bool isComponentModule() const {
-		return isComponentModule_;
-	}
-
-	void isComponentModule(bool v) {
-		isComponentModule_ = v;
-	}
-
 protected:
 	// 脚本类别
 	PyTypeObject*						scriptType_;
@@ -229,24 +235,22 @@ protected:
 
 	// 这个模块的名称
 	std::string							name_;
-
-	// 当前模块主 .def 的来源文件。
-	// 根实体一般是 assets/entity_defs/X.def；插件实体会记录 plugins/<Plugin>/entity_defs/X.def，
-	// SDK 生成器据此输出准确注释，避免插件实体仍被标成根 entity_defs。
 	std::string							defSourceFile_;
+
+	// 在开启space分割的情况下，未在def里定义的属性会报警告，写入TempProperties里可以忽略警告
+	std::set<std::string, std::less<>>	tempProperties_;
+	std::set<std::string, std::less<>>	warnedUndeclaredProperties_;
+
+	// 组件描述使用独立索引，避免改变普通属性和方法的查找语义。
+	// Component descriptors use separate indexes so ordinary property and method lookup is unchanged.
+	COMPONENTDESCRIPTION_UIDMAP			componentDescr_uidmap_;
+	COMPONENTDESCRIPTION_MAP			componentDescr_;
+	COMPONENTDESCRIPTIONS				componentDescrVec_;
+	bool								isComponentModule_;
+	AOIFilter							aoiFilter_;
 
 	bool								usePropertyDescrAlias_;
 	bool								useMethodDescrAlias_;
-	bool								useComponentDescrAlias_;
-
-	COMPONENTDESCRIPTION_UIDMAP			componentDescr_uidmap_;
-	COMPONENTDESCRIPTIONS				componentDescrVec_;
-	COMPONENTDESCRIPTION_MAP			componentDescr_;
-	COMPONENTPROPERTYDESCRIPTION_MAP	componentPropertyDescr_;
-
-	bool								persistent_;
-
-	bool								isComponentModule_;
 };
 
 

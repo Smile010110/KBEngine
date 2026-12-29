@@ -1,7 +1,26 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "components.h"
+#include "component_routing_guard.h"
 #include "helper/debug_helper.h"
 #include "helper/sys_info.h"
 #include "network/channel.h"	
@@ -10,6 +29,7 @@
 #include "network/udp_packet.h"
 #include "network/tcp_packet.h"
 #include "network/bundle_broadcast.h"
+#include "network/common.h"
 #include "network/network_interface.h"
 #include "client_lib/client_interface.h"
 #include "server/serverconfig.h"
@@ -85,8 +105,8 @@ void Components::initialize(Network::NetworkInterface * pNetworkInterface, COMPO
 	{
 	case CELLAPP_TYPE:
 		findComponentTypes_[0] = LOGGER_TYPE;
-		findComponentTypes_[1] = DBMGR_TYPE;
-		findComponentTypes_[2] = CELLAPPMGR_TYPE;
+		findComponentTypes_[1] = CELLAPPMGR_TYPE;
+		findComponentTypes_[2] = DBMGR_TYPE;
 		findComponentTypes_[3] = BASEAPPMGR_TYPE;
 		break;
 	case BASEAPP_TYPE:
@@ -167,6 +187,7 @@ void Components::addComponent(int32 uid, const char* username,
 			Network::Channel* pChannel)
 {
 	COMPONENTS& components = getComponents(componentType);
+
 	if(!checkComponents(uid, componentID, pid))
 		return;
 
@@ -178,7 +199,7 @@ void Components::addComponent(int32 uid, const char* username,
 			COMPONENT_NAME_EX(componentType), uid, username, (int32)componentType, componentID));
 		return;
 	}
-
+	
 	// 如果该uid下没有已经运行的任何相关组件，那么重置计数器
 	if (getGameSrvComponentsSize(uid) == 0)
 	{
@@ -263,7 +284,7 @@ void Components::addComponent(int32 uid, const char* username,
 			((int32)componentInfos.globalOrderid),
 			((int32)componentInfos.groupOrderid),
 			components.size()));
-
+	
 	if(_pHandler)
 		_pHandler->onAddComponent(&componentInfos);
 }
@@ -327,7 +348,7 @@ void Components::removeComponentByChannel(Network::Channel * pChannel, bool isSh
 				{
 					ERROR_MSG(fmt::format("Components::removeComponentByChannel: {} : {}, Abnormal exit(reason={})! Channel(timestamp={}, lastReceivedTime={}, inactivityExceptionPeriod={})\n",
 						COMPONENT_NAME_EX(componentType), (*iter).cid, pChannel->condemnReason(), timestamp(), pChannel->lastReceivedTime(), pChannel->inactivityExceptionPeriod()));
-
+					 
 #if KBE_PLATFORM == PLATFORM_WIN32
 					printf("[ERROR]: %s.\n", (fmt::format("Components::removeComponentByChannel: {} : {}, Abnormal exit(reason={})!\n",
 						COMPONENT_NAME_EX(componentType), (*iter).cid, pChannel->condemnReason())).c_str());
@@ -394,12 +415,16 @@ int Components::connectComponent(COMPONENT_TYPE componentType, int32 uid, COMPON
 
 		FD_ZERO(&frds);
 		FD_ZERO(&fwds);
-		FD_SET((int)(*pEndpoint), &frds);
-		FD_SET((int)(*pEndpoint), &fwds);
+		FD_SET(*pEndpoint, &frds);
+		FD_SET(*pEndpoint, &fwds);
 
 		if (pEndpoint->connect(pComponentInfos->pIntAddr->port, pComponentInfos->pIntAddr->ip) == -1)
 		{
-			int selgot = select(static_cast<int>((*pEndpoint) + 1), &frds, &fwds, NULL, &tv);
+#if KBE_PLATFORM == PLATFORM_WIN32
+			int selgot = select(0, &frds, &fwds, NULL, &tv);
+#else
+			int selgot = select((*pEndpoint) + 1, &frds, &fwds, NULL, &tv);
+#endif
 			if (selgot > 0)
 			{
 				if (FD_ISSET((*pEndpoint), &frds) || FD_ISSET((*pEndpoint), &fwds))
@@ -429,7 +454,25 @@ int Components::connectComponent(COMPONENT_TYPE componentType, int32 uid, COMPON
 		}
 	}
 
-	if(ret == 0)
+	if (ret == 0)
+		return registerConnectedComponent(*pComponentInfos, pEndpoint, componentID, printlog);
+
+	if (printlog)
+	{
+		ERROR_MSG(fmt::format("Components::connectComponent: connect({}) is failed! {}.\n",
+			pComponentInfos->pIntAddr->c_str(), kbe_strerror()));
+	}
+
+	Network::EndPoint::reclaimPoolObject(pEndpoint);
+	return -1;
+}
+
+//-------------------------------------------------------------------------------------
+int Components::registerConnectedComponent(ComponentInfos& component, Network::EndPoint* pEndpoint,
+	COMPONENT_ID componentID, bool printlog, Network::Channel** pendingChannel)
+{
+	auto* pComponentInfos = &component;
+	const COMPONENT_TYPE componentType = component.componentType;
 	{
 		Network::Channel* pChannel = Network::Channel::createPoolObject(OBJECTPOOL_POINT);
 		bool ret = pChannel->initialize(*_pNetworkInterface, pEndpoint, Network::Channel::INTERNAL);
@@ -446,22 +489,17 @@ int Components::connectComponent(COMPONENT_TYPE componentType, int32 uid, COMPON
 			return -1;
 		}
 
-		pComponentInfos->pChannel = pChannel;
-		pComponentInfos->pChannel->componentID(componentID);
-		if(!_pNetworkInterface->registerChannel(pComponentInfos->pChannel))
+		pChannel->componentID(componentID);
+		if(!_pNetworkInterface->registerChannel(pChannel))
 		{
 			if (printlog)
 			{
 				ERROR_MSG(fmt::format("Components::connectComponent: registerChannel({}) is failed!\n",
-					pComponentInfos->pChannel->c_str()));
+					pChannel->c_str()));
 			}
 
-			pComponentInfos->pChannel->destroy();
-			Network::Channel::reclaimPoolObject(pComponentInfos->pChannel);
-
-			// 此时不可强制释放内存，destroy中已经对其减引用
-			// SAFE_RELEASE(pComponentInfos->pChannel);
-			pComponentInfos->pChannel = NULL;
+			pChannel->destroy();
+			Network::Channel::reclaimPoolObject(pChannel);
 			return -1;
 		}
 		else
@@ -474,8 +512,8 @@ int Components::connectComponent(COMPONENT_TYPE componentType, int32 uid, COMPON
 				BaseappmgrInterface::onRegisterNewAppArgs11::staticAddToBundle((*pBundle), getUserUID(), getUsername(), 
 					componentType_, componentID_, 
 					g_componentGlobalOrder, g_componentGroupOrder,
-					_pNetworkInterface->intTcpAddr().ip, _pNetworkInterface->intTcpAddr().port,
-					_pNetworkInterface->extTcpAddr().ip, _pNetworkInterface->extTcpAddr().port, g_kbeSrvConfig.getConfig().externalAddress);
+					_pNetworkInterface->intaddr().ip, _pNetworkInterface->intaddr().port,
+					_pNetworkInterface->extaddr().ip, _pNetworkInterface->extaddr().port, g_kbeSrvConfig.getConfig().externalAddress);
 			}
 			else if(componentType == CELLAPPMGR_TYPE)
 			{
@@ -484,8 +522,8 @@ int Components::connectComponent(COMPONENT_TYPE componentType, int32 uid, COMPON
 				CellappmgrInterface::onRegisterNewAppArgs11::staticAddToBundle((*pBundle), getUserUID(), getUsername(), 
 					componentType_, componentID_, 
 					g_componentGlobalOrder, g_componentGroupOrder,
-					_pNetworkInterface->intTcpAddr().ip, _pNetworkInterface->intTcpAddr().port,
-					_pNetworkInterface->extTcpAddr().ip, _pNetworkInterface->extTcpAddr().port, g_kbeSrvConfig.getConfig().externalAddress);
+					_pNetworkInterface->intaddr().ip, _pNetworkInterface->intaddr().port,
+					_pNetworkInterface->extaddr().ip, _pNetworkInterface->extaddr().port, g_kbeSrvConfig.getConfig().externalAddress);
 			}
 			else if(componentType == CELLAPP_TYPE)
 			{
@@ -494,8 +532,8 @@ int Components::connectComponent(COMPONENT_TYPE componentType, int32 uid, COMPON
 				CellappInterface::onRegisterNewAppArgs11::staticAddToBundle((*pBundle), getUserUID(), getUsername(), 
 					componentType_, componentID_, 
 					g_componentGlobalOrder, g_componentGroupOrder,
-						_pNetworkInterface->intTcpAddr().ip, _pNetworkInterface->intTcpAddr().port,
-					_pNetworkInterface->extTcpAddr().ip, _pNetworkInterface->extTcpAddr().port, g_kbeSrvConfig.getConfig().externalAddress);
+						_pNetworkInterface->intaddr().ip, _pNetworkInterface->intaddr().port,
+					_pNetworkInterface->extaddr().ip, _pNetworkInterface->extaddr().port, g_kbeSrvConfig.getConfig().externalAddress);
 			}
 			else if(componentType == BASEAPP_TYPE)
 			{
@@ -504,8 +542,8 @@ int Components::connectComponent(COMPONENT_TYPE componentType, int32 uid, COMPON
 				BaseappInterface::onRegisterNewAppArgs11::staticAddToBundle((*pBundle), getUserUID(), getUsername(), 
 					componentType_, componentID_, 
 					g_componentGlobalOrder, g_componentGroupOrder,
-					_pNetworkInterface->intTcpAddr().ip, _pNetworkInterface->intTcpAddr().port,
-					_pNetworkInterface->extTcpAddr().ip, _pNetworkInterface->extTcpAddr().port, g_kbeSrvConfig.getConfig().externalAddress);
+					_pNetworkInterface->intaddr().ip, _pNetworkInterface->intaddr().port,
+					_pNetworkInterface->extaddr().ip, _pNetworkInterface->extaddr().port, g_kbeSrvConfig.getConfig().externalAddress);
 			}
 			else if(componentType == DBMGR_TYPE)
 			{
@@ -514,8 +552,8 @@ int Components::connectComponent(COMPONENT_TYPE componentType, int32 uid, COMPON
 				DbmgrInterface::onRegisterNewAppArgs11::staticAddToBundle((*pBundle), getUserUID(), getUsername(), 
 					componentType_, componentID_, 
 					g_componentGlobalOrder, g_componentGroupOrder,
-					_pNetworkInterface->intTcpAddr().ip, _pNetworkInterface->intTcpAddr().port,
-					_pNetworkInterface->extTcpAddr().ip, _pNetworkInterface->extTcpAddr().port, g_kbeSrvConfig.getConfig().externalAddress);
+					_pNetworkInterface->intaddr().ip, _pNetworkInterface->intaddr().port,
+					_pNetworkInterface->extaddr().ip, _pNetworkInterface->extaddr().port, g_kbeSrvConfig.getConfig().externalAddress);
 			}
 			else if(componentType == LOGGER_TYPE)
 			{
@@ -524,30 +562,31 @@ int Components::connectComponent(COMPONENT_TYPE componentType, int32 uid, COMPON
 				LoggerInterface::onRegisterNewAppArgs11::staticAddToBundle((*pBundle), getUserUID(), getUsername(), 
 					componentType_, componentID_, 
 					g_componentGlobalOrder, g_componentGroupOrder,
-					_pNetworkInterface->intTcpAddr().ip, _pNetworkInterface->intTcpAddr().port,
-					_pNetworkInterface->extTcpAddr().ip, _pNetworkInterface->extTcpAddr().port, g_kbeSrvConfig.getConfig().externalAddress);
+					_pNetworkInterface->intaddr().ip, _pNetworkInterface->intaddr().port,
+					_pNetworkInterface->extaddr().ip, _pNetworkInterface->extaddr().port, g_kbeSrvConfig.getConfig().externalAddress);
 			}
 			else
 			{
 				KBE_ASSERT(false && "invalid componentType.\n");
 			}
 
-			pComponentInfos->pChannel->send(pBundle);
+			pChannel->send(pBundle);
+			// 首包发送同步失败时不发布路由，也不触发已登记组件的断线恢复。
+			if (pChannel->isDestroyed() || pChannel->condemn() != 0)
+			{
+				_pNetworkInterface->deregisterChannel(pChannel);
+				if (!pChannel->isDestroyed())
+					pChannel->destroy();
+				Network::Channel::reclaimPoolObject(pChannel);
+				return -1;
+			}
+			if (pendingChannel)
+				*pendingChannel = pChannel;
+			else
+				pComponentInfos->pChannel = pChannel;
 		}
 	}
-	else
-	{
-		if (printlog)
-		{
-			ERROR_MSG(fmt::format("Components::connectComponent: connect({}) is failed! {}.\n",
-				pComponentInfos->pIntAddr->c_str(), kbe_strerror()));
-		}
-
-		Network::EndPoint::reclaimPoolObject(pEndpoint);
-		return -1;
-	}
-
-	return ret;
+	return 0;
 }
 
 //-------------------------------------------------------------------------------------		
@@ -645,7 +684,20 @@ Components::ComponentInfos* Components::findComponent(COMPONENT_ID componentID)
 	return NULL;
 }
 
-//-------------------------------------------------------------------------------------		
+//-------------------------------------------------------------------------------------
+Network::Channel* Components::findComponentChannel(COMPONENT_TYPE componentType, COMPONENT_ID componentID)
+{
+	ComponentInfos* cinfos = componentID == 0 ? NULL : findComponent(componentType, componentID);
+	return Security::concreteComponentChannel(componentID, cinfos);
+}
+
+//-------------------------------------------------------------------------------------
+bool Components::isExpectedComponentChannel(COMPONENT_TYPE componentType, Network::Channel* pChannel)
+{
+	return Security::isExpectedComponentSource(componentType, findComponent(pChannel), pChannel);
+}
+
+//-------------------------------------------------------------------------------------
 Components::ComponentInfos* Components::findComponent(Network::Channel * pChannel)
 {
 	int ifind = 0;
@@ -716,8 +768,9 @@ Components::ComponentInfos* Components::findLocalComponent(uint32 pid)
 //-------------------------------------------------------------------------------------		
 bool Components::isLocalComponent(const Components::ComponentInfos* info)
 {
-	return _pNetworkInterface->intTcpAddr().ip == info->pIntAddr->ip ||
-			_pNetworkInterface->extTcpAddr().ip == info->pIntAddr->ip;
+	return _pNetworkInterface->intaddr().ip == info->pIntAddr->ip ||
+			_pNetworkInterface->extaddr().ip == info->pIntAddr->ip ||
+			info->pIntAddr->ip == Network::LOCALHOST;
 }
 
 //-------------------------------------------------------------------------------------		
@@ -778,18 +831,22 @@ bool Components::updateComponentInfos(const Components::ComponentInfos* info)
 
 		FD_ZERO( &frds );
 		FD_ZERO( &fwds );
-		FD_SET((int)epListen, &frds);
-		FD_SET((int)epListen, &fwds);
+		FD_SET(epListen, &frds);
+		FD_SET(epListen, &fwds);
 
 		if(epListen.connect(info->pIntAddr->port, info->pIntAddr->ip) == -1)
 		{
-			int selgot = select(static_cast<int>(epListen + 1), &frds, &fwds, NULL, &tv);
+#if KBE_PLATFORM == PLATFORM_WIN32
+			int selgot = select(0, &frds, &fwds, NULL, &tv);
+#else
+			int selgot = select(epListen + 1, &frds, &fwds, NULL, &tv);
+#endif
 			if(selgot > 0)
 			{
 				break;
 			}
 
-			WARNING_MSG(fmt::format("Components::updateComponentInfos: couldn't connect to:{}\n", 
+			WARNING_MSG(fmt::format("Components::updateComponentInfos: couldn't connect to:{}\n",
 				info->pIntAddr->c_str()));
 
 			return false;
@@ -814,16 +871,20 @@ bool Components::updateComponentInfos(const Components::ComponentInfos* info)
 		(*pBundle).newMessage(BotsInterface::lookApp);
 	}
 
-	epListen.send(pBundle->pCurrPacket()->data(), static_cast<int>(pBundle->pCurrPacket()->wpos()));
+	epListen.send(pBundle->pCurrPacket()->data(), pBundle->pCurrPacket()->wpos());
 	Network::Bundle::reclaimPoolObject(pBundle);
 
 	fd_set	fds;
 	struct timeval tv = { 0, 300000 }; // 100ms
 
 	FD_ZERO( &fds );
-	FD_SET((int)epListen, &fds);
+	FD_SET(epListen, &fds);
 
-	int selgot = select(static_cast<int>(epListen + 1), &fds, NULL, NULL, &tv);
+#if KBE_PLATFORM == PLATFORM_WIN32
+	int selgot = select(0, &fds, NULL, NULL, &tv);
+#else
+	int selgot = select(epListen + 1, &fds, NULL, NULL, &tv);
+#endif
 	if(selgot == 0)
 	{
 		// 超时, 可能对方繁忙
@@ -859,9 +920,11 @@ bool Components::updateComponentInfos(const Components::ComponentInfos* info)
 		int len = epListen.recv(packet.data(), recvsize);
 		if(len <= 0)
 		{
-			WARNING_MSG(fmt::format("Components::updateComponentInfos: query {}({}) got no response from {}, recvsize={}; keep component for retry.\n",
+			// 可读通知与实际读取之间可能发生关闭或暂时无数据，单次空读不足以证明组件已经失效。
+			// A close or temporary data gap may occur between readiness and recv; one empty read is insufficient evidence that the component is dead.
+			WARNING_MSG(fmt::format(
+				"Components::updateComponentInfos: query {}({}) at {} returned {}; keep component for the next health check.\n",
 				COMPONENT_NAME_EX(info->componentType), info->cid, info->pIntAddr->c_str(), len));
-
 			return true;
 		}
 
@@ -869,9 +932,9 @@ bool Components::updateComponentInfos(const Components::ComponentInfos* info)
 
 		if(recvsize != len)
 		{
-			WARNING_MSG(fmt::format("Components::updateComponentInfos: packet invalid(recvsize({}) != ctype_cid_len({}).\n"
+			WARNING_MSG(fmt::format("Components::updateComponentInfos: packet invalid(recvsize({}) != ctype_cid_len({}).\n" 
 				, len, recvsize));
-
+			
 			return true;
 		}
 
@@ -890,12 +953,12 @@ bool Components::updateComponentInfos(const Components::ComponentInfos* info)
 		if(ctype != info->componentType || cid != info->cid)
 		{
 			WARNING_MSG(fmt::format("Components::updateComponentInfos: invalid component(ctype={}, cid={}).\n",
-				static_cast<int>(ctype), cid));
+				ctype, cid));
 
 			return false;
 		}
 
-		Components::ComponentInfos* winfo = findComponent(info->componentType, info->cid);
+		Components::ComponentInfos* winfo = findComponent(info->cid);
 		if(winfo)
 		{
 			winfo->state = (COMPONENT_STATE)istate;
@@ -1059,10 +1122,10 @@ void Components::onChannelDeregister(Network::Channel * pChannel, bool isShuting
 }
 
 //-------------------------------------------------------------------------------------
-bool Components::findLogger()
+bool Components::findLogger(bool allowBots)
 {
 	if (g_componentType == LOGGER_TYPE || g_componentType == MACHINE_TYPE || g_componentType == TOOL_TYPE ||
-		g_componentType == CONSOLE_TYPE || g_componentType == CLIENT_TYPE || g_componentType == BOTS_TYPE ||
+		g_componentType == CONSOLE_TYPE || g_componentType == CLIENT_TYPE || (g_componentType == BOTS_TYPE && !allowBots) ||
 		g_componentType == WATCHER_TYPE || componentType_ == INTERFACES_TYPE)
 	{
 		DebugHelper::getSingleton().onNoLogger();
@@ -1070,14 +1133,17 @@ bool Components::findLogger()
 	}
 	
 	int i = 0;
-	
-	while(i++ < 1/*如果Logger与其他游戏进程同时启动，这里设定的查找次数越多，
-		找到Logger的概率越大，当前只设定查找一次，假定用户已经提前好启动Logger服务*/)
+
+	// Logger can publish its Machine identity a few hundred milliseconds after the
+	// first game component asks for it. Retry in a bounded startup window so a
+	// tiny launch-order race does not permanently disable centralized logging.
+	// Logger 可能比首个游戏组件的查询晚几百毫秒才向 Machine 发布身份。这里使用
+	// 有界启动窗口重试，避免微小启动顺序抖动导致集中日志永久不可用。
+	while(i++ < 5)
 	{
-		srand(KBEngine::getSystemTime());
-		uint16 nport = KBE_PORT_START + (rand() % 1000);
-			
-		Network::BundleBroadcast bhandler(*pNetworkInterface(), nport);
+		// 临时发现 socket 使用系统分配端口，避免并发组件争用固定随机端口池。
+		// Temporary discovery sockets use OS-assigned ports to avoid contention in the fixed random-port range.
+		Network::BundleBroadcast bhandler(*pNetworkInterface(), 0);
 		if(!bhandler.good())
 		{
 			continue;
@@ -1092,8 +1158,8 @@ bool Components::findLogger()
 		COMPONENT_TYPE findComponentType = LOGGER_TYPE;
 		bhandler.newMessage(MachineInterface::onFindInterfaceAddr);
 		MachineInterface::onFindInterfaceAddrArgs7::staticAddToBundle(bhandler, getUserUID(), getUsername(), 
-			g_componentType, g_componentID, findComponentType, pNetworkInterface()->intTcpAddr().ip, bhandler.epListen().addr().port);
-		
+			g_componentType, g_componentID, findComponentType, pNetworkInterface()->intaddr().ip, bhandler.epListen().addr().port);
+
 		ENGINE_COMPONENT_INFO cinfos = ServerConfig::getSingleton().getKBMachine();
 		std::vector< std::string >::iterator machine_addresses_iter = cinfos.machine_addresses.begin();
 		for(; machine_addresses_iter != cinfos.machine_addresses.end(); ++machine_addresses_iter)
@@ -1171,6 +1237,20 @@ RESTART_RECV:
 					}
 					else
 					{
+						// Bots 只在显式开发模式下连接 Logger。普通压测保持本地日志，
+						// 避免集中日志的网络、序列化和磁盘 IO 进入负载模型。
+						// Bots connect to Logger only in explicit development mode. Normal
+						// load tests keep logs local so forwarding is not part of the workload.
+						if (g_componentType == BOTS_TYPE && allowBots)
+						{
+							Components::ComponentInfos* pLogger = findComponent(LOGGER_TYPE, getUserUID(), 0);
+							if (pLogger != NULL)
+							{
+								DebugHelper::getSingleton().registerLogger(
+									LoggerInterface::writeLog.msgID, pLogger->pIntAddr.get());
+							}
+						}
+
 						//findComponentTypes_[0] = -1;
 						for(size_t ic=1; ic<sizeof(findComponentTypes_) - 1; ++ic)
 						{
@@ -1186,6 +1266,8 @@ RESTART_RECV:
 		{
 			// 接受数据超时了
 		}
+
+		KBEngine::sleep(200);
 	}
 
 	return false;
@@ -1196,9 +1278,6 @@ bool Components::findComponents()
 {
 	if(state_ == 1)
 	{
-		srand(KBEngine::getSystemTime());
-		uint16 nport = KBE_PORT_START + (rand() % 1000);
-
 		while(findComponentTypes_[findIdx_] != UNKNOWN_COMPONENT_TYPE)
 		{
 			if(dispatcher().hasBreakProcessing() || dispatcher().waitingBreakProcessing())
@@ -1230,12 +1309,17 @@ bool Components::findComponents()
 #endif
 			}
 
-			const int maxReceiveAttempts = 10;
+			// 一轮最多 5 次短探测；只有全部失败才进入下一轮发现。
+			// A round contains at most 5 short probes before discovery advances to the next round.
+			const int maxReceiveAttempts = 5;
+			const bool reportTimeout = count > 3;
 			bool advanceFindIdx = false;
 
-			for (int findAttempt = 0; findAttempt < maxReceiveAttempts; ++findAttempt)
+			for(int findAttempt = 0; findAttempt < maxReceiveAttempts; ++findAttempt)
 			{
-				Network::BundleBroadcast bhandler(*pNetworkInterface(), nport);
+				// 每次探测独占系统临时端口并重新广播，Machine 按消息中的实际端口回包。
+				// Every probe uses a fresh ephemeral port and broadcast; Machine replies to the port in the request.
+				Network::BundleBroadcast bhandler(*pNetworkInterface(), 0);
 				if(!bhandler.good())
 				{
 					//ERROR_MSG("Components::findComponents: bhandler error!\n");
@@ -1249,31 +1333,30 @@ bool Components::findComponents()
 				}
 
 				bhandler.newMessage(MachineInterface::onFindInterfaceAddr);
-				MachineInterface::onFindInterfaceAddrArgs7::staticAddToBundle(bhandler, getUserUID(), getUsername(), 
-					componentType_, componentID_, findComponentType, pNetworkInterface()->intTcpAddr().ip, bhandler.epListen().addr().port);
-				
+				MachineInterface::onFindInterfaceAddrArgs7::staticAddToBundle(bhandler, getUserUID(), getUsername(),
+					componentType_, componentID_, findComponentType, pNetworkInterface()->intaddr().ip, bhandler.epListen().addr().port);
+
 				ENGINE_COMPONENT_INFO cinfos = ServerConfig::getSingleton().getKBMachine();
 				std::vector< std::string >::iterator machine_addresses_iter = cinfos.machine_addresses.begin();
 				for(; machine_addresses_iter != cinfos.machine_addresses.end(); ++machine_addresses_iter)
 					bhandler.addBroadCastAddress((*machine_addresses_iter));
-				
+
 				if(!bhandler.broadcast())
 				{
 					ERROR_MSG("Components::findComponents: broadcast error!\n");
 					return false;
 				}
-			
+
 				int32 timeout = 500000;
-				bool showerr = false;
 				MachineInterface::onBroadcastInterfaceArgs25 args;
 
-RESTART_RECV:
+	RESTART_RECV:
 
-				if(bhandler.receive(&args, 0, timeout, showerr))
+				// BundleBroadcast不了解当前目标和已缓存组件，由本层统一决定何时输出可诊断错误。
+				// BundleBroadcast does not know the current target or cached components, so this layer decides when a diagnostic error is warranted.
+				if(bhandler.receive(&args, 0, timeout, false))
 				{
 					bool isContinue = false;
-					bool foundTarget = false;
-					showerr = false;
 					timeout = 1000000;
 
 					do
@@ -1288,12 +1371,12 @@ RESTART_RECV:
 								break;
 							}
 						}
-						
+
 						if(args.componentIDEx != componentID_)
 						{
-							WARNING_MSG(fmt::format("Components::findComponents: msg.componentID {} != {}.\n", 
+							WARNING_MSG(fmt::format("Components::findComponents: msg.componentID {} != {}.\n",
 								args.componentIDEx, componentID_));
-							
+
 							args.componentIDEx = 0;
 							goto RESTART_RECV;
 						}
@@ -1305,40 +1388,21 @@ RESTART_RECV:
 							continue;
 						}
 
-						// 如果该组件已注册，跳过
-						if(Components::getSingleton().findComponent((COMPONENT_TYPE)args.componentType, args.componentID) != NULL)
-						{
-							isContinue = true;
-							continue;
-						}
+						INFO_MSG(fmt::format("Components::findComponents: found {}, addr:{}:{}\n",
+							COMPONENT_NAME_EX((COMPONENT_TYPE)args.componentType),
+							inet_ntoa((struct in_addr&)args.intaddr),
+							ntohs(args.intport)));
 
-						if(args.componentType == findComponentType)
-						{
-							foundTarget = true;
-							INFO_MSG(fmt::format("Components::findComponents: found {}, addr:{}:{}\n",
-								COMPONENT_NAME_EX((COMPONENT_TYPE)args.componentType),
-								inet_ntoa((struct in_addr&)args.intaddr),
-								ntohs(args.intport)));
-						}
-						else
-						{
-							DEBUG_MSG(fmt::format("Components::findComponents: found {}, addr:{}:{} (searching for {})\n",
-								COMPONENT_NAME_EX((COMPONENT_TYPE)args.componentType),
-								inet_ntoa((struct in_addr&)args.intaddr),
-								ntohs(args.intport),
-								COMPONENT_NAME_EX((COMPONENT_TYPE)findComponentType)));
-						}
-
-						Components::getSingleton().addComponent(args.uid, args.username.c_str(), 
+						Components::getSingleton().addComponent(args.uid, args.username.c_str(),
 							(KBEngine::COMPONENT_TYPE)args.componentType, args.componentID, args.globalorderid, args.grouporderid, args.gus,
-							args.intaddr, args.intport, args.extaddr, args.extport, args.extaddrEx, args.pid, args.cpu, args.mem, 
+							args.intaddr, args.intport, args.extaddr, args.extport, args.extaddrEx, args.pid, args.cpu, args.mem,
 							args.usedmem, args.extradata, args.extradata1, args.extradata2, args.extradata3);
 
 						isContinue = true;
 					}while(bhandler.pCurrPacket()->length() > 0);
 
 					// 防止接收到的数据不是想要的数据
-					if(foundTarget)
+					if(findComponentType == args.componentType)
 					{
 						// 这里做个特例， 是logger则优先连接上去， 这样可以尽早同步日志
 						if(findComponentType == (int8)LOGGER_TYPE)
@@ -1360,7 +1424,10 @@ RESTART_RECV:
 							}
 						}
 					}
-					
+
+					if(advanceFindIdx)
+						break;
+
 					goto RESTART_RECV;
 				}
 				else
@@ -1379,8 +1446,12 @@ RESTART_RECV:
 						continue;
 					}
 
-					// ERROR_MSG(fmt::format("Components::findComponents: receive error while finding {} after {} attempts.\n",
-					// 	COMPONENT_NAME_EX((COMPONENT_TYPE)findComponentType), maxReceiveAttempts));
+					if(reportTimeout)
+					{
+						ERROR_MSG(fmt::format(
+							"Components::findComponents: no response while finding {} after {} rounds ({} probes each); retrying.\n",
+							COMPONENT_NAME_EX((COMPONENT_TYPE)findComponentType), count, maxReceiveAttempts));
+					}
 
 					// 如果是这些辅助组件没找到则跳过
 					int helperComponentIdx = 0;
@@ -1406,7 +1477,7 @@ RESTART_RECV:
 
 					return false;
 				}
-			}
+				}
 
 			if(advanceFindIdx)
 				continue;
@@ -1433,8 +1504,32 @@ RESTART_RECV:
 				return false;
 			}
 
+			if (_pHandler && !_pHandler->canRegisterWith(static_cast<COMPONENT_TYPE>(findComponentType)))
+				return false;
+
 			INFO_MSG(fmt::format("Components::findComponents: register self to {}...\n",
 				COMPONENT_NAME_EX((COMPONENT_TYPE)findComponentType)));
+
+			ComponentInfos* target = findComponent(
+				static_cast<COMPONENT_TYPE>(findComponentType), getUserUID(), 0);
+			if (target != NULL && Security::isSingleRouteManagerPair(
+				componentType_, target->componentType) &&
+				!Security::shouldInitiateSingleRoute(componentType_, target->componentType))
+			{
+				// 非拨号方必须等首选入站 Channel 完成注册后再结束组件发现。
+				// 只跳过 connectComponent 而直接完成启动会留下短暂无路由窗口。
+				// The non-initiator must wait until the preferred inbound Channel is
+				// registered. Merely skipping connectComponent would finish startup
+				// with a transiently unroutable manager entry.
+				if (target->pChannel == NULL || target->pChannel->isDestroyed())
+					return false;
+
+				INFO_MSG(fmt::format(
+					"Components::findComponents: using designated inbound {}({}).\n",
+					COMPONENT_NAME_EX(target->componentType), target->cid));
+				findIdx_++;
+				return false;
+			}
 
 			if(connectComponent(static_cast<COMPONENT_TYPE>(findComponentType), getUserUID(), 0) != 0)
 			{
@@ -1475,11 +1570,12 @@ void Components::broadcastSelf()
 		if (dispatcher().hasBreakProcessing() || dispatcher().waitingBreakProcessing())
 			return;
 
-		srand(KBEngine::getSystemTime());
-		uint16 nport = KBE_PORT_START + (rand() % 1000);
-
 		// 向局域网内广播UDP包，提交自己的身份
-		Network::BundleBroadcast bhandler(*pNetworkInterface(), nport);
+		// Broadcast the component identity over UDP to the local network.
+		Network::BundleBroadcast bhandler(*pNetworkInterface(), 0);
+		// CellApp 和 CellAppMgr 在发现组件时也要处理运行许可，不能在补发身份时反复等回包。
+		if (componentType_ == CELLAPP_TYPE || componentType_ == CELLAPPMGR_TYPE)
+			bhandler.itry(0);
 
 		if (!bhandler.good())
 		{
@@ -1499,10 +1595,10 @@ void Components::broadcastSelf()
 		bhandler.newMessage(MachineInterface::onBroadcastInterface);
 		MachineInterface::onBroadcastInterfaceArgs25::staticAddToBundle(bhandler, getUserUID(), getUsername(),
 			componentType_, componentID_, cidex, g_componentGlobalOrder, g_componentGroupOrder, g_genuuid_sections,
-			pNetworkInterface()->intTcpAddr().ip, pNetworkInterface()->intTcpAddr().port,
-			pNetworkInterface()->extTcpAddr().ip, pNetworkInterface()->extTcpAddr().port, g_kbeSrvConfig.getConfig().externalAddress, getProcessPID(),
+			pNetworkInterface()->intaddr().ip, pNetworkInterface()->intaddr().port,
+			pNetworkInterface()->extaddr().ip, pNetworkInterface()->extaddr().port, g_kbeSrvConfig.getConfig().externalAddress, getProcessPID(),
 			SystemInfo::getSingleton().getCPUPerByPID(), 0.f, (uint32)SystemInfo::getSingleton().getMemUsedByPID(), 0, 0, extraData1_, extraData2_, extraData3_, extraData4_,
-			pNetworkInterface()->intTcpAddr().ip, bhandler.epListen().addr().port);
+			pNetworkInterface()->intaddr().ip, bhandler.epListen().addr().port);
 
 		ENGINE_COMPONENT_INFO cinfos = ServerConfig::getSingleton().getKBMachine();
 		std::vector< std::string >::iterator machine_addresses_iter = cinfos.machine_addresses.begin();
@@ -1543,11 +1639,11 @@ bool Components::process()
 			if(dispatcher().hasBreakProcessing() || dispatcher().waitingBreakProcessing())
 				return false;
 
-			srand(KBEngine::getSystemTime());
-			uint16 nport = KBE_PORT_START + (rand() % 1000);
-
 			// 向局域网内广播UDP包，提交自己的身份
-			Network::BundleBroadcast bhandler(*pNetworkInterface(), nport);
+			// Broadcast the component identity over UDP to the local network.
+			Network::BundleBroadcast bhandler(*pNetworkInterface(), 0);
+			// 身份探测只等待当前窗口；后续组件发现和注册会继续验证Machine及目标组件可达性。
+			// Identity probing waits for one window only; later discovery and registration continue validating Machine and target reachability.
 			bhandler.itry(0);
 
 			if (!bhandler.good())
@@ -1568,10 +1664,10 @@ bool Components::process()
 			bhandler.newMessage(MachineInterface::onBroadcastInterface);
 			MachineInterface::onBroadcastInterfaceArgs25::staticAddToBundle(bhandler, getUserUID(), getUsername(), 
 				componentType_, componentID_, cidex, g_componentGlobalOrder, g_componentGroupOrder, g_genuuid_sections,
-				pNetworkInterface()->intTcpAddr().ip, pNetworkInterface()->intTcpAddr().port,
-				pNetworkInterface()->extTcpAddr().ip, pNetworkInterface()->extTcpAddr().port, g_kbeSrvConfig.getConfig().externalAddress, getProcessPID(),
+				pNetworkInterface()->intaddr().ip, pNetworkInterface()->intaddr().port,
+				pNetworkInterface()->extaddr().ip, pNetworkInterface()->extaddr().port, g_kbeSrvConfig.getConfig().externalAddress, getProcessPID(),
 				SystemInfo::getSingleton().getCPUPerByPID(), 0.f, (uint32)SystemInfo::getSingleton().getMemUsedByPID(), 0, 0, extraData1_, extraData2_, extraData3_, extraData4_, 
-				pNetworkInterface()->intTcpAddr().ip, bhandler.epListen().addr().port);
+				pNetworkInterface()->intaddr().ip, bhandler.epListen().addr().port);
 			
 			ENGINE_COMPONENT_INFO cinfos = ServerConfig::getSingleton().getKBMachine();
 			std::vector< std::string >::iterator machine_addresses_iter = cinfos.machine_addresses.begin();
@@ -1630,6 +1726,8 @@ bool Components::process()
 
 		state_ = 1;
 
+		// 身份确认后立即启动第一轮发现，避免状态切换额外等待一秒。
+		// Start the first discovery round immediately after identity confirmation instead of waiting an extra second for the state transition.
 		if(!findComponents())
 			return true;
 	}
@@ -1639,10 +1737,19 @@ bool Components::process()
 			
 		if(timestamp() - lastTime > uint64(stampsPerSecond()))
 		{
+			// Machine may still be initializing when an early component performs its
+			// first identity broadcast. Rebroadcast while discovery is incomplete so
+			// late Machine startup can learn about this component without requiring a
+			// manual restart.
+			// 早启动组件首次身份广播时，Machine 可能还在初始化。发现未完成期间补发身份广播，
+			// 让后启动的 Machine 能重新记录该组件，避免必须手动重启。
+			broadcastSelf();
+
 			if(!findComponents())
 			{
-				if(state_ != 2)
-					lastTime = timestamp();
+				// 发现后半段可能在等待对端入站 Channel 完成注册；未节流会在主循环中自旋。
+				// The second discovery phase may wait for a peer inbound Channel; throttle it to avoid spinning the main loop.
+				lastTime = timestamp();
 
 				return true;
 			}

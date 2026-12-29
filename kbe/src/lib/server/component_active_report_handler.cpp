@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "component_active_report_handler.h"
@@ -12,8 +30,8 @@
 #include "../../server/baseapp/baseapp_interface.h"
 #include "../../server/cellapp/cellapp_interface.h"
 #include "../../server/dbmgr/dbmgr_interface.h"
-#include "../../server/tools/bots/bots_interface.h"
 #include "../../server/loginapp/loginapp_interface.h"
+#include "../../server/tools/bots/bots_interface.h"
 #include "../../server/tools/logger/logger_interface.h"
 #include "../../server/tools/interfaces/interfaces_interface.h"
 
@@ -54,8 +72,10 @@ void ComponentActiveReportHandler::handleTimeout(TimerHandle handle, void * arg)
 	{
 		case TIMEOUT_ACTIVE_TICK:
 		{
-			int8 findComponentTypes[] = {BASEAPPMGR_TYPE, CELLAPPMGR_TYPE, DBMGR_TYPE, CELLAPP_TYPE, 
-								BASEAPP_TYPE, LOGINAPP_TYPE, LOGGER_TYPE,BOTS_TYPE, UNKNOWN_COMPONENT_TYPE};
+			// Bots 参与内部组件表后也必须接收反向心跳，否则它只能报告自身存活却仍会判定服务端通道超时。
+			// Bots must receive reciprocal heartbeats after joining the internal registry, or it reports itself alive while still timing out server channels.
+			int8 findComponentTypes[] = {BASEAPPMGR_TYPE, CELLAPPMGR_TYPE, DBMGR_TYPE, CELLAPP_TYPE,
+								BASEAPP_TYPE, LOGINAPP_TYPE, LOGGER_TYPE, BOTS_TYPE, UNKNOWN_COMPONENT_TYPE};
 			
 			int ifind = 0;
 			while(findComponentTypes[ifind] != UNKNOWN_COMPONENT_TYPE)

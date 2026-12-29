@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "entity_table_mysql.h"
 #include "kbe_table_mysql.h"
@@ -11,21 +29,12 @@
 #include "db_interface/db_interface.h"
 #include "db_interface/entity_table.h"
 #include "network/fixed_messages.h"
-#include <limits>
 
 #ifndef CODE_INLINE
 #include "entity_table_mysql.inl"
 #endif
 
 namespace KBEngine { 
-namespace
-{
-inline unsigned long toMysqlLength(size_t v)
-{
-	KBE_ASSERT(v <= static_cast<size_t>(std::numeric_limits<unsigned long>::max()));
-	return static_cast<unsigned long>(v);
-}
-}
 
 // 同步成功时回调
 typedef void (*onSyncItemToDBSuccessPtr)(DBInterface*, const char*, const char*);
@@ -41,18 +50,14 @@ bool sync_item_to_db(DBInterface* pdbi,
 {
 	if(pData)
 	{
-
 		DBInterfaceMysql::TABLE_FIELDS* pTFData = static_cast<DBInterfaceMysql::TABLE_FIELDS*>(pData);
 		DBInterfaceMysql::TABLE_FIELDS::iterator iter = pTFData->find(itemName);
-
 		if(iter != pTFData->end())
 		{
 			MYSQL_TABLE_FIELD& tf = iter->second;
 			if (tf.type == sqlitemtype && ((tf.flags & ALL_MYSQL_SET_FLAGS) == itemflags))
 			{
-				// utf8mb4 每字符最大字节数是4，下面计算方式不适用，会导致每次启动，都重复同步一次UNICODE字段
-				//if ((length == 0) || (sqlitemtype == FIELD_TYPE_VAR_STRING ? (int32)length == tf.length / SYSTEM_CHARSET_MBMAXLEN /*Mysql将length放大了N倍*/ : 
-				if ((length == 0) || (sqlitemtype == FIELD_TYPE_VAR_STRING ? (int32)length == tf.char_length: 
+				if ((length == 0) || (sqlitemtype == FIELD_TYPE_VAR_STRING ? (int32)length == tf.char_length :
 					(int32)length == tf.length))
 					return true;
 			}
@@ -61,14 +66,14 @@ bool sync_item_to_db(DBInterface* pdbi,
 
 	DEBUG_MSG(fmt::format("syncToDB(): {}->{}({}).\n", tableName, itemName, datatype));
 
-	char __sql_str__[MAX_BUF];
-
-	kbe_snprintf(__sql_str__, MAX_BUF, "ALTER TABLE `" ENTITY_TABLE_PERFIX "_%s` ADD `%s` %s;",
-		tableName, itemName, datatype);	
+	// 字段说明可能显著增加DDL长度，动态字符串避免固定缓冲区静默截断出无效SQL。
+	// Field descriptions can substantially extend DDL, so a dynamic string prevents fixed-buffer truncation from producing invalid SQL.
+	std::string sql = fmt::format("ALTER TABLE `" ENTITY_TABLE_PERFIX "_{}` ADD `{}` {};",
+		tableName, itemName, datatype);
 
 	try
 	{
-		pdbi->query(__sql_str__, strlen(__sql_str__), false);	
+		pdbi->query(sql.c_str(), static_cast<uint32>(sql.size()), false);
 	}
 	catch(...)
 	{
@@ -77,12 +82,12 @@ bool sync_item_to_db(DBInterface* pdbi,
 	unsigned int mysql_errorno = pdbi->getlasterror();
 	if (mysql_errorno == 1060/* Duplicate column name */)
 	{
-		kbe_snprintf(__sql_str__, MAX_BUF, "ALTER TABLE `" ENTITY_TABLE_PERFIX "_%s` MODIFY COLUMN `%s` %s;",	
+		sql = fmt::format("ALTER TABLE `" ENTITY_TABLE_PERFIX "_{}` MODIFY COLUMN `{}` {};",
 			tableName, itemName, datatype);
 
 		try
 		{
-			if(pdbi->query(__sql_str__, strlen(__sql_str__), false))
+			if(pdbi->query(sql.c_str(), static_cast<uint32>(sql.size()), false))
 			{
 				if(callback)
 					(*callback)(pdbi, tableName, itemName);
@@ -98,7 +103,7 @@ bool sync_item_to_db(DBInterface* pdbi,
 			return false;
 		}
 	}
-	else if(mysql_errorno > 0)
+	else if (mysql_errorno > 0)
 	{
 		ERROR_MSG(fmt::format("syncToDB(1): {}->{}({}), error({}: {})\n lastQuery: {}.\n",
 			tableName, itemName, datatype, pdbi->getlasterror(), pdbi->getstrerror(), static_cast<DBInterfaceMysql*>(pdbi)->lastquery()));
@@ -150,13 +155,6 @@ bool EntityTableMysql::initialize(ScriptDefModule* sm, std::string name)
 	for(; iter != pdescrsMap.end(); ++iter)
 	{
 		PropertyDescription* pdescrs = iter->second;
-
-		// 如果某个实体没有cell部分， 而组件属性没有base部分则忽略
-		if (!sm->hasCell())
-		{
-			if (pdescrs->getDataType()->type() == DATA_TYPE_ENTITY_COMPONENT && !pdescrs->hasBase())
-				continue;
-		}
 
 		EntityTableItem* pETItem = this->createItem(pdescrs->getDataType()->getName(), pdescrs->getDefaultValStr());
 
@@ -376,50 +374,46 @@ bool EntityTableMysql::syncIndexToDB(DBInterface* pdbi)
 //-------------------------------------------------------------------------------------
 bool EntityTableMysql::syncToDB(DBInterface* pdbi)
 {
-	if (hasSync())
+	if(hasSync())
 		return true;
+
+	// DEBUG_MSG(fmt::format("EntityTableMysql::syncToDB(): {}.\n", tableName()));
 
 	char sql_str[SQL_BUF];
 	std::string exItems = "";
 
-	if (this->isChild())
+	if(this->isChild())
 		exItems = ", " TABLE_PARENTID_CONST_STR " bigint(20) unsigned NOT NULL, INDEX(" TABLE_PARENTID_CONST_STR ")";
 
-	char autoIncrement_str[MAX_BUF];
-	memset(autoIncrement_str, 0, sizeof(autoIncrement_str));
-
 	DBInterfaceMysql* mysqlDB = static_cast<DBInterfaceMysql*>(pdbi);
-
 	if (mysqlDB->isAutoIncrementDBID())
 	{
-		const char* autoIncrementInit = mysqlDB->getAutoIncrementInit();
-		if (autoIncrementInit != NULL && strlen(autoIncrementInit) > 0)
-			kbe_snprintf(autoIncrement_str, MAX_BUF, " AUTO_INCREMENT=%s", autoIncrementInit);
-
-		kbe_snprintf(sql_str, SQL_BUF,
-			"CREATE TABLE IF NOT EXISTS " ENTITY_TABLE_PERFIX "_%s "
-			"(id bigint(20) unsigned AUTO_INCREMENT, PRIMARY KEY idKey (id)%s)"
-			"ENGINE=" MYSQL_ENGINE_TYPE "%s",
-			tableName(), exItems.c_str(), autoIncrement_str);
+		kbe_snprintf(sql_str, SQL_BUF, "CREATE TABLE IF NOT EXISTS " ENTITY_TABLE_PERFIX "_%s "
+				"(id bigint(20) unsigned AUTO_INCREMENT, PRIMARY KEY idKey (id)%s)"
+			"ENGINE=" MYSQL_ENGINE_TYPE " AUTO_INCREMENT=%" PRIu64,
+			tableName(), exItems.c_str(), mysqlDB->autoIncrementInit());
 	}
 	else
 	{
-		kbe_snprintf(sql_str, SQL_BUF,
-			"CREATE TABLE IF NOT EXISTS " ENTITY_TABLE_PERFIX "_%s "
-			"(id bigint(20) unsigned NOT NULL, PRIMARY KEY idKey (id)%s)"
-			"ENGINE=" MYSQL_ENGINE_TYPE "%s",
-			tableName(), exItems.c_str(), autoIncrement_str);
+		// UUID64模式显式写入主键，因此表结构不能依赖AUTO_INCREMENT生成ID。
+		// UUID64 mode writes the primary key explicitly, so the schema must not rely on AUTO_INCREMENT.
+		kbe_snprintf(sql_str, SQL_BUF, "CREATE TABLE IF NOT EXISTS " ENTITY_TABLE_PERFIX "_%s "
+				"(id bigint(20) unsigned NOT NULL, PRIMARY KEY idKey (id)%s)"
+			"ENGINE=" MYSQL_ENGINE_TYPE,
+			tableName(), exItems.c_str());
 	}
 
 	try
 	{
 		bool ret = pdbi->query(sql_str, strlen(sql_str), false);
-		if (!ret)
+		if(!ret)
+		{
 			return false;
+		}
 	}
-	catch (...)
+	catch(...)
 	{
-		ERROR_MSG(fmt::format("EntityTableMysql::syncToDB(): error({}: {})\n lastQuery: {}.\n",
+		ERROR_MSG(fmt::format("EntityTableMysql::syncToDB(): error({}: {})\n lastQuery: {}.\n", 
 			pdbi->getlasterror(), pdbi->getstrerror(), static_cast<DBInterfaceMysql*>(pdbi)->lastquery()));
 
 		return false;
@@ -429,14 +423,13 @@ bool EntityTableMysql::syncToDB(DBInterface* pdbi)
 	static_cast<DBInterfaceMysql*>(pdbi)->getFields(outs, this->tableName());
 
 	ALL_MYSQL_SET_FLAGS |= NOT_NULL_FLAG;
-	sync_item_to_db(pdbi, "tinyint not null DEFAULT 0", this->tableName(),
-		TABLE_ITEM_PERFIX"_" TABLE_AUTOLOAD_CONST_STR, 0,
-		FIELD_TYPE_TINY, NOT_NULL_FLAG, (void*)&outs, &sync_autoload_item_index);
+	sync_item_to_db(pdbi, "tinyint not null DEFAULT 0", this->tableName(), TABLE_ITEM_PERFIX"_" TABLE_AUTOLOAD_CONST_STR, 0, 
+			FIELD_TYPE_TINY, NOT_NULL_FLAG, (void*)&outs, &sync_autoload_item_index);
 
 	EntityTable::TABLEITEM_MAP::iterator iter = tableItems_.begin();
-	for (; iter != tableItems_.end(); ++iter)
+	for(; iter != tableItems_.end(); ++iter)
 	{
-		if (!iter->second->syncToDB(pdbi, (void*)&outs))
+		if(!iter->second->syncToDB(pdbi, (void*)&outs))
 			return false;
 	}
 
@@ -447,13 +440,14 @@ bool EntityTableMysql::syncToDB(DBInterface* pdbi)
 
 	pdbi->getTableItemNames(ttablename.c_str(), dbTableItemNames);
 
+	// 检查是否有需要删除的表字段
 	std::vector<std::string>::iterator iter0 = dbTableItemNames.begin();
-	for (; iter0 != dbTableItemNames.end(); ++iter0)
+	for(; iter0 != dbTableItemNames.end(); ++iter0)
 	{
 		std::string tname = (*iter0);
-
-		if (tname == TABLE_ID_CONST_STR ||
-			tname == TABLE_ITEM_PERFIX"_" TABLE_AUTOLOAD_CONST_STR ||
+		
+		if(tname == TABLE_ID_CONST_STR || 
+			tname == TABLE_ITEM_PERFIX"_" TABLE_AUTOLOAD_CONST_STR || 
 			tname == TABLE_PARENTID_CONST_STR)
 		{
 			continue;
@@ -462,23 +456,24 @@ bool EntityTableMysql::syncToDB(DBInterface* pdbi)
 		EntityTable::TABLEITEM_MAP::iterator iter = tableItems_.begin();
 		bool found = false;
 
-		for (; iter != tableItems_.end(); ++iter)
+		for(; iter != tableItems_.end(); ++iter)
 		{
-			if (iter->second->isSameKey(tname))
+			if(iter->second->isSameKey(tname))
 			{
 				found = true;
 				break;
 			}
 		}
 
-		if (!found)
+		if(!found)
 		{
-			if (!pdbi->dropEntityTableItemFromDB(ttablename.c_str(), tname.c_str()))
+			if(!pdbi->dropEntityTableItemFromDB(ttablename.c_str(), tname.c_str()))
 				return false;
 		}
 	}
 
-	if (!syncIndexToDB(pdbi))
+	// 同步表索引
+	if(!syncIndexToDB(pdbi))
 		return false;
 
 	sync_ = true;
@@ -533,7 +528,7 @@ EntityTableItem* EntityTableMysql::createItem(std::string type, std::string defa
 		if(defaultVal.size() == 0)
 			defaultVal = "0";
 		
-		return new EntityTableItemMysql_DIGIT(type, fmt::format("tinyint(@DATALEN@) not null DEFAULT {} @COMMENT@ ", defaultVal),
+		return new EntityTableItemMysql_DIGIT(type, fmt::format("tinyint(@DATALEN@) not null DEFAULT {}", defaultVal),
 			4, NOT_NULL_FLAG, FIELD_TYPE_TINY);
 	}
 	else if(type == "INT16")
@@ -551,7 +546,7 @@ EntityTableItem* EntityTableMysql::createItem(std::string type, std::string defa
 		if(defaultVal.size() == 0)
 			defaultVal = "0";
 
-		return new EntityTableItemMysql_DIGIT(type, fmt::format("smallint(@DATALEN@) not null DEFAULT {} @COMMENT@ ", defaultVal), 
+		return new EntityTableItemMysql_DIGIT(type, fmt::format("smallint(@DATALEN@) not null DEFAULT {}", defaultVal), 
 			6, NOT_NULL_FLAG, FIELD_TYPE_SHORT);
 	}
 	else if(type == "INT32")
@@ -569,7 +564,7 @@ EntityTableItem* EntityTableMysql::createItem(std::string type, std::string defa
 		if(defaultVal.size() == 0)
 			defaultVal = "0";
 
-		return new EntityTableItemMysql_DIGIT(type, fmt::format("int(@DATALEN@) not null DEFAULT {} @COMMENT@ ", defaultVal), 
+		return new EntityTableItemMysql_DIGIT(type, fmt::format("int(@DATALEN@) not null DEFAULT {}", defaultVal), 
 			11, NOT_NULL_FLAG, FIELD_TYPE_LONG);
 	}
 	else if(type == "INT64")
@@ -587,7 +582,7 @@ EntityTableItem* EntityTableMysql::createItem(std::string type, std::string defa
 		if(defaultVal.size() == 0)
 			defaultVal = "0";
 
-		return new EntityTableItemMysql_DIGIT(type, fmt::format("bigint(@DATALEN@) not null DEFAULT {} @COMMENT@ ", defaultVal), 
+		return new EntityTableItemMysql_DIGIT(type, fmt::format("bigint(@DATALEN@) not null DEFAULT {}", defaultVal), 
 			20, NOT_NULL_FLAG, FIELD_TYPE_LONGLONG);
 	}
 	else if(type == "UINT8")
@@ -605,7 +600,7 @@ EntityTableItem* EntityTableMysql::createItem(std::string type, std::string defa
 		if(defaultVal.size() == 0)
 			defaultVal = "0";
 
-		return new EntityTableItemMysql_DIGIT(type, fmt::format("tinyint(@DATALEN@) unsigned not null DEFAULT {} @COMMENT@ ", defaultVal), 
+		return new EntityTableItemMysql_DIGIT(type, fmt::format("tinyint(@DATALEN@) unsigned not null DEFAULT {}", defaultVal), 
 			3, NOT_NULL_FLAG | UNSIGNED_FLAG, FIELD_TYPE_TINY);
 	}
 	else if(type == "UINT16")
@@ -623,7 +618,7 @@ EntityTableItem* EntityTableMysql::createItem(std::string type, std::string defa
 		if(defaultVal.size() == 0)
 			defaultVal = "0";
 
-		return new EntityTableItemMysql_DIGIT(type, fmt::format("smallint(@DATALEN@) unsigned not null DEFAULT {} @COMMENT@ ", defaultVal), 
+		return new EntityTableItemMysql_DIGIT(type, fmt::format("smallint(@DATALEN@) unsigned not null DEFAULT {}", defaultVal), 
 			5, NOT_NULL_FLAG | UNSIGNED_FLAG, FIELD_TYPE_SHORT);
 	}
 	else if(type == "UINT32")
@@ -641,7 +636,7 @@ EntityTableItem* EntityTableMysql::createItem(std::string type, std::string defa
 		if(defaultVal.size() == 0)
 			defaultVal = "0";
 
-		return new EntityTableItemMysql_DIGIT(type, fmt::format("int(@DATALEN@) unsigned not null DEFAULT {} @COMMENT@ ", defaultVal),
+		return new EntityTableItemMysql_DIGIT(type, fmt::format("int(@DATALEN@) unsigned not null DEFAULT {}", defaultVal),
 			10, NOT_NULL_FLAG | UNSIGNED_FLAG, FIELD_TYPE_LONG);
 	}
 	else if(type == "UINT64")
@@ -659,7 +654,7 @@ EntityTableItem* EntityTableMysql::createItem(std::string type, std::string defa
 		if(defaultVal.size() == 0)
 			defaultVal = "0";
 
-		return new EntityTableItemMysql_DIGIT(type, fmt::format("bigint(@DATALEN@) unsigned not null DEFAULT {} @COMMENT@ ", defaultVal), 
+		return new EntityTableItemMysql_DIGIT(type, fmt::format("bigint(@DATALEN@) unsigned not null DEFAULT {}", defaultVal), 
 			20, NOT_NULL_FLAG | UNSIGNED_FLAG, FIELD_TYPE_LONGLONG);
 	}
 	else if(type == "FLOAT")
@@ -677,7 +672,7 @@ EntityTableItem* EntityTableMysql::createItem(std::string type, std::string defa
 		if(defaultVal.size() == 0)
 			defaultVal = "0";
 
-		return new EntityTableItemMysql_DIGIT(type, fmt::format("float(@DATALEN@) not null DEFAULT {} @COMMENT@ ", defaultVal), 
+		return new EntityTableItemMysql_DIGIT(type, fmt::format("float(@DATALEN@) not null DEFAULT {}", defaultVal), 
 			0, NOT_NULL_FLAG, FIELD_TYPE_FLOAT);
 	}
 	else if(type == "DOUBLE")
@@ -695,38 +690,38 @@ EntityTableItem* EntityTableMysql::createItem(std::string type, std::string defa
 		if(defaultVal.size() == 0)
 			defaultVal = "0";
 
-		return new EntityTableItemMysql_DIGIT(type, fmt::format("double(@DATALEN@) not null DEFAULT {} @COMMENT@ ", defaultVal), 
+		return new EntityTableItemMysql_DIGIT(type, fmt::format("double(@DATALEN@) not null DEFAULT {}", defaultVal), 
 			0, NOT_NULL_FLAG, FIELD_TYPE_DOUBLE);
 	}
 	else if(type == "STRING")
 	{
-		return new EntityTableItemMysql_STRING(fmt::format("varchar(@DATALEN@) not null DEFAULT '{}' @COMMENT@ ", defaultVal), 
+		return new EntityTableItemMysql_STRING(fmt::format("varchar(@DATALEN@) not null DEFAULT '{}'", defaultVal), 
 			0, NOT_NULL_FLAG | BINARY_FLAG, FIELD_TYPE_VAR_STRING);
 	}
 	else if(type == "UNICODE")
 	{
-		return new EntityTableItemMysql_UNICODE(fmt::format("varchar(@DATALEN@) not null DEFAULT '{}' @COMMENT@ ", defaultVal), 
+		return new EntityTableItemMysql_UNICODE(fmt::format("varchar(@DATALEN@) not null DEFAULT '{}'", defaultVal), 
 			0, NOT_NULL_FLAG | BINARY_FLAG, FIELD_TYPE_VAR_STRING);
 	}
 	else if(type == "PYTHON")
 	{
-		return new EntityTableItemMysql_PYTHON("blob  @COMMENT@ ", 0, BINARY_FLAG | BLOB_FLAG, FIELD_TYPE_BLOB);
+		return new EntityTableItemMysql_PYTHON("blob", 0, BINARY_FLAG | BLOB_FLAG, FIELD_TYPE_BLOB);
 	}
 	else if(type == "PY_DICT")
 	{
-		return new EntityTableItemMysql_PYTHON("blob  @COMMENT@ ", 0, BINARY_FLAG | BLOB_FLAG, FIELD_TYPE_BLOB);
+		return new EntityTableItemMysql_PYTHON("blob", 0, BINARY_FLAG | BLOB_FLAG, FIELD_TYPE_BLOB);
 	}
 	else if(type == "PY_TUPLE")
 	{
-		return new EntityTableItemMysql_PYTHON("blob @COMMENT@ ", 0, BINARY_FLAG | BLOB_FLAG, FIELD_TYPE_BLOB);
+		return new EntityTableItemMysql_PYTHON("blob", 0, BINARY_FLAG | BLOB_FLAG, FIELD_TYPE_BLOB);
 	}
 	else if(type == "PY_LIST")
 	{
-		return new EntityTableItemMysql_PYTHON("blob @COMMENT@ ", 0, BINARY_FLAG | BLOB_FLAG, FIELD_TYPE_BLOB);
+		return new EntityTableItemMysql_PYTHON("blob", 0, BINARY_FLAG | BLOB_FLAG, FIELD_TYPE_BLOB);
 	}
 	else if(type == "BLOB")
 	{
-		return new EntityTableItemMysql_BLOB("blob @COMMENT@ ", 0, BINARY_FLAG | BLOB_FLAG, FIELD_TYPE_BLOB);
+		return new EntityTableItemMysql_BLOB("blob", 0, BINARY_FLAG | BLOB_FLAG, FIELD_TYPE_BLOB);
 	}
 	else if(type == "ARRAY")
 	{
@@ -752,22 +747,22 @@ EntityTableItem* EntityTableMysql::createItem(std::string type, std::string defa
 #else
 	else if(type == "VECTOR2")
 	{
-		return new EntityTableItemMysql_VECTOR2("float not null DEFAULT 0 @COMMENT@ ", 0, NOT_NULL_FLAG, FIELD_TYPE_FLOAT);
+		return new EntityTableItemMysql_VECTOR2("float not null DEFAULT 0", 0, NOT_NULL_FLAG, FIELD_TYPE_FLOAT);
 	}
 	else if(type == "VECTOR3")
 	{
-		return new EntityTableItemMysql_VECTOR3("float not null DEFAULT 0 @COMMENT@ ", 0, NOT_NULL_FLAG, FIELD_TYPE_FLOAT);
+		return new EntityTableItemMysql_VECTOR3("float not null DEFAULT 0", 0, NOT_NULL_FLAG, FIELD_TYPE_FLOAT);
 	}
 	else if(type == "VECTOR4")
 	{
-		return new EntityTableItemMysql_VECTOR4("float not null DEFAULT 0 @COMMENT@ ", 0, NOT_NULL_FLAG, FIELD_TYPE_FLOAT);
+		return new EntityTableItemMysql_VECTOR4("float not null DEFAULT 0", 0, NOT_NULL_FLAG, FIELD_TYPE_FLOAT);
 	}
 #endif
 	else if(type == "ENTITYCALL")
 	{
 		return new EntityTableItemMysql_ENTITYCALL("blob", 0, BINARY_FLAG | BLOB_FLAG, FIELD_TYPE_BLOB);
 	}
-	else if (type == "ENTITY_COMPONENT")
+	else if(type == "ENTITY_COMPONENT")
 	{
 		return new EntityTableItemMysql_Component("blob", 0, BINARY_FLAG | BLOB_FLAG, FIELD_TYPE_BLOB);
 	}
@@ -802,13 +797,16 @@ DBID EntityTableMysql::writeTable(DBInterface* pdbi, DBID dbid, int8 shouldAutoL
 	{
 		ENTITY_PROPERTY_UID pid;
 		ENTITY_PROPERTY_UID child_pid;
+
+		// 每条顶层记录固定包含父属性 UID 和实际表项 UID；普通属性的父 UID 为零。
+		// Every top-level record carries a parent UID and the actual table-item UID; normal properties use zero as the parent UID.
 		(*s) >> pid >> child_pid;
 		
 		EntityTableItem* pTableItem = this->findItem(child_pid);
 		if(pTableItem == NULL)
 		{
-			ERROR_MSG(fmt::format("EntityTable::writeTable: not found item[{}].\n", child_pid));
-			return dbid;
+			ERROR_MSG(fmt::format("EntityTable::writeTable: not found item[{}], parent item[{}].\n", child_pid, pid));
+			return 0;
 		}
 		
 		static_cast<EntityTableItemMysqlBase*>(pTableItem)->getWriteSqlItem(pdbi, s, context);
@@ -969,14 +967,12 @@ bool EntityTableItemMysql_VECTOR2::isSameKey(std::string key)
 //-------------------------------------------------------------------------------------
 bool EntityTableItemMysql_VECTOR2::syncToDB(DBInterface* pdbi, void* pData)
 {
-
-	KBEngine::strutil::kbe_replace(itemDBType_, "@COMMENT@", fmt::format("COMMENT '{}'", pPropertyDescription_ == nullptr ? "" : pPropertyDescription_->getDescriptionStr()).c_str());
-
-	if(!sync_item_to_db(pdbi, itemDBType_.c_str(), tableName_.c_str(), db_item_names_[0], 0, 
+	const std::string itemDBType = columnTypeWithComment(pdbi, itemDBType_);
+	if(!sync_item_to_db(pdbi, itemDBType.c_str(), tableName_.c_str(), db_item_names_[0], 0,
 		this->mysqlItemtype_, this->flags(), pData))
 		return false;
 
-	return sync_item_to_db(pdbi, itemDBType_.c_str(), tableName_.c_str(), db_item_names_[1], 0, 
+	return sync_item_to_db(pdbi, itemDBType.c_str(), tableName_.c_str(), db_item_names_[1], 0,
 		this->mysqlItemtype_, this->flags(), pData);
 }
 
@@ -1053,17 +1049,16 @@ bool EntityTableItemMysql_VECTOR3::isSameKey(std::string key)
 //-------------------------------------------------------------------------------------
 bool EntityTableItemMysql_VECTOR3::syncToDB(DBInterface* pdbi, void* pData)
 {
-
-	KBEngine::strutil::kbe_replace(itemDBType_, "@COMMENT@", fmt::format("COMMENT '{}'", pPropertyDescription_ == nullptr ? "" : pPropertyDescription_->getDescriptionStr()).c_str());
-	if(!sync_item_to_db(pdbi, itemDBType_.c_str(), tableName_.c_str(), db_item_names_[0], 0, 
+	const std::string itemDBType = columnTypeWithComment(pdbi, itemDBType_);
+	if(!sync_item_to_db(pdbi, itemDBType.c_str(), tableName_.c_str(), db_item_names_[0], 0,
 		this->mysqlItemtype_, this->flags(), pData))
 		return false;
 
-	if(!sync_item_to_db(pdbi, itemDBType_.c_str(), tableName_.c_str(), db_item_names_[1], 0, 
+	if(!sync_item_to_db(pdbi, itemDBType.c_str(), tableName_.c_str(), db_item_names_[1], 0,
 		this->mysqlItemtype_, this->flags(), pData))
 		return false;
 
-	return sync_item_to_db(pdbi, itemDBType_.c_str(), tableName_.c_str(), db_item_names_[2], 0, 
+	return sync_item_to_db(pdbi, itemDBType.c_str(), tableName_.c_str(), db_item_names_[2], 0,
 		this->mysqlItemtype_, this->flags(), pData);
 }
 
@@ -1138,19 +1133,17 @@ bool EntityTableItemMysql_VECTOR4::isSameKey(std::string key)
 //-------------------------------------------------------------------------------------
 bool EntityTableItemMysql_VECTOR4::syncToDB(DBInterface* pdbi, void* pData)
 {
-
-	KBEngine::strutil::kbe_replace(itemDBType_, "@COMMENT@", fmt::format("COMMENT '{}'", pPropertyDescription_ == nullptr ? "" : pPropertyDescription_->getDescriptionStr()).c_str());
-
-	if(!sync_item_to_db(pdbi, itemDBType_.c_str(), tableName_.c_str(), db_item_names_[0], 0, this->mysqlItemtype_, this->flags(), pData))
+	const std::string itemDBType = columnTypeWithComment(pdbi, itemDBType_);
+	if(!sync_item_to_db(pdbi, itemDBType.c_str(), tableName_.c_str(), db_item_names_[0], 0, this->mysqlItemtype_, this->flags(), pData))
 		return false;
 
-	if(!sync_item_to_db(pdbi, itemDBType_.c_str(), tableName_.c_str(), db_item_names_[1], 0, this->mysqlItemtype_, this->flags(), pData))
+	if(!sync_item_to_db(pdbi, itemDBType.c_str(), tableName_.c_str(), db_item_names_[1], 0, this->mysqlItemtype_, this->flags(), pData))
 		return false;
 
-	if(!sync_item_to_db(pdbi, itemDBType_.c_str(), tableName_.c_str(), db_item_names_[2], 0, this->mysqlItemtype_, this->flags(), pData))
+	if(!sync_item_to_db(pdbi, itemDBType.c_str(), tableName_.c_str(), db_item_names_[2], 0, this->mysqlItemtype_, this->flags(), pData))
 		return false;
 
-	return sync_item_to_db(pdbi, itemDBType_.c_str(), tableName_.c_str(), db_item_names_[3], 0, this->mysqlItemtype_, this->flags(), pData);
+	return sync_item_to_db(pdbi, itemDBType.c_str(), tableName_.c_str(), db_item_names_[3], 0, this->mysqlItemtype_, this->flags(), pData);
 }
 
 //-------------------------------------------------------------------------------------
@@ -1522,6 +1515,8 @@ void EntityTableItemMysql_FIXED_DICT::init_db_item_name(const char* exstrFlag)
 //-------------------------------------------------------------------------------------
 bool EntityTableItemMysql_Component::isSameKey(std::string key)
 {
+	// 组件自身没有主表列，键比较由组件子表中的实际字段完成。
+	// A component has no main-table column; its concrete child-table fields perform key matching.
 	return false;
 }
 
@@ -1529,51 +1524,49 @@ bool EntityTableItemMysql_Component::isSameKey(std::string key)
 bool EntityTableItemMysql_Component::initialize(const PropertyDescription* pPropertyDescription,
 	const DataType* pDataType, std::string name)
 {
-	bool ret = EntityTableItemMysqlBase::initialize(pPropertyDescription, pDataType, name);
-	if (!ret)
+	if (!EntityTableItemMysqlBase::initialize(pPropertyDescription, pDataType, name))
 		return false;
 
-	EntityComponentType* pEntityComponentType = const_cast<EntityComponentType*>(static_cast<const EntityComponentType*>(pDataType));
-	ScriptDefModule* pEntityComponentScriptDefModule = pEntityComponentType->pScriptDefModule();
+	EntityComponentType* pEntityComponentType = const_cast<EntityComponentType*>(
+		static_cast<const EntityComponentType*>(pDataType));
+	ScriptDefModule* pComponentModule = pEntityComponentType->pScriptDefModule();
+	EntityTableMysql* pParentTable = static_cast<EntityTableMysql*>(this->pParentTable());
+	EntityTableMysql* pTable = new EntityTableMysql(pParentTable->pEntityTables());
 
-	EntityTableMysql* pparentTable = static_cast<EntityTableMysql*>(this->pParentTable());
-	EntityTableMysql* pTable = new EntityTableMysql(pparentTable->pEntityTables());
-
-	std::string tableName = std::string(pparentTable->tableName()) + "_" + name;
-
-	pTable->tableName(tableName);
+	// 子表名同时包含宿主实体表和组件属性名，使同一组件类型可在实体中安全复用。
+	// The child-table name includes both the owning entity table and component property, allowing safe reuse of one component type.
+	pTable->tableName(std::string(pParentTable->tableName()) + "_" + name);
 	pTable->isChild(true);
 
-	ScriptDefModule* pScriptDefModule = EntityDef::findScriptModule(pparentTable->tableName(), false);
+	ScriptDefModule* pOwnerModule = EntityDef::findScriptModule(pParentTable->tableName());
+	ScriptDefModule::PROPERTYDESCRIPTION_MAP& propertyDescriptions =
+		pComponentModule->getPersistentPropertyDescriptions();
 
-	ScriptDefModule::PROPERTYDESCRIPTION_MAP& pdescrsMap = pEntityComponentScriptDefModule->getPersistentPropertyDescriptions();
-	ScriptDefModule::PROPERTYDESCRIPTION_MAP::const_iterator iter = pdescrsMap.begin();
-
-	for (; iter != pdescrsMap.end(); ++iter)
+	for (ScriptDefModule::PROPERTYDESCRIPTION_MAP::const_iterator iter = propertyDescriptions.begin();
+		iter != propertyDescriptions.end(); ++iter)
 	{
-		PropertyDescription* pdescrs = iter->second;
+		PropertyDescription* pDescription = iter->second;
 
-		if (!pScriptDefModule->hasCell() && pdescrs->hasCell() && !pdescrs->hasBase())
-		{
+		// 无 Cell 部分的宿主不会产生纯 Cell 组件数据，建表时必须采用与写流相同的过滤规则。
+		// An owner without a Cell part cannot produce Cell-only component data, so schema creation must mirror stream filtering.
+		if (!pOwnerModule->hasCell() && pDescription->hasCell() && !pDescription->hasBase())
 			continue;
-		}
 
-		EntityTableItem* pETItem = pparentTable->createItem(pdescrs->getDataType()->getName(), pdescrs->getDefaultValStr());
+		EntityTableItem* pItem = pParentTable->createItem(
+			pDescription->getDataType()->getName(), pDescription->getDefaultValStr());
+		pItem->pParentTable(pParentTable);
+		pItem->utype(pDescription->getUType());
+		pItem->tableName(pTable->tableName());
+		pItem->pParentTableItem(this);
 
-		pETItem->pParentTable(pparentTable);
-		pETItem->utype(pdescrs->getUType());
-		pETItem->tableName(pTable->tableName());
-		pETItem->pParentTableItem(this);
-
-		bool ret = pETItem->initialize(pdescrs, pdescrs->getDataType(), pdescrs->getName());
-
-		if (!ret)
+		if (!pItem->initialize(pDescription, pDescription->getDataType(), pDescription->getName()))
 		{
-			delete pETItem;
+			delete pItem;
+			delete pTable;
 			return false;
 		}
 
-		pTable->addItem(pETItem);
+		pTable->addItem(pItem);
 	}
 
 	pChildTable_ = pTable;
@@ -1584,67 +1577,62 @@ bool EntityTableItemMysql_Component::initialize(const PropertyDescription* pProp
 //-------------------------------------------------------------------------------------
 bool EntityTableItemMysql_Component::syncToDB(DBInterface* pdbi, void* pData)
 {
-	// 所有的表都会在bool EntityTables::syncToDB(DBInterface* pdbi)中被同步（包括子表），因此无需再做一次同步
-	//if(pChildTable_)
-	//	return pChildTable_->syncToDB(pdbi);
+	// EntityTables 统一同步主表与全部子表，这里不能重复执行 DDL。
+	// EntityTables synchronizes the main table and every child table, so this item must not issue duplicate DDL.
 	return true;
 }
 
 //-------------------------------------------------------------------------------------
 void EntityTableItemMysql_Component::addToStream(MemoryStream* s, mysql::DBContext& context, DBID resultDBID)
 {
-	if (pChildTable_)
+	if (!pChildTable_)
+		return;
+
+	for (mysql::DBContext::DB_RW_CONTEXTS::iterator iter = context.optable.begin();
+		iter != context.optable.end(); ++iter)
 	{
-		mysql::DBContext::DB_RW_CONTEXTS::iterator iter = context.optable.begin();
-		for (; iter != context.optable.end(); ++iter)
+		if (pChildTable_->tableName() != iter->first)
+			continue;
+
+		std::vector<DBID>& dbids = iter->second->dbids[resultDBID];
+
+		// 旧实体可能早于组件定义而已存档；显式存在位让加载端能够改用组件默认值。
+		// An archived entity may predate the component definition; the explicit presence bit lets the loader use component defaults.
+		bool foundData = !dbids.empty();
+		(*s) << foundData;
+
+		if (foundData)
 		{
-			if (pChildTable_->tableName() == iter->first)
-			{
-				std::vector<DBID>& dbids = iter->second->dbids[resultDBID];
-
-				// 如果一个实体已经存档，开发中又对实体加入了组件，那么数据库中此时是没有数据的，加载实体时需要对这样的情况做一些判断
-				// 例如：实体加载时重新写入组件默认数据值
-				bool foundData = dbids.size() > 0;
-				(*s) << foundData;
-
-				if (foundData)
-				{
-					// 理论上一定是不会大于1个的
-					KBE_ASSERT(dbids.size() == 1);
-					static_cast<EntityTableMysql*>(pChildTable_)->addToStream(s, *iter->second.get(), dbids[0]);
-				}
-
-				return;
-			}
+			// 一个实体组件属性在其子表中只能对应一行。
+			// One entity component property may correspond to only one row in its child table.
+			KBE_ASSERT(dbids.size() == 1);
+			static_cast<EntityTableMysql*>(pChildTable_)->addToStream(s, *iter->second.get(), dbids[0]);
 		}
+
+		return;
 	}
 }
 
 //-------------------------------------------------------------------------------------
-void EntityTableItemMysql_Component::getWriteSqlItem(DBInterface* pdbi, MemoryStream* s, mysql::DBContext& context)
+void EntityTableItemMysql_Component::getWriteSqlItem(DBInterface* pdbi, MemoryStream* s,
+	mysql::DBContext& context)
 {
 	if (pChildTable_)
-	{
 		static_cast<EntityTableMysql*>(pChildTable_)->getWriteSqlItem(pdbi, s, context);
-	}
 }
 
 //-------------------------------------------------------------------------------------
 void EntityTableItemMysql_Component::getReadSqlItem(mysql::DBContext& context)
 {
 	if (pChildTable_)
-	{
 		static_cast<EntityTableMysql*>(pChildTable_)->getReadSqlItem(context);
-	}
 }
 
 //-------------------------------------------------------------------------------------
 void EntityTableItemMysql_Component::init_db_item_name(const char* exstrFlag)
 {
 	if (pChildTable_)
-	{
 		static_cast<EntityTableMysql*>(pChildTable_)->init_db_item_name();
-	}
 }
 
 //-------------------------------------------------------------------------------------
@@ -1660,34 +1648,51 @@ bool EntityTableItemMysqlBase::initialize(const PropertyDescription* pPropertyDe
 }
 
 //-------------------------------------------------------------------------------------
+std::string EntityTableItemMysqlBase::columnTypeWithComment(DBInterface* pdbi,
+	const std::string& itemDBType) const
+{
+	if (!pPropertyDescription_ || !pPropertyDescription_->getDescriptionStr()[0])
+		return itemDBType;
+
+	const std::string description = pPropertyDescription_->getDescriptionStr();
+	std::vector<char> escapedDescription(description.size() * 2 + 1, '\0');
+	const unsigned long escapedLength = KBEngine::mysql_real_escape_string(
+		static_cast<DBInterfaceMysql*>(pdbi)->mysql(), &escapedDescription[0],
+		description.c_str(), static_cast<unsigned long>(description.size()));
+
+	// 转义必须使用当前连接的字符集规则；局部返回值保证重复同步不会永久改写itemDBType_模板。
+	// Escaping must follow the active connection character set; returning a local value keeps repeated synchronization from permanently rewriting itemDBType_.
+	return fmt::format("{} COMMENT '{}'", itemDBType,
+		std::string(&escapedDescription[0], escapedLength));
+}
+
+//-------------------------------------------------------------------------------------
 bool EntityTableItemMysql_DIGIT::syncToDB(DBInterface* pdbi, void* pData)
 {
+	std::string itemDBType = itemDBType_;
 
 	if(datalength_ == 0)
 	{
-		KBEngine::strutil::kbe_replace(itemDBType_, "(@DATALEN@)", "");
-		KBEngine::strutil::kbe_replace(itemDBType_, "@COMMENT@", fmt::format("COMMENT '{}'", pPropertyDescription_ == nullptr ? "" : pPropertyDescription_->getDescriptionStr()).c_str());
-		return sync_item_to_db(pdbi, itemDBType_.c_str(), tableName_.c_str(), 
+		KBEngine::strutil::kbe_replace(itemDBType, "(@DATALEN@)", "");
+		itemDBType = columnTypeWithComment(pdbi, itemDBType);
+		return sync_item_to_db(pdbi, itemDBType.c_str(), tableName_.c_str(),
 			db_item_name(), datalength_, this->mysqlItemtype_, this->flags(), pData);
 	}
 
 	uint32 length = pPropertyDescription_->getDatabaseLength();
-	char sql_str[SQL_BUF];
 
 	if (length <= 0)
 	{
-		KBEngine::strutil::kbe_replace(itemDBType_, "(@DATALEN@)", "");
-		KBEngine::strutil::kbe_replace(itemDBType_, "@COMMENT@", fmt::format("COMMENT '{}'", pPropertyDescription_ == nullptr ? "" : pPropertyDescription_->getDescriptionStr()).c_str());
-		kbe_snprintf(sql_str, SQL_BUF, "%s", itemDBType_.c_str());
+		KBEngine::strutil::kbe_replace(itemDBType, "(@DATALEN@)", "");
 	}
 	else
 	{
-		KBEngine::strutil::kbe_replace(itemDBType_, "@DATALEN@", fmt::format("{}", length).c_str());
-		KBEngine::strutil::kbe_replace(itemDBType_, "@COMMENT@", fmt::format("COMMENT '{}'", pPropertyDescription_ == nullptr ? "" : pPropertyDescription_->getDescriptionStr()).c_str());
-		kbe_snprintf(sql_str, SQL_BUF, "%s", itemDBType_.c_str());
+		KBEngine::strutil::kbe_replace(itemDBType, "@DATALEN@", fmt::format("{}", length).c_str());
 	}
 
-	return sync_item_to_db(pdbi, sql_str, tableName_.c_str(), db_item_name(), length, this->mysqlItemtype_, this->flags(), pData);
+	itemDBType = columnTypeWithComment(pdbi, itemDBType);
+	return sync_item_to_db(pdbi, itemDBType.c_str(), tableName_.c_str(), db_item_name(), length,
+		this->mysqlItemtype_, this->flags(), pData);
 }
 
 //-------------------------------------------------------------------------------------
@@ -1848,7 +1853,7 @@ void EntityTableItemMysql_DIGIT::getReadSqlItem(mysql::DBContext& context)
 bool EntityTableItemMysql_STRING::syncToDB(DBInterface* pdbi, void* pData)
 {
 	uint32 length = pPropertyDescription_->getDatabaseLength();
-	char sql_str[SQL_BUF];
+	std::string itemDBType = itemDBType_;
 
 	// 如果父表Item是个固定字典，那么需要判断当前item有无在固定字典中设置DatabaseLength
 	if (this->pParentTableItem() && this->pParentTableItem()->type() == TABLE_ITEM_TYPE_FIXEDDICT)
@@ -1862,11 +1867,10 @@ bool EntityTableItemMysql_STRING::syncToDB(DBInterface* pdbi, void* pData)
 		length = 255;
 	}
 
-	KBEngine::strutil::kbe_replace(itemDBType_, "@DATALEN@", fmt::format("{}", length).c_str());
-	KBEngine::strutil::kbe_replace(itemDBType_, "@COMMENT@", fmt::format("COMMENT '{}'", pPropertyDescription_ == nullptr ? "" : pPropertyDescription_->getDescriptionStr()).c_str());
-	kbe_snprintf(sql_str, SQL_BUF, "%s", itemDBType_.c_str());
+	KBEngine::strutil::kbe_replace(itemDBType, "@DATALEN@", fmt::format("{}", length).c_str());
+	itemDBType = columnTypeWithComment(pdbi, itemDBType);
 
-	return sync_item_to_db(pdbi, sql_str, tableName_.c_str(), db_item_name(), length, 
+	return sync_item_to_db(pdbi, itemDBType.c_str(), tableName_.c_str(), db_item_name(), length,
 		this->mysqlItemtype_, this->flags(), pData);
 }
 
@@ -1895,8 +1899,8 @@ void EntityTableItemMysql_STRING::getWriteSqlItem(DBInterface* pdbi,
 	char* tbuf = new char[val.size() * 2 + 1];
 	memset(tbuf, 0, val.size() * 2 + 1);
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, val.c_str(), toMysqlLength(val.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, val.c_str(), val.size());
 
 	pSotvs->extraDatas += tbuf;
 	pSotvs->extraDatas += "\"";
@@ -1921,7 +1925,7 @@ void EntityTableItemMysql_STRING::getReadSqlItem(mysql::DBContext& context)
 bool EntityTableItemMysql_UNICODE::syncToDB(DBInterface* pdbi, void* pData)
 {
 	uint32 length = pPropertyDescription_->getDatabaseLength();
-	char sql_str[SQL_BUF];
+	std::string itemDBType = itemDBType_;
 
 	// 如果父表Item是个固定字典，那么需要判断当前item有无在固定字典中设置DatabaseLength
 	if (this->pParentTableItem() && this->pParentTableItem()->type() == TABLE_ITEM_TYPE_FIXEDDICT)
@@ -1935,11 +1939,10 @@ bool EntityTableItemMysql_UNICODE::syncToDB(DBInterface* pdbi, void* pData)
 		length = 255;
 	}
 
-	KBEngine::strutil::kbe_replace(itemDBType_, "@DATALEN@", fmt::format("{}", length).c_str());
-	KBEngine::strutil::kbe_replace(itemDBType_, "@COMMENT@", fmt::format("COMMENT '{}'", pPropertyDescription_ == nullptr ? "" : pPropertyDescription_->getDescriptionStr()).c_str());
-	kbe_snprintf(sql_str, SQL_BUF, "%s", itemDBType_.c_str());
+	KBEngine::strutil::kbe_replace(itemDBType, "@DATALEN@", fmt::format("{}", length).c_str());
+	itemDBType = columnTypeWithComment(pdbi, itemDBType);
 
-	return sync_item_to_db(pdbi, sql_str, tableName_.c_str(), db_item_name(), length, 
+	return sync_item_to_db(pdbi, itemDBType.c_str(), tableName_.c_str(), db_item_name(), length,
 		this->mysqlItemtype_, this->flags(), pData);
 }
 
@@ -1966,8 +1969,8 @@ void EntityTableItemMysql_UNICODE::getWriteSqlItem(DBInterface* pdbi, MemoryStre
 	char* tbuf = new char[val.size() * 2 + 1];
 	memset(tbuf, 0, val.size() * 2 + 1);
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, val.c_str(), toMysqlLength(val.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, val.c_str(), val.size());
 	
 	pSotvs->extraDatas = "\"";
 	pSotvs->extraDatas += tbuf;
@@ -1991,9 +1994,8 @@ void EntityTableItemMysql_UNICODE::getReadSqlItem(mysql::DBContext& context)
 //-------------------------------------------------------------------------------------
 bool EntityTableItemMysql_BLOB::syncToDB(DBInterface* pdbi, void* pData)
 {
-
-	KBEngine::strutil::kbe_replace(itemDBType_, "@COMMENT@", fmt::format("COMMENT '{}'", pPropertyDescription_ == nullptr ? "" : pPropertyDescription_->getDescriptionStr()).c_str());
-	return sync_item_to_db(pdbi, itemDBType_.c_str(), tableName_.c_str(), db_item_name(), 0, 
+	const std::string itemDBType = columnTypeWithComment(pdbi, itemDBType_);
+	return sync_item_to_db(pdbi, itemDBType.c_str(), tableName_.c_str(), db_item_name(), 0,
 		this->mysqlItemtype_, this->flags(), pData);
 }
 
@@ -2003,8 +2005,7 @@ void EntityTableItemMysql_BLOB::addToStream(MemoryStream* s, mysql::DBContext& c
 	std::pair< std::vector<std::string>::size_type, std::vector<std::string> >& resultDatas = context.results[resultDBID];
 	std::string& datas = resultDatas.second[resultDatas.first++];
 
-	KBE_ASSERT(datas.size() <= static_cast<size_t>(std::numeric_limits<KBEngine::ArraySize>::max()));
-	s->appendBlob(datas.data(), static_cast<KBEngine::ArraySize>(datas.size()));
+	s->appendBlob(datas.data(), datas.size());
 }
 
 //-------------------------------------------------------------------------------------
@@ -2021,8 +2022,8 @@ void EntityTableItemMysql_BLOB::getWriteSqlItem(DBInterface* pdbi, MemoryStream*
 	char* tbuf = new char[val.size() * 2 + 1];
 	memset(tbuf, 0, val.size() * 2 + 1);
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, val.data(), toMysqlLength(val.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, val.data(), val.size());
 
 	pSotvs->extraDatas = "\"";
 	pSotvs->extraDatas += tbuf;
@@ -2046,9 +2047,8 @@ void EntityTableItemMysql_BLOB::getReadSqlItem(mysql::DBContext& context)
 //-------------------------------------------------------------------------------------
 bool EntityTableItemMysql_PYTHON::syncToDB(DBInterface* pdbi, void* pData)
 {
-
-	KBEngine::strutil::kbe_replace(itemDBType_, "@COMMENT@", fmt::format("COMMENT '{}'", pPropertyDescription_ == nullptr ? "" : pPropertyDescription_->getDescriptionStr()).c_str());
-	return sync_item_to_db(pdbi, itemDBType_.c_str(), tableName_.c_str(), db_item_name(), 0, 
+	const std::string itemDBType = columnTypeWithComment(pdbi, itemDBType_);
+	return sync_item_to_db(pdbi, itemDBType.c_str(), tableName_.c_str(), db_item_name(), 0,
 		this->mysqlItemtype_, this->flags(), pData);
 }
 
@@ -2075,8 +2075,8 @@ void EntityTableItemMysql_PYTHON::getWriteSqlItem(DBInterface* pdbi, MemoryStrea
 	char* tbuf = new char[val.size() * 2 + 1];
 	memset(tbuf, 0, val.size() * 2 + 1);
 
-	mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
-		tbuf, val.c_str(), toMysqlLength(val.size()));
+	KBEngine::mysql_real_escape_string(static_cast<DBInterfaceMysql*>(pdbi)->mysql(), 
+		tbuf, val.c_str(), val.size());
 
 	pSotvs->extraDatas = "\"";
 	pSotvs->extraDatas += tbuf;

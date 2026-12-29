@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_PACKET_READER_H
 #define KBE_PACKET_READER_H
@@ -61,6 +79,13 @@ protected:
 
 	Network::MessageID			currMsgID_;
 	Network::MessageLength1		currMsgLen_;
+	// 区分消息ID是否跨包读取，以便协议错误日志准确标记原始字节窗口中的故障位置。
+	// Track fragmented message IDs so protocol-error logs can mark the correct focus within the raw byte window.
+	bool						currMsgIDFragmented_;
+	// 保留上一条成功完成的消息边界，未知消息ID出现时可直接定位首个破坏字节流的前驱消息。
+	// Retain the last completed boundary so an unknown message ID identifies the predecessor that first corrupted the byte stream.
+	Network::MessageID			lastCompletedMsgID_;
+	Network::MessageLength1		lastCompletedMsgLen_;
 	
 	Channel*					pChannel_;
 };

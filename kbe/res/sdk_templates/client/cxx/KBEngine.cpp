@@ -172,7 +172,7 @@ void KBEngineApp::installEvents()
 		login(data.username, data.password, data.datas);
 	});
 
-	KBENGINE_REGISTER_EVENT_IN_OVERRIDE_FUNC(KBEventTypes::logout, KBEventTypes::logout, [this](std::shared_ptr<UKBEventData> pEventData)
+	KBENGINE_REGISTER_EVENT_IN_OVERRIDE_FUNC(KBEventTypes::logout, KBEventTypes::logout, [this](std::shared_ptr<UKBEventData>)
 	{
 		logout();
 	});
@@ -183,7 +183,7 @@ void KBEngineApp::installEvents()
 		createAccount(data.username, data.password, data.datas);
 	});
 
-	KBENGINE_REGISTER_EVENT_IN_OVERRIDE_FUNC(KBEventTypes::reloginBaseapp, KBEventTypes::reloginBaseapp, [this](std::shared_ptr<UKBEventData> pEventData)
+	KBENGINE_REGISTER_EVENT_IN_OVERRIDE_FUNC(KBEventTypes::reloginBaseapp, KBEventTypes::reloginBaseapp, [this](std::shared_ptr<UKBEventData>)
 	{
 		reloginBaseapp();
 	});
@@ -207,7 +207,7 @@ void KBEngineApp::installEvents()
 	});
 
 	// 内部事件
-	KBENGINE_REGISTER_EVENT_IN_OVERRIDE_FUNC("_closeNetwork", "_closeNetwork", [this](std::shared_ptr<UKBEventData> pEventData)
+	KBENGINE_REGISTER_EVENT_IN_OVERRIDE_FUNC("_closeNetwork", "_closeNetwork", [this](std::shared_ptr<UKBEventData>)
 	{
 		_closeNetwork();
 	});
@@ -668,19 +668,6 @@ void KBEngineApp::Client_onScriptVersionNotMatch(MemoryStream& stream)
 	KBENGINE_EVENT_FIRE_ALL(KBEventTypes::onScriptVersionNotMatch, pEventData);
 }
 
-void KBEngineApp::Client_onImportClientSDK(MemoryStream& stream)
-{
-	// UKBEventData_onImportClientSDK* pEventData = NewObject<UKBEventData_onImportClientSDK>();
-	auto pEventData = std::make_shared<UKBEventData_onImportClientSDK>();
-
-	pEventData->remainingFiles = stream.readInt32();
-	pEventData->fileName = stream.readString();
-	pEventData->fileSize = stream.readInt32();
-	stream.readBlob(pEventData->fileDatas);
-
-	KBENGINE_EVENT_FIRE_ALL("onImportClientSDK", pEventData);
-}
-
 void KBEngineApp::Client_onKicked(uint16 failedcode)
 {
 	DEBUG_MSG("KBEngineApp::Client_onKicked(): failedcode=%d, %s", failedcode, serverErr(failedcode).c_str());
@@ -774,7 +761,7 @@ void KBEngineApp::login_loginapp(bool noconnect)
 	if (noconnect)
 	{
 		reset();
-		pNetworkInterface_->connectTo(pArgs_->ip, pArgs_->port, this, 0);
+		pNetworkInterface_->connectTo(pArgs_->ip, checkedUint16(pArgs_->port, "KBEngineArgs.port"), this, static_cast<uint16>(0));
 	}
 	else
 	{
@@ -906,6 +893,9 @@ void KBEngineApp::reloginBaseapp()
 	// UKBEventData_onReloginBaseapp* pEventData = NewObject<UKBEventData_onReloginBaseapp>();
 	KBENGINE_EVENT_FIRE_ALL(KBEventTypes::onReloginBaseapp, pEventData);
 
+	// close() 会释放消息解析器，且断线后服务端的 UDP 可用性可能已经变化；重建接口可同时恢复解析状态并重新选择 TCP/KCP。
+	// close() releases message parsers and UDP availability may change after a disconnect; rebuilding restores parser state and reselects TCP or KCP.
+	initNetwork();
 	pNetworkInterface_->connectTo(baseappIP_, (!pArgs_->forceDisableUDP && baseappUdpPort_ > 0) ? baseappUdpPort_ : baseappTcpPort_, this, 3);
 }
 
@@ -955,7 +945,7 @@ void KBEngineApp::Client_onReloginBaseappFailed(uint16 failedcode)
 void KBEngineApp::Client_onReloginBaseappSuccessfully(MemoryStream& stream)
 {
 	stream >> entity_uuid_;
-	ERROR_MSG("KBEngineApp::Client_onReloginBaseappSuccessfully(): name(%s)!", username_.c_str());
+	INFO_MSG("KBEngineApp::Client_onReloginBaseappSuccessfully(): name(%s)!", username_.c_str());
 	// UKBEventData_onReloginBaseappSuccessfully* pEventData = NewObject<UKBEventData_onReloginBaseappSuccessfully>();
 	auto pEventData = std::make_shared<UKBEventData_onReloginBaseappSuccessfully>();
 	KBENGINE_EVENT_FIRE_ALL(KBEventTypes::onReloginBaseappSuccessfully, pEventData);
@@ -1063,6 +1053,14 @@ ENTITY_ID KBEngineApp::getViewEntityIDFromStream(MemoryStream& stream)
 void KBEngineApp::Client_onUpdatePropertysOptimized(MemoryStream& stream)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(stream);
+	if (eid == 0)
+	{
+		// An unresolved alias is stale and must not create an entity-zero cache entry.
+		// 别名无法解析时属于过期更新，不能为实体 0 创建缓存。
+		stream.done();
+		return;
+	}
+
 	onUpdatePropertys_(eid, stream);
 }
 
@@ -1082,13 +1080,18 @@ void KBEngineApp::onUpdatePropertys_(ENTITY_ID eid, MemoryStream& stream)
 		MemoryStream** entityMessageFind = bufferedCreateEntityMessages_.Find(eid);
 		if (entityMessageFind)
 		{
-			ERROR_MSG("KBEngineApp::onUpdatePropertys_(): entity(%d) not found!", eid);
+			// Generated readers already consume property records until the stream is empty,
+			// so retaining every pre-EnterWorld payload preserves wire order without framing.
+			// 按线序保留 EnterWorld 前收到的全部属性 payload，生成代码会按长度连续消费。
+			(*entityMessageFind)->append(stream.data(), stream.rpos(), stream.length());
 			return;
 		}
 
 		MemoryStream* stream1 = MemoryStream::createObject();
-		stream1->append(stream);
-		stream1->rpos(stream.rpos() - 4);
+		// Normalize normal and optimized messages to the same replay header.
+		// 统一普通消息和优化消息的缓存头，确保二者使用相同的回放路径。
+		stream1->writeInt32(eid);
+		stream1->append(stream.data(), stream.rpos(), stream.length());
 		bufferedCreateEntityMessages_.Add(eid, stream1);
 		return;
 	}
@@ -1212,7 +1215,7 @@ void KBEngineApp::Client_setSpaceData(uint32 spaceID, const KBString& key, const
 	KBENGINE_EVENT_FIRE_OUT(KBEventTypes::onSetSpaceData, pEventData);
 }
 
-void KBEngineApp::Client_delSpaceData(uint32 spaceID, const KBString& key)
+void KBEngineApp::Client_delSpaceData(uint32, const KBString& key)
 {
 	DEBUG_MSG("KBEngineApp::Client_delSpaceData(): spaceID(%d), key(%s)!", spaceID_, *key);
 
@@ -1260,7 +1263,7 @@ void KBEngineApp::resetpassword_loginapp(bool noconnect)
 	if (noconnect)
 	{
 		reset();
-		pNetworkInterface_->connectTo(pArgs_->ip, pArgs_->port, this, 4);
+		pNetworkInterface_->connectTo(pArgs_->ip, checkedUint16(pArgs_->port, "KBEngineArgs.port"), this, static_cast<uint16>(4));
 	}
 	else
 	{
@@ -1341,7 +1344,7 @@ void KBEngineApp::createAccount_loginapp(bool noconnect)
 	if (noconnect)
 	{
 		reset();
-		pNetworkInterface_->connectTo(pArgs_->ip, pArgs_->port, this, 1);
+		pNetworkInterface_->connectTo(pArgs_->ip, checkedUint16(pArgs_->port, "KBEngineArgs.port"), this, static_cast<uint16>(1));
 	}
 	else
 	{

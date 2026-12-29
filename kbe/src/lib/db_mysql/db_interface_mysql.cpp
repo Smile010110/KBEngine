@@ -1,33 +1,45 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "db_interface_mysql.h"
+#include "db_interface/db_query_result.h"
 #include "entity_table_mysql.h"
 #include "kbe_table_mysql.h"
 #include "db_exception.h"
 #include "thread/threadguard.h"
 #include "helper/watcher.h"
 #include "server/serverconfig.h"
+#include "resmgr/resmgr.h"
 
 namespace KBEngine { 
-namespace
-{
-inline uint32 toUint32Size(size_t size)
-{
-	KBE_ASSERT(size <= static_cast<size_t>(std::numeric_limits<uint32>::max()));
-	return static_cast<uint32>(size);
-}
-}
 
 static KBEngine::thread::ThreadMutex _g_logMutex;
 static KBEUnordered_map< std::string, uint32 > g_querystatistics;
 static bool _g_installedWatcher = false;
 static bool _g_debug = false;
 
-static void querystatistics(const char* strCommand, uint32 size)
+static void querystatistics(const char* strCommand, size_t size)
 {
 	std::string op;
-	for(uint32 i=0; i<size; ++i)
+	for(size_t i = 0; i < size; ++i)
 	{
 		if(strCommand[i] == ' ')
 			break;
@@ -68,47 +80,47 @@ static uint32 watcher_query(std::string cmd)
 	return 0;
 }
 
-static uint32 watcher_select()
+static uint32 watcher_select(const std::string&)
 {
 	return watcher_query("SELECT");
 }
 
-static uint32 watcher_delete()
+static uint32 watcher_delete(const std::string&)
 {
 	return watcher_query("DELETE");
 }
 
-static uint32 watcher_insert()
+static uint32 watcher_insert(const std::string&)
 {
 	return watcher_query("INSERT");
 }
 
-static uint32 watcher_update()
+static uint32 watcher_update(const std::string&)
 {
 	return watcher_query("UPDATE");
 }
 
-static uint32 watcher_create()
+static uint32 watcher_create(const std::string&)
 {
 	return watcher_query("CREATE");
 }
 
-static uint32 watcher_drop()
+static uint32 watcher_drop(const std::string&)
 {
 	return watcher_query("DROP");
 }
 
-static uint32 watcher_show()
+static uint32 watcher_show(const std::string&)
 {
 	return watcher_query("SHOW");
 }
 
-static uint32 watcher_alter()
+static uint32 watcher_alter(const std::string&)
 {
 	return watcher_query("ALTER");
 }
 
-static uint32 watcher_grant()
+static uint32 watcher_grant(const std::string&)
 {
 	return watcher_query("GRANT");
 }
@@ -121,30 +133,90 @@ static void initializeWatcher()
 	_g_installedWatcher = true;
 	_g_debug = g_kbeSrvConfig.getDBMgr().debugDBMgr;
 
-	WATCH_OBJECT("db_mysql_querys/select", &KBEngine::watcher_select);
-	WATCH_OBJECT("db_mysql_querys/delete", &KBEngine::watcher_delete);
-	WATCH_OBJECT("db_mysql_querys/insert", &KBEngine::watcher_insert);
-	WATCH_OBJECT("db_mysql_querys/update", &KBEngine::watcher_update);
-	WATCH_OBJECT("db_mysql_querys/create", &KBEngine::watcher_create);
-	WATCH_OBJECT("db_mysql_querys/drop", &KBEngine::watcher_drop);
-	WATCH_OBJECT("db_mysql_querys/show", &KBEngine::watcher_show);
-	WATCH_OBJECT("db_mysql_querys/alter", &KBEngine::watcher_alter);
-	WATCH_OBJECT("db_mysql_querys/grant", &KBEngine::watcher_grant);
+	WATCH_OBJECT("db_querys/select", &KBEngine::watcher_select);
+	WATCH_OBJECT("db_querys/delete", &KBEngine::watcher_delete);
+	WATCH_OBJECT("db_querys/insert", &KBEngine::watcher_insert);
+	WATCH_OBJECT("db_querys/update", &KBEngine::watcher_update);
+	WATCH_OBJECT("db_querys/create", &KBEngine::watcher_create);
+	WATCH_OBJECT("db_querys/drop", &KBEngine::watcher_drop);
+	WATCH_OBJECT("db_querys/show", &KBEngine::watcher_show);
+	WATCH_OBJECT("db_querys/alter", &KBEngine::watcher_alter);
+	WATCH_OBJECT("db_querys/grant", &KBEngine::watcher_grant);
 }
 
 size_t DBInterfaceMysql::sql_max_allowed_packet_ = 0;
 //-------------------------------------------------------------------------------------
-DBInterfaceMysql::DBInterfaceMysql(const char* name, std::string characterSet, std::string collation) :
+DBInterfaceMysql::DBInterfaceMysql(const char* name, std::string characterSet, std::string collation,
+	const DBMysqlTLSInfo& tlsInfo) :
 DBInterface(name),
 pMysql_(NULL),
 hasLostConnection_(false),
 inTransaction_(false),
 lock_(NULL, false),
 characterSet_(characterSet),
-collation_(collation)
+collation_(collation),
+tlsInfo_(tlsInfo)
 {
-	DEBUG_MSG(fmt::format("DBInterfaceMysql::DBInterfaceMysql: {}\n", name));
 	lock_.pdbi(this);
+}
+
+//-------------------------------------------------------------------------------------
+bool DBInterfaceMysql::configureConnectionOptions()
+{
+	// Connector/C按my_bool读取这两个选项；使用精确类型可避免大端平台把整型首字节误判为false。
+	// Connector/C reads both options as my_bool; using the exact type prevents integer byte order from turning true into false on big-endian targets.
+	const my_bool sslEnabled = tlsInfo_.enabled ? 1 : 0;
+	const my_bool verifyServerCert = tlsInfo_.enabled && tlsInfo_.verifyServerCert ? 1 : 0;
+
+	if (mysql_options(mysql(), MYSQL_OPT_SSL_ENFORCE, &sslEnabled) != 0 ||
+		mysql_options(mysql(), MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verifyServerCert) != 0)
+	{
+		ERROR_MSG(fmt::format("DBInterfaceMysql::configureConnectionOptions: failed to configure TLS policy: {}.\n",
+			mysql_error(mysql())));
+		return false;
+	}
+
+	if (!tlsInfo_.enabled)
+		return true;
+
+	if (tlsInfo_.clientCertPath.empty() != tlsInfo_.clientKeyPath.empty())
+	{
+		ERROR_MSG("DBInterfaceMysql::configureConnectionOptions: sslCert and sslKey must be configured together.\n");
+		return false;
+	}
+
+	const std::string caPath = tlsInfo_.caPath.empty() ? std::string() :
+		Resmgr::getSingleton().matchRes(tlsInfo_.caPath);
+	const std::string certPath = tlsInfo_.clientCertPath.empty() ? std::string() :
+		Resmgr::getSingleton().matchRes(tlsInfo_.clientCertPath);
+	const std::string keyPath = tlsInfo_.clientKeyPath.empty() ? std::string() :
+		Resmgr::getSingleton().matchRes(tlsInfo_.clientKeyPath);
+
+	// 显式配置的文件必须存在，避免把路径错误延迟成难以定位的握手失败。
+	// Explicitly configured files must exist so path mistakes fail before an opaque TLS handshake error.
+	if ((!caPath.empty() && access(caPath.c_str(), 0) != 0) ||
+		(!certPath.empty() && access(certPath.c_str(), 0) != 0) ||
+		(!keyPath.empty() && access(keyPath.c_str(), 0) != 0))
+	{
+		ERROR_MSG(fmt::format(
+			"DBInterfaceMysql::configureConnectionOptions: TLS file not found, ca={}, cert={}, key={}.\n",
+			caPath, certPath, keyPath));
+		return false;
+	}
+
+	if ((!caPath.empty() && mysql_options(mysql(), MYSQL_OPT_SSL_CA, caPath.c_str()) != 0) ||
+		(!certPath.empty() && mysql_options(mysql(), MYSQL_OPT_SSL_CERT, certPath.c_str()) != 0) ||
+		(!keyPath.empty() && mysql_options(mysql(), MYSQL_OPT_SSL_KEY, keyPath.c_str()) != 0))
+	{
+		ERROR_MSG(fmt::format("DBInterfaceMysql::configureConnectionOptions: failed to configure TLS files: {}.\n",
+			mysql_error(mysql())));
+		return false;
+	}
+
+	INFO_MSG(fmt::format(
+		"DBInterfaceMysql::configureConnectionOptions: TLS required, verifyServerCert={}, ca={}, cert={}, key={}.\n",
+		tlsInfo_.verifyServerCert, caPath, certPath, keyPath));
+	return true;
 }
 
 //-------------------------------------------------------------------------------------
@@ -164,8 +236,6 @@ bool DBInterfaceMysql::initInterface(DBInterface* pdbi)
 	return true;
 }
 
-
-
 //-------------------------------------------------------------------------------------
 bool DBInterfaceMysql::attach(const char* databaseName)
 {
@@ -182,8 +252,6 @@ bool DBInterfaceMysql::attach(const char* databaseName)
 
 	hasLostConnection_ = false;
 
-
-
 	try
 	{
 		pMysql_ = mysql_init(0);
@@ -193,65 +261,34 @@ bool DBInterfaceMysql::attach(const char* databaseName)
 			return false;
 		}
 
-
-		/*模式	含义
-		SSL_MODE_DISABLED	禁用 SSL
-		SSL_MODE_PREFERRED	优先使用 SSL，失败则继续尝试非 SSL
-		SSL_MODE_REQUIRED	强制使用 SSL，失败则连接失败
-		SSL_MODE_VERIFY_CA	要求服务器提供 CA 验证，证书必须由 CA 签发
-		SSL_MODE_VERIFY_IDENTITY	同上，额外验证服务器主机名匹配证书*/
-		
-
-		// MariaDB Connector/C 自动处理认证流程，无需显式设置 RSA 公钥
-		// 启用“允许向服务器请求 RSA 公钥”
-		// const bool get_pubkey = 1;
-		// mysql_options(mysql(), MYSQL_SERVER_PUBLIC_KEY, &get_pubkey);
-
-
-		unsigned long clientflag = 0;
-
-		if (db_mysql_ssl_) {
-			const bool opt_use_ssl = 1;
-			mysql_options(mysql(), MYSQL_OPT_SSL_ENFORCE, &opt_use_ssl);
-			mysql_ssl_set(mysql(),
-				db_mysql_clientKeyPath_.c_str(),
-				db_mysql_clientCertPath_.c_str(),
-				db_mysql_caPath_.c_str(),
-				NULL,
-				NULL);
-
-			clientflag = CLIENT_SSL ;
-
-
-			DEBUG_MSG(fmt::format("DBInterfaceMysql::Enable SSL: sslCert: {}; sslKey:{}; sslCa:{} ...\n", db_mysql_clientCertPath_, db_mysql_clientKeyPath_, db_mysql_caPath_));
-			
+		if (!configureConnectionOptions())
+		{
+			detach();
+			return false;
 		}
-		else {
-			// 不强制 SSL，且跳过证书验证，避免自签名证书导致 mysql_errno=2026
-			unsigned int opt = 0;
-			mysql_options(mysql(), MYSQL_OPT_SSL_ENFORCE, &opt);
-			mysql_options(mysql(), MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &opt);
-		}
-
-		
 		
 		DEBUG_MSG(fmt::format("DBInterfaceMysql::attach: connect: {}:{} starting...\n", db_ip_, db_port_));
 
 		int ntry = 0;
+		const unsigned long clientFlags = tlsInfo_.enabled ? CLIENT_SSL : 0;
 
 __RECONNECT:
 		if(mysql_real_connect(mysql(), db_ip_, db_username_, 
-    		db_password_, db_name_, db_port_, NULL, clientflag)) // CLIENT_MULTI_STATEMENTS  
+			db_password_, db_name_, db_port_, NULL, clientFlags)) // CLIENT_MULTI_STATEMENTS
 		{
-			if (db_mysql_ssl_)
+			if (tlsInfo_.enabled)
 			{
 				const char* cipher = mysql_get_ssl_cipher(mysql());
+				if (!cipher || !cipher[0])
+				{
+					ERROR_MSG("DBInterfaceMysql::attach: TLS was required but no cipher was negotiated.\n");
+					detach();
+					return false;
+				}
 
-				DEBUG_MSG(fmt::format(
-					"DBInterfaceMysql::SSL Cipher={}\n",
-					cipher ? cipher : "NULL"));
+				INFO_MSG(fmt::format("DBInterfaceMysql::attach: TLS cipher={}.\n", cipher));
 			}
-			
+
 			if(mysql_select_db(mysql(), db_name_) != 0)
 			{
 				ERROR_MSG(fmt::format("DBInterfaceMysql::attach: Could not set active db[{}]\n",
@@ -278,8 +315,14 @@ __RECONNECT:
 					return false;
 				}
 
+				if (!configureConnectionOptions())
+				{
+					detach();
+					return false;
+				}
+
 				if (mysql_real_connect(mysql(), db_ip_, db_username_,
-					db_password_, NULL, db_port_, NULL, clientflag)) // CLIENT_MULTI_STATEMENTS  
+					db_password_, NULL, db_port_, NULL, clientFlags)) // CLIENT_MULTI_STATEMENTS
 				{
 					this->createDatabaseIfNotExist();
 					if (mysql_select_db(mysql(), db_name_) != 0)
@@ -320,11 +363,11 @@ __RECONNECT:
 		kbe_snprintf(characterset_sql, MAX_BUF, "ALTER DATABASE CHARACTER SET %s COLLATE %s", 
 			characterSet_.c_str(), collation_.c_str());
 
-		query(&characterset_sql[0], toUint32Size(strlen(characterset_sql)), false);
+		query(&characterset_sql[0], strlen(characterset_sql), false);
 	}
 	catch (std::exception& e)
 	{
-		ERROR_MSG(fmt::format("DBInterfaceMysql::attach: {} \n", e.what()));
+		ERROR_MSG(fmt::format("DBInterfaceMysql::attach: {}\n", e.what()));
 		hasLostConnection_ = true;
 		detach();
 		return false;
@@ -393,7 +436,7 @@ bool DBInterfaceMysql::checkEnvironment()
 bool DBInterfaceMysql::createDatabaseIfNotExist()
 {
 	std::string querycmd = fmt::format("create database {}", db_name_);
-	query(querycmd.c_str(), toUint32Size(querycmd.size()), false);
+	query(querycmd.c_str(), querycmd.size(), false);
 	return true;
 }
 
@@ -412,7 +455,7 @@ bool DBInterfaceMysql::checkErrors()
 	if (!pDBInfo->isPure)
 	{
 		std::string querycmd = fmt::format("SHOW TABLES LIKE \"" ENTITY_TABLE_PERFIX "_{}\"", DBUtil::accountScriptName());
-		if (!query(querycmd.c_str(), toUint32Size(querycmd.size()), true))
+		if (!query(querycmd.c_str(), querycmd.size(), true))
 		{
 			ERROR_MSG(fmt::format("DBInterfaceMysql::checkErrors: {}, query(dbInterface={}) error!\n", querycmd, name()));
 			return false;
@@ -435,7 +478,7 @@ bool DBInterfaceMysql::checkErrors()
 
 			try
 			{
-				query(querycmd.c_str(), toUint32Size(querycmd.size()), false);
+				query(querycmd.c_str(), querycmd.size(), false);
 			}
 			catch (...)
 			{
@@ -494,7 +537,7 @@ bool DBInterfaceMysql::dropEntityTableFromDB(const char* tableName)
 
 	char sql_str[SQL_BUF];
 	kbe_snprintf(sql_str, SQL_BUF, "Drop table if exists %s;", tableName);
-	return query(sql_str, toUint32Size(strlen(sql_str)));
+	return query(sql_str, strlen(sql_str));
 }
 
 //-------------------------------------------------------------------------------------
@@ -507,11 +550,11 @@ bool DBInterfaceMysql::dropEntityTableItemFromDB(const char* tableName, const ch
 
 	char sql_str[SQL_BUF];
 	kbe_snprintf(sql_str, SQL_BUF, "alter table %s drop column %s;", tableName, tableItemName);
-	return query(sql_str, toUint32Size(strlen(sql_str)));
+	return query(sql_str, strlen(sql_str));
 }
 
 //-------------------------------------------------------------------------------------
-bool DBInterfaceMysql::query(const char* cmd, uint32 size, bool printlog, MemoryStream * result)
+bool DBInterfaceMysql::query(const char* cmd, size_t size, bool printlog, MemoryStream * result)
 {
 	if(pMysql_ == NULL)
 	{
@@ -535,7 +578,16 @@ bool DBInterfaceMysql::query(const char* cmd, uint32 size, bool printlog, Memory
 		DEBUG_MSG(fmt::format("DBInterfaceMysql::query({:p}): {}\n", (void*)this, lastquery_));
 	}
 
-    int nResult = mysql_real_query(pMysql_, cmd, size);  
+	// MySQL C API 的长度在Windows上是32位unsigned long，必须在原生调用边界显式拒绝超限SQL。
+	// The MySQL C API uses a 32-bit unsigned long on Windows, so reject oversized SQL explicitly at the native boundary.
+	if(size > static_cast<size_t>(ULONG_MAX))
+	{
+		if(printlog)
+			ERROR_MSG(fmt::format("DBInterfaceMysql::query: SQL length {} exceeds MySQL API limit {}.\n", size, ULONG_MAX));
+		return false;
+	}
+
+	int nResult = mysql_real_query(pMysql_, cmd, static_cast<unsigned long>(size));
 
     if(nResult != 0)  
     {
@@ -593,7 +645,7 @@ bool DBInterfaceMysql::write_query_result(MemoryStream * result)
 				{
 					if (arow[i] == NULL)
 					{
-						result->appendBlob("KBE_QUERY_DB_NULL", static_cast<ArraySize>(strlen("KBE_QUERY_DB_NULL")));
+						(*result) << DBQueryResult::nullCellLength;
 					}
 					else
 					{
@@ -605,11 +657,10 @@ bool DBInterfaceMysql::write_query_result(MemoryStream * result)
 		catch (MemoryStreamWriteOverflow & e)
 		{
 			mysql_free_result(pResult);
-			KBE_ASSERT(wpos <= static_cast<size_t>(std::numeric_limits<int>::max()));
-			result->wpos(static_cast<int>(wpos));
+			result->wpos(wpos);
 
 			DBException e1(NULL);
-			e1.setError(fmt::format("DBException: {}, SQL({}) ", e.what(), lastquery_), 0);
+			e1.setError(fmt::format("DBException: {}, SQL({})", e.what(), lastquery_), 0);
 			throwError(&e1);
 
 			return false;
@@ -744,20 +795,12 @@ void DBInterfaceMysql::getFields(TABLE_FIELDS& outs, const char* tableName)
 		info.flags = fields[i].flags;
 		info.type = fields[i].type;
 
-
-		MYSQL_FIELD* field = &fields[i];
-
-		// 拿到 charset 编号
-		unsigned int csid = field->charsetnr;
-
-		// 根据编号查询字符集信息
-		MY_CHARSET_INFO cs;
-		mysql_get_character_set_info(mysql(), &cs);
-
-		// 计算字符数 = 字节长度 / 最大字节数
-		unsigned int char_len = field->length / cs.mbmaxlen;
-
-		info.char_length = char_len;
+		// Connector/C 不再公开 SYSTEM_CHARSET_MBMAXLEN，使用当前连接字符集的最大字节宽度计算声明字符数。
+		// Connector/C no longer exports SYSTEM_CHARSET_MBMAXLEN, so derive the declared character count from the active connection charset width.
+		MY_CHARSET_INFO charsetInfo;
+		mysql_get_character_set_info(mysql(), &charsetInfo);
+		const unsigned int maxBytesPerCharacter = charsetInfo.mbmaxlen > 0 ? charsetInfo.mbmaxlen : 1;
+		info.char_length = static_cast<int32>(fields[i].length / maxBytesPerCharacter);
 	}
 
 	mysql_free_result(result);
@@ -773,15 +816,20 @@ bool DBInterfaceMysql::lock()
 }
 
 //-------------------------------------------------------------------------------------
-bool DBInterfaceMysql::unlock()
+DBTransactionResult DBInterfaceMysql::unlock()
 {
-	return lock_.commit();
+	DBTransactionResult result = lock_.commit();
+	lock_.end();
+	return result;
 }
 
 //-------------------------------------------------------------------------------------
 bool DBInterfaceMysql::rollback()
 {
-	return lock_.rollback();
+	// DBTransaction::end 在尚未提交且连接仍有效时执行 ROLLBACK，并始终清理本地事务状态。
+	// DBTransaction::end issues ROLLBACK while an uncommitted connection remains valid and always clears local transaction state.
+	lock_.end();
+	return true;
 }
 
 //-------------------------------------------------------------------------------------
@@ -807,10 +855,12 @@ void DBInterfaceMysql::throwError(DBException* pDBException)
 //-------------------------------------------------------------------------------------
 bool DBInterfaceMysql::processException(std::exception & e)
 {
+	// DB 工作线程也可能传播非数据库异常，先验证动态类型以避免未定义行为。
+	// DB workers can also propagate non-database exceptions, so validate the dynamic type to avoid undefined behavior.
 	DBException* dbe = dynamic_cast<DBException*>(&e);
 	if (!dbe)
 	{
-		ERROR_MSG(fmt::format("DBInterfaceMysql::processException: unsupported exception: {}\n", e.what()));
+		ERROR_MSG(fmt::format("DBInterfaceMysql::processException: non-database exception: {}\n", e.what()));
 		return false;
 	}
 
@@ -819,75 +869,47 @@ bool DBInterfaceMysql::processException(std::exception & e)
 	if (dbe->isLostConnection())
 	{
 		ERROR_MSG(fmt::format("DBInterfaceMysql::processException: "
-				"Thread {:p} lost connection to database. Exception: {}. "
+				"Thread {:p} lost connection to database. Code: {}, exception: {}. "
 				"Attempting to reconnect.\n",
 			(void*)this,
+			dbe->errorNumber(),
 			dbe->what()));
 
-		int attempts = 1;
-
-		while (!this->reattach())
-		{
-			ERROR_MSG(fmt::format("DBInterfaceMysql::processException: "
-							"Thread {:p} reconnect({}) attempt {} failed({}).\n",
-						(void*)this,
-						db_name_,
-						attempts,
-						getLastError()));
-
-			KBEngine::sleep(30);
-			++attempts;
-		}
-
-		INFO_MSG(fmt::format("DBInterfaceMysql::processException: "
-					"Thread {:p} reconnected({}). Attempts = {}\n",
-				(void*)this,
-				db_name_,
-				attempts));
-
-		retry = true;
+		// 单次重连失败就结束本次任务，后续事务仍可通过 lock() 恢复连接。
+		retry = reattach();
+		if (!retry)
+			ERROR_MSG(fmt::format("DBInterfaceMysql::processException: reconnect({}) failed: {}\n",
+				db_name_, getLastError()));
 	}
 	else if (dbe->shouldRetry())
 	{
-		WARNING_MSG(fmt::format("DBInterfaceMysql::processExceptionn(db={}): Retrying {:p}\nException:{}\nnlastquery={}\n",
-			db_name_, (void*)this, dbe->what(), lastquery_));
+		WARNING_MSG(fmt::format("DBInterfaceMysql::processException(db={}): Retrying {:p}\nCode:{}\nException:{}\nlastquery={}\n",
+			db_name_, (void*)this, dbe->errorNumber(), dbe->what(), lastquery_));
 
 		retry = true;
 	}
 	else
 	{
-		WARNING_MSG(fmt::format("DBInterfaceMysql::processExceptionn(db={}): "
-				"Exception: {}\nlastquery={}\n",
-			db_name_, dbe->what(), lastquery_));
+		WARNING_MSG(fmt::format("DBInterfaceMysql::processException(db={}): "
+				"Code: {}, exception: {}\nlastquery={}\n",
+			db_name_, dbe->errorNumber(), dbe->what(), lastquery_));
 	}
 
 	return retry;
 }
 
 //-------------------------------------------------------------------------------------
-const char* DBInterfaceMysql::getAutoIncrementInit() const
-{
-	DBInterfaceInfo* pDBInfo = g_kbeSrvConfig.dbInterface(name());
-	if (!pDBInfo)
-	{
-		ERROR_MSG(fmt::format("DBInterfaceMysql::getAutoIncrementInit: not found dbInterface({})\n",
-			name()));
-
-		return NULL;
-	}
-
-	return pDBInfo->db_autoIncrementInit;
-}
-
-//-------------------------------------------------------------------------------------
 bool DBInterfaceMysql::isAutoIncrementDBID() const
 {
 	DBInterfaceInfo* pDBInfo = g_kbeSrvConfig.dbInterface(name());
-	if (!pDBInfo)
-		return true;
+	return pDBInfo == NULL || pDBInfo->db_idType == DBInterfaceInfo::DBID_TYPE_DEFAULT;
+}
 
-	// idType 设置为 UUID64 时使用UUID，否则自增
-	return strcmp(pDBInfo->db_idType, "UUID64") != 0;
+//-------------------------------------------------------------------------------------
+uint64 DBInterfaceMysql::autoIncrementInit() const
+{
+	DBInterfaceInfo* pDBInfo = g_kbeSrvConfig.dbInterface(name());
+	return pDBInfo == NULL ? 1 : pDBInfo->db_autoIncrementInit;
 }
 
 //-------------------------------------------------------------------------------------

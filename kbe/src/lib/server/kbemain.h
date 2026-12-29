@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_KBEMAIN_H
 #define KBE_KBEMAIN_H
@@ -25,15 +43,62 @@
 
 namespace KBEngine{
 
-inline std::string& selectedKBEngineConfig();
-
-inline const char* pythonCoreBuildType()
+inline std::string& selectedKBEngineConfig()
 {
-#ifdef Py_DEBUG
-	return "Debug";
-#else
-	return "Release";
-#endif
+	static std::string configFile = "server/kbengine.xml";
+	return configFile;
+}
+
+inline bool fetchCommandArgValue(const std::string& command, const std::string& key, std::string& value)
+{
+	if(command.find(key) != 0)
+		return false;
+
+	value = command.substr(key.size());
+	return !value.empty();
+}
+
+inline bool isConfigOverrideArg(const std::string& command)
+{
+	return command == "--config" || command.compare(0, 9, "--config=") == 0;
+}
+
+inline std::vector<std::string> parseLoadConfigCommandArgs(int argc, char* argv[])
+{
+	std::string property;
+	std::string location;
+	bool logToConsole = false;
+	std::vector<std::string> overrides;
+	for(int index = 1; index < argc; ++index)
+	{
+		const std::string command = argv[index];
+		std::string value;
+		if(command == "--log-to-console")
+			logToConsole = true;
+		else if(fetchCommandArgValue(command, "--KBE_ROOT=", value))
+			setenv("KBE_ROOT", value.c_str(), 1);
+		else if(fetchCommandArgValue(command, "--KBE_RES_PATH=", value))
+			setenv("KBE_RES_PATH", value.c_str(), 1);
+		else if(fetchCommandArgValue(command, "--KBE_BIN_PATH=", value))
+			setenv("KBE_BIN_PATH", value.c_str(), 1);
+		else if(fetchCommandArgValue(command, "--KBE_VENV_PATH=", value))
+			setenv("KBE_VENV_PATH", value.c_str(), 1);
+		else if(fetchCommandArgValue(command, "--prop=", value))
+			property = strutil::kbe_trim(value);
+		else if(fetchCommandArgValue(command, "--location=", value))
+			location = strutil::kbe_trim(value);
+		else if(isConfigOverrideArg(command))
+			overrides.push_back(command.size() > 9 ? command.substr(9) : "");
+	}
+
+	DebugHelper::setLogToConsoleEnabled(logToConsole);
+
+	if(!location.empty())
+		selectedKBEngineConfig() = location;
+	else if(!property.empty())
+		selectedKBEngineConfig() = "server/kbengine_" + property + ".xml";
+
+	return overrides;
 }
 
 inline void START_MSG(const char * name, uint64 appuid)
@@ -43,7 +108,7 @@ inline void START_MSG(const char * name, uint64 appuid)
 	std::string s = (fmt::format("---- {} "
 			"Version: {}. "
 			"ScriptVersion: {}. "
-			"Pythoncore: {}({}). "
+			"Pythoncore: {}. "
 			"Protocol: {}. "
 			"ConfigFile: {}. "
 			"Config: {} {}. "
@@ -51,16 +116,19 @@ inline void START_MSG(const char * name, uint64 appuid)
 			"AppID: {}. "
 			"UID: {}. "
 			"PID: {} ----\n",
-		name, KBEVersion::versionString(), KBEVersion::scriptVersionString(), PY_VERSION, pythonCoreBuildType(),
-		Network::MessageHandlers::getDigestStr(),
-		selectedKBEngineConfig(),
+		name, KBEVersion::versionString(), KBEVersion::scriptVersionString(), PY_VERSION,
+		Network::MessageHandlers::getDigestStr(), selectedKBEngineConfig(),
 		KBE_CONFIG, KBE_ARCH, __TIME__, __DATE__,
 		appuid, getUserUID(), getProcessPID()));
 
 	INFO_MSG(s);
 	
 #if KBE_PLATFORM == PLATFORM_WIN32
-	printf("%s", s.c_str());
+	if (!DebugHelper::logToConsoleEnabled())
+	{
+		printf("%s", s.c_str());
+		fflush(stdout);
+	}
 #endif
 
 	s = (fmt::format("Server {}: {} with {} RAM\n",
@@ -71,140 +139,44 @@ inline void START_MSG(const char * name, uint64 appuid)
 	INFO_MSG(s);
 
 #if KBE_PLATFORM == PLATFORM_WIN32
-	printf("%s\n", s.c_str());
+	if (!DebugHelper::logToConsoleEnabled())
+	{
+		printf("%s\n", s.c_str());
+		fflush(stdout);
+	}
 #endif
 
 }
 
-inline std::string& selectedKBEngineConfig()
-{
-	static std::string configFile = "server/kbengine.xml";
-	return configFile;
-}
-
-inline bool fetchCommandArgValue(const std::string& cmd, const std::string& key, std::string& value)
-{
-	if(cmd.find(key) != 0)
-		return false;
-
-	value = cmd.substr(key.size());
-	return value.size() > 0;
-}
-
-inline void parseLoadConfigCommandArgs(int argc, char* argv[])
-{
-	if(argc < 2)
-	{
-		return;
-	}
-
-	std::string prop;
-	std::string location;
-
-	for(int argIdx=1; argIdx<argc; ++argIdx)
-	{
-		std::string cmd = argv[argIdx];
-		std::string value;
-
-		if(fetchCommandArgValue(cmd, "--KBE_ROOT=", value))
-		{
-			setenv("KBE_ROOT", value.c_str(), 1);
-			continue;
-		}
-
-		if(fetchCommandArgValue(cmd, "--KBE_RES_PATH=", value))
-		{
-			setenv("KBE_RES_PATH", value.c_str(), 1);
-			continue;
-		}
-
-		if(fetchCommandArgValue(cmd, "--KBE_BIN_PATH=", value))
-		{
-			setenv("KBE_BIN_PATH", value.c_str(), 1);
-			continue;
-		}
-
-		if(fetchCommandArgValue(cmd, "--KBE_VENV_PATH=", value))
-		{
-			setenv("KBE_VENV_PATH", value.c_str(), 1);
-			continue;
-		}
-
-		if(fetchCommandArgValue(cmd, "--prop=", value))
-		{
-			prop = strutil::kbe_trim(value);
-			continue;
-		}
-
-		if(fetchCommandArgValue(cmd, "--location=", value))
-		{
-			location = strutil::kbe_trim(value);
-			continue;
-		}
-	}
-
-	if(location.size() > 0)
-	{
-		selectedKBEngineConfig() = location;
-	}
-	else if(prop.size() > 0)
-	{
-		selectedKBEngineConfig() = "server/kbengine_" + prop + ".xml";
-	}
-	else
-	{
-		selectedKBEngineConfig() = "server/kbengine.xml";
-	}
-}
-
-inline bool checkConfigFileExists(const std::string& fileName)
-{
-	std::string fullpath = Resmgr::getSingleton().matchRes(fileName);
-	return access(fullpath.c_str(), 0) == 0;
-}
-
-inline void printConfigFileError(const std::string& fileName)
-{
-	std::string fullpath = Resmgr::getSingleton().matchRes(fileName);
-	std::string s = fmt::format("loadConfig: config file not found: {} (resolved: {})\n",
-		fileName, fullpath);
-
-	ERROR_MSG(s);
-
-#if KBE_PLATFORM == PLATFORM_WIN32
-	printf("[ERROR]: %s", s.c_str());
-#endif
-}
-
-inline bool loadConfig()
+inline bool loadConfig(const std::vector<std::string>& overrides = {})
 {
 	Resmgr::getSingleton().initialize();
 
-	// "../../res/server/kbengine_defaults.xml"
-	if(!checkConfigFileExists("server/kbengine_defaults.xml"))
+	std::string resolvedConfig = Resmgr::getSingleton().matchRes(selectedKBEngineConfig());
+	if(resolvedConfig.empty() || access(resolvedConfig.c_str(), 0) != 0)
 	{
-		printConfigFileError("server/kbengine_defaults.xml");
+		printf("[ERROR] config file not found: %s (resolved: %s)\n",
+			selectedKBEngineConfig().c_str(), resolvedConfig.c_str());
 		return false;
 	}
 
-	if(!g_kbeSrvConfig.loadConfig("server/kbengine_defaults.xml"))
-	{
+	if (!g_kbeSrvConfig.loadStartupConfig("server/kbengine_defaults.xml", selectedKBEngineConfig(), overrides))
 		return false;
-	}
 
-	// "../../../assets/res/server/kbengine.xml" or command-line selected config.
-	if(!checkConfigFileExists(selectedKBEngineConfig()))
+	// spacePartitioning必须要要求coordinateSystem开启，这里做一遍显示检查
+	if (g_kbeSrvConfig.getCellAppMgr().cellappmgr_space_partitioning_enabled &&
+		!g_kbeSrvConfig.getCellApp().use_coordinate_system)
 	{
-		printConfigFileError(selectedKBEngineConfig());
-		return false;
-	}
-
-	if(!g_kbeSrvConfig.loadConfig(selectedKBEngineConfig()))
-	{
+		ERROR_MSG("loadConfig: space partitioning requires cellapp/coordinate_system/enable=true.\n");
 		return false;
 	}
 
 	return true;
+}
+
+inline bool loadConfigFromCommandLine(int argc, char* argv[])
+{
+	return loadConfig(parseLoadConfigCommandArgs(argc, argv));
 }
 
 inline void setEvns()
@@ -271,11 +243,52 @@ inline bool checkComponentID(COMPONENT_TYPE componentType)
 	return true;
 }
 
+inline bool isAbsoluteCredentialKeyPath(const std::string& path)
+{
+	if (path.empty())
+		return false;
+
+#if KBE_PLATFORM == PLATFORM_WIN32
+	const char drive = path[0];
+	const bool hasDrive = (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z');
+	return path[0] == '/' || path[0] == '\\' ||
+		(hasDrive && path.size() >= 3 && path[1] == ':' && (path[2] == '/' || path[2] == '\\'));
+#else
+	return path[0] == '/';
+#endif
+}
+
+inline std::string resolveCredentialKeyPath(const std::string& path)
+{
+	if (isAbsoluteCredentialKeyPath(path))
+		return path;
+
+	std::string projectPath = Resmgr::getSingleton().getPyUserResPath() + path;
+	strutil::kbe_replace(projectPath, "\\", "/");
+	if (access(projectPath.c_str(), 0) == 0)
+		return projectPath;
+
+	return Resmgr::getSingleton().matchRes(path);
+}
+
+inline bool validateCredentialKeyPair(const std::string& publicKeyPath, const std::string& privateKeyPath)
+{
+	KBE_RSA keyPair;
+	if (!keyPair.loadPublic(publicKeyPath) || !keyPair.loadPrivate(privateKeyPath))
+		return false;
+
+	const std::string challenge = "KBEngine credential key validation";
+	std::string encrypted;
+	std::string decrypted;
+	return keyPair.encrypt(challenge, encrypted) > 0 &&
+		keyPair.decrypt(encrypted, decrypted) > 0 && decrypted == challenge;
+}
+
 template <class SERVER_APP>
 int kbeMainT(int argc, char * argv[], COMPONENT_TYPE componentType, 
-	int32 extlisteningTcpPort_min = -1, int32 extlisteningTcpPort_max = -1, 
-	int32 extlisteningUdpPort_min = -1, int32 extlisteningUdpPort_max = -1, const char * extlisteningInterface = "",
-	int32 intlisteningPort_min = 0, int32 intlisteningPort_max = 0, const char * intlisteningInterface = "")
+			int32 extlisteningPort_min = -1, int32 extlisteningPort_max = -1, const char * extlisteningInterface = "",
+			int32 intlisteningPort_min = 0, int32 intlisteningPort_max = 0, const char * intlisteningInterface = "",
+			int32 extlisteningUdpPort_min = -1, int32 extlisteningUdpPort_max = -1)
 {
 	int getuid = getUserUID();
 
@@ -288,22 +301,40 @@ int kbeMainT(int argc, char * argv[], COMPONENT_TYPE componentType,
 
 	g_componentType = componentType;
 #if KBE_PLATFORM == PLATFORM_WIN32
+	// 组件 ID 已确定后刷新 dump 标签，后续崩溃文件可直接定位进程角色。
+	// Refresh the dump identity once the component ID is known so artifacts identify the process role.
 	KBEngine::exception::installCrashHandler(COMPONENT_NAME_EX(componentType), g_componentID);
 #endif
 	DebugHelper::initialize(componentType);
 
+	g_kbeSrvConfig.warnAboutManagementAdminToken();
+
 	INFO_MSG( "-----------------------------------------------------------------------------------------\n\n\n");
 
-	std::string publicKeyPath = Resmgr::getSingleton().getPyUserResPath() + "key/" + "kbengine_public.key";
-	std::string privateKeyPath = Resmgr::getSingleton().getPyUserResPath() + "key/" + "kbengine_private.key";
+	const auto& configuredPublicKeyPath = g_kbeSrvConfig.credentialEncryptionPublicKeyPath();
+	const auto& configuredPrivateKeyPath = g_kbeSrvConfig.credentialEncryptionPrivateKeyPath();
+	const bool hasConfiguredPublicKey = !configuredPublicKeyPath.empty();
+	const bool hasConfiguredPrivateKey = !configuredPrivateKeyPath.empty();
+	std::string publicKeyPath;
+	std::string privateKeyPath;
 
-	bool isExsit = access(publicKeyPath.c_str(), 0) == 0 && access(privateKeyPath.c_str(), 0) == 0;
-	if (!isExsit)
+	if (!hasConfiguredPublicKey || !hasConfiguredPrivateKey)
 	{
-		publicKeyPath = Resmgr::getSingleton().matchPath("key/") + "kbengine_public.key";
-		privateKeyPath = Resmgr::getSingleton().matchPath("key/") + "kbengine_private.key";
+		ERROR_MSG("credentialEncryption requires non-empty publicKeyPath and privateKeyPath.\n");
+		DebugHelper::getSingleton().finalise();
+		return -1;
 	}
-	
+
+	publicKeyPath = resolveCredentialKeyPath(configuredPublicKeyPath);
+	privateKeyPath = resolveCredentialKeyPath(configuredPrivateKeyPath);
+	if (!validateCredentialKeyPair(publicKeyPath, privateKeyPath))
+	{
+		ERROR_MSG(fmt::format("credentialEncryption key files are unreadable or do not match: publicKeyPath={}, privateKeyPath={}.\n",
+			publicKeyPath, privateKeyPath));
+		DebugHelper::getSingleton().finalise();
+		return -1;
+	}
+
 	KBEKey kbekey(publicKeyPath, privateKeyPath);
 
 	Resmgr::getSingleton().print();
@@ -316,15 +347,28 @@ int kbeMainT(int argc, char * argv[], COMPONENT_TYPE componentType,
 	Network::g_SOMAXCONN = g_kbeSrvConfig.tcp_SOMAXCONN(g_componentType);
 
 	Network::NetworkInterface networkInterface(&dispatcher, 
-		extlisteningTcpPort_min, extlisteningTcpPort_max, extlisteningUdpPort_min, extlisteningUdpPort_max, extlisteningInterface,
+		extlisteningPort_min, extlisteningPort_max, extlisteningInterface, 
 		channelCommon.extReadBufferSize, channelCommon.extWriteBufferSize,
 		intlisteningPort_min, intlisteningPort_max, intlisteningInterface,
-		channelCommon.intReadBufferSize, channelCommon.intWriteBufferSize);
+		channelCommon.intReadBufferSize, channelCommon.intWriteBufferSize,
+		extlisteningUdpPort_min, extlisteningUdpPort_max);
 	
 	DebugHelper::getSingleton().pNetworkInterface(&networkInterface);
+	if (!networkInterface.good())
+	{
+		// Listener bind failures are recoverable startup failures. Return before publishing
+		// invalid component addresses or constructing an application around unusable sockets.
+		// 监听端口绑定失败是可恢复的启动失败；在发布无效组件地址或使用不可用 socket
+		// 构造应用之前直接返回，避免 Debug CRT abort 弹窗。
+		ERROR_MSG(fmt::format("{}({}) network initialization failed; check configured port ranges and port ownership.\n",
+			COMPONENT_NAME_EX(componentType), g_componentID));
+		DebugHelper::getSingleton().finalise();
+		DebugHelper::getSingleton().pNetworkInterface(NULL);
+		return -1;
+	}
 
 	g_kbeSrvConfig.updateInfos(true, componentType, g_componentID, 
-			networkInterface.intTcpAddr(), networkInterface.extTcpAddr(), networkInterface.extUdpAddr());
+			networkInterface.intaddr(), networkInterface.extaddr());
 	
 	if (getuid <= 0)
 	{
@@ -334,8 +378,10 @@ int kbeMainT(int argc, char * argv[], COMPONENT_TYPE componentType,
 	Components::getSingleton().initialize(&networkInterface, componentType, g_componentID);
 	
 	SERVER_APP app(dispatcher, networkInterface, componentType, g_componentID);
-	Components::getSingleton().findLogger();
+	// 先输出进程基础信息，再尝试发现 Logger。组件发现可能因启动顺序等待数秒，
+	// 不能让日志面板在这段时间里只有插件生成的 PID 状态而看不到真实进程信息。
 	START_MSG(COMPONENT_NAME_EX(componentType), g_componentID);
+	Components::getSingleton().findLogger();
 
 	if(!app.initialize())
 	{
@@ -358,17 +404,23 @@ int kbeMainT(int argc, char * argv[], COMPONENT_TYPE componentType,
 	INFO_MSG(fmt::format("---- {} is running ----\n", COMPONENT_NAME_EX(componentType)));
 
 #if KBE_PLATFORM == PLATFORM_WIN32
-	printf("[INFO]: %s", (fmt::format("---- {} is running ----\n", COMPONENT_NAME_EX(componentType))).c_str());
+	if (!DebugHelper::logToConsoleEnabled())
+	{
+		printf("[INFO]: %s", (fmt::format("---- {} is running ----\n", COMPONENT_NAME_EX(componentType))).c_str());
+		fflush(stdout);
+	}
 #endif
-	int ret = app.run();
-	
+
+	const bool runSucceeded = app.run();
+
 	Components::getSingleton().finalise();
 	app.finalise();
 	INFO_MSG(fmt::format("{}({}) has shut down.\n", COMPONENT_NAME_EX(componentType), g_componentID));
 
 	// 如果还有日志未同步完成， 这里会继续同步完成才结束
 	DebugHelper::getSingleton().finalise();
-	return ret;
+	// run() 的布尔结果与进程退出码含义相反，正常退出统一返回零。
+	return runSucceeded ? 0 : 1;
 }
 
 inline void parseMainCommandArgs(int argc, char* argv[])
@@ -382,6 +434,10 @@ inline void parseMainCommandArgs(int argc, char* argv[])
 	for(int argIdx=1; argIdx<argc; ++argIdx)
 	{
 		std::string cmd = argv[argIdx];
+		if(isConfigOverrideArg(cmd))
+			continue;
+		if(cmd == "--log-to-console")
+			continue;
 		
 		std::string findcmd = "--cid=";
 		std::string::size_type fi1 = cmd.find(findcmd);
@@ -506,32 +562,28 @@ inline void parseMainCommandArgs(int argc, char* argv[])
 }
 
 #if KBE_PLATFORM == PLATFORM_WIN32
-#define KBENGINE_MAIN																									\
-kbeMain(int argc, char* argv[]);																						\
-int main(int argc, char* argv[])																						\
-{																														\
-	KBEngine::exception::installCrashHandler("bootstrap", g_componentID);												\
-	int retcode = -1;																									\
-	THREAD_TRY_EXECUTION;																								\
-	parseLoadConfigCommandArgs(argc, argv);																				\
-	if(!loadConfig())																									\
-		return -1;																										\
-	g_componentID = genUUID64();																						\
-	parseMainCommandArgs(argc, argv);																					\
-	KBEngine::exception::installCrashHandler("bootstrap", g_componentID);												\
-	retcode = kbeMain(argc, argv);																						\
-	THREAD_HANDLE_CRASH;																								\
-	return retcode;																										\
-}																														\
+#define KBENGINE_MAIN \
+kbeMain(int argc, char* argv[]); \
+int main(int argc, char* argv[]) \
+{ \
+	KBEngine::exception::installCrashHandler("bootstrap", g_componentID); \
+	int retcode = -1; \
+	THREAD_TRY_EXECUTION; \
+	if(!loadConfigFromCommandLine(argc, argv)) return -1; \
+	g_componentID = genUUID64(); \
+	parseMainCommandArgs(argc, argv); \
+	KBEngine::exception::installCrashHandler("bootstrap", g_componentID); \
+	retcode = kbeMain(argc, argv); \
+	THREAD_HANDLE_CRASH; \
+	return retcode; \
+} \
 int kbeMain
 #else
 #define KBENGINE_MAIN																									\
 kbeMain(int argc, char* argv[]);																						\
 int main(int argc, char* argv[])																						\
 {																														\
-	parseLoadConfigCommandArgs(argc, argv);																				\
-	if(!loadConfig())																									\
-		return -1;																										\
+	if(!loadConfigFromCommandLine(argc, argv)) return -1;																\
 	g_componentID = genUUID64();																						\
 	parseMainCommandArgs(argc, argv);																					\
 	return kbeMain(argc, argv);																							\

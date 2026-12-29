@@ -1,9 +1,28 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "ssl.h"
 #include "common/memorystream.h"
 #include "helper/debug_helper.h"
 
+//#include <openssl/applink.c>
 #include <openssl/bio.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -14,40 +33,15 @@ namespace KBEngine
 //-------------------------------------------------------------------------------------
 bool KB_SSL::initialize()
 {
-	SSL_load_error_strings();
-	ERR_load_BIO_strings();
-	SSL_library_init();
-	OpenSSL_add_all_algorithms();
+	OPENSSL_init_ssl(0, NULL);
+	OPENSSL_init_crypto(0, NULL);
 	return true;
 }
 
 //-------------------------------------------------------------------------------------
 void KB_SSL::finalise()
 {
-#if (OPENSSL_VERSION_NUMBER >= 0x10002000L) \
-    && (OPENSSL_VERSION_NUMBER < 0x10100000L) \
-    && !defined(SSL_OP_NO_COMPRESSION)
-    ::SSL_COMP_free_compression_methods();
-#endif // (OPENSSL_VERSION_NUMBER >= 0x10002000L)
-
-// after 1.1.0 no need
-#if (OPENSSL_VERSION_NUMBER <  0x10100000)
-// <= 1.0.1f = old api, 1.0.1g+ = new api
-#if (OPENSSL_VERSION_NUMBER <= 0x1000106f) || defined(USE_WOLFSSL)
-        ERR_remove_state(0);
-#else
-#if OPENSSL_VERSION_NUMBER >= 0x1010005f && \
-    !defined(LIBRESSL_VERSION_NUMBER) && \
-    !defined(OPENSSL_IS_BORINGSSL)
-        ERR_remove_thread_state();
-#else
-        ERR_remove_thread_state(NULL);
-#endif
-#endif
-        ERR_free_strings();
-        EVP_cleanup();
-        CRYPTO_cleanup_all_ex_data();
-#endif
+	// OpenSSL 1.1+ manages process-wide cleanup itself.
 }
 
 //-------------------------------------------------------------------------------------
@@ -69,10 +63,11 @@ int KB_SSL::isSSLProtocal(MemoryStream* s)
 		// SSLv2 协议
 		return SSL2_VERSION;
 	}
-	else if (s->length() >= 47 && recvData[0] == 0x16 && recvData[1] == 0x03
+	else if (s->length() >= 3 && recvData[0] == 0x16 && recvData[1] == 0x03
 		&& (recvData[2] == 0x00 || recvData[2] == 0x01 || recvData[2] == 0x02 || recvData[2] == 0x03))
 	{
-		// SSLv3 协议
+		// TLS record 的前三字节已经足够识别协议；ClientHello 剩余分片由 OpenSSL BIO 缓存。
+		// The first three TLS-record bytes identify the protocol; OpenSSL BIO retains the remaining fragmented ClientHello.
 		if (recvData[2] == 0x00)
 		{
 			return SSL3_VERSION;

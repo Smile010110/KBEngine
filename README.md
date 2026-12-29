@@ -16,40 +16,6 @@
 
 </div>
 
-## Pycharm 插件
-
-**Pycharm插件已发布.\***
-
-[![JetBrains Plugins](https://img.shields.io/jetbrains/plugin/v/27963-kbenginex.svg)](https://plugins.jetbrains.com/plugin/27963-kbenginex)
-
-[点击查看插件使用文档](https://www.kbelab.com/kbex/)
-
-- [x] [**新建项目**](https://www.kbelab.com/kbex/create_project.html) 通过 Pycharm IDE 新建项目
-
-- [x] [**插件设置**](https://www.kbelab.com/kbex/settings.html) 配置项目相关信息
-
-- [x] [**服务端管理**](https://www.kbelab.com/kbex/server.html) 在Pycharm中启动、停止、调试服务端
-
-- [x] [**SDK生成**](https://www.kbelab.com/kbex/gensdk.html) 一键生成SDK
-
-- [x] [**远程服务**](https://www.kbelab.com/kbex/settings.html#二、ssh-配置功能) 支持远程服务端，自动上传项目
-
-- [x] [**项目支持**](https://www.kbelab.com/kbex/create_project.html#_3-创建成功后-插件会创建venv虚拟环境-并设置隔离app工作区) 支持KBE项目结构，隔离BASE/CELL/BOTS 工作区
-
-- [x] [**内置 KBEngine 模块**](https://www.kbelab.com/kbex/builtin_modules.html) 插件内置 KBEngine
-  模块，支持tips自动区分BASE、CELL等模块，自动提示、补全
-
-- [x] [**内置 Math 模块**](https://www.kbelab.com/kbex/builtin_modules.html) 件内置 Math 模块，支持内置方法自动提示、补全
-
-- [x] [**自动补全**](https://www.kbelab.com/kbex/completion_contributor.html) 支持base/cell class 映射、代码自动补全
-  ，支持client方法自动补全，支持def文件自动补全及代码生成
-
-- [x] [**代码跳转**](https://www.kbelab.com/kbex/completion_contributor.html#符号跳转) 支持base/cell/client 跳转符号定义处
-
-- [x] [**文件映射**](https://www.kbelab.com/kbex/completion_contributor.html#文件映射) 支持PY文件与DEF文件间的项目跳转
-
-- [x] [**类型映射**](https://www.kbelab.com/kbex/completion_contributor.html#类型映射) 为KBE基础类型提供类型映射
-
 ---
 
 ## 什么是 KBEngine
@@ -64,7 +30,7 @@ https://github.com/kbengine/kbengine
 
 ## 什么是 KBEngine Nex
 
-KBEngine Nex 是在KBEngine 2.5.12 的基础上社区继续维护的版本
+KBEngine Nex 是在KBEngine 1.x 的基础上社区继续维护的版本
 
 | 区别                  | KBEngine | KBEngine Nex    |
 |---------------------|----------|-----------------| 
@@ -74,7 +40,7 @@ KBEngine Nex 是在KBEngine 2.5.12 的基础上社区继续维护的版本
 | C# SDK（godot、unity） | 不支持      | 支持              |
 | Unity WebSocket     | 不支持      | 支持              |
 | WebConsole          | 旧版本      | 已重构             |
-| Python版本            | 3.7      | 3.13.3          |
+| Python版本            | 3.7      | 3.15           |
 | Python VENV         | 复杂配置     | 支持              |
 | MySQL               | 5.x      | 5.x - 9.x       |
 | ARM架构               | 不支持      | 支持              |
@@ -97,20 +63,6 @@ KBEngine Nex 是在KBEngine 2.5.12 的基础上社区继续维护的版本
 - **强大的配套工具**：在线调试、查看服务端状态、启动与关闭。 在线升级、策划数据导出、等等。
 - **快速开发游戏**：只需要使用Python就可以快速的进行设计游戏。 底层安全可靠，保证效率。
 
----
-
-## 测试平台
-
-| 平台      | 系统版本                        | 环境                            | 引擎版本      |
-|---------|-----------------------------|-------------------------------|-----------|
-| Ubuntu  | 24.04.3 AMD64               | g++ 13 <br> openssl3.x        | Nex 2.6.3 |
-| Ubuntu  | 24.04.4 LTS ARM64           | g++ 13 <br> openssl3.x        | Nex 2.6.3 |
-| Ubuntu  | 22.04.5 AMD64               | g++ 9 <br> openssl1.1.x       | Nex 2.6.3 |
-| Deepin  | 25.0.1 AMD64                | g++ 12.3.0 <br> OpenSSL 3.2.4 | Nex 2.6.3 |
-| CentOS  | Stream-10-20250908.0-x86_64 | g++ 14.3.1 <br> OpenSSL 3.5.2 | Nex 2.6.3 |
-| CentOS  | 8.5.2111-x86_64             | g++ 8.5.0 <br> OpenSSL 1.1.1k | Nex 2.6.3 |
-| Debian  | 13.1.0-amd64                | g++ 14.2.0 <br> OpenSSL 3.5.1 | Nex 2.6.3 |
-| Windows | 专业版 22621.4317              | msbuild <br> openssl1.0.x     | Nex 2.6.3 |
 
 ---
 
@@ -127,7 +79,7 @@ KBEngine Nex 是在KBEngine 2.5.12 的基础上社区继续维护的版本
 **使用方法**：
 
 ``` CMD
-install/install_windows.bat [CONFIG] [VCPKGPATH]
+install/install_windows.bat [CONFIG]
 ```
 
 ``` sh
@@ -139,8 +91,6 @@ install/install_linux.sh [CONFIG]
 | 参数         | 说明                         | 默认值   |
 |------------|----------------------------|-------|
 | CONFIG     | 指定编译配置，`Debug` 或 `Release` | Debug |
-| VCPKGPATH  | 指定 vcpkg 安装路径              | 可选    |
-| GUICONSOLE | 安装 GUI 控制台工具               | 可选    |
 
 **示例**：
 
@@ -150,19 +100,10 @@ install/install_linux.sh [CONFIG]
 # 使用默认 Debug 配置
 install/install_windows.bat
 
-# 指定 Release 配置并指定 vcpkg 路径
-install/install_windows.bat Release D:\Tools\vcpkg
-
-# 编译并安装 GUICONSOLE
-install/install_windows.bat Debug D:\Tools\vcpkg GUICONSOLE
 
 # 所有示例
 install/install_windows.bat Debug
-install/install_windows.bat Debug "VCPKGPATH"
-install/install_windows.bat Debug "" GUICONSOLE
 install/install_windows.bat Release
-install/install_windows.bat Release "VCPKGPATH"
-install/install_windows.bat Release  "" GUICONSOLE
 ```
 
 ##### Linux：
@@ -183,85 +124,6 @@ install/install_linux.sh Hybrid
 install/install_linux.sh Evaluation
 ```
 
-
-
-##### Docker：
-
-本镜像用于快速启动 KBEngine-Nex
-
-###### 准备条件
-
-1.	已安装 Docker （在 macOS/Windows/Linux 上均可）。
-2.	本地有一个用于映射的目录，例如你提供的：/Users/KBE/worksapce/Kbengine/demo_kbengine_nex_assets，用于映射到容器内的资产路径。
-3.	理解你希望使用的容器名、端口范围及卷映射：
-•	容器名：kbenginex-nex-server
-•	TCP 端口映射：主机 20013-20025 映射到容器 20013-20025（请注意，端口需要和你的服务端配置一致）
-•	UDP 端口映射：主机 20005-20009 映射到容器 20005-20009（请注意，端口需要和你的服务端配置一致）
-•	卷映射：主机 /Users/KBE/worksapce/Kbengine/demo_kbengine_nex_assets 映射到容器内 /KBE/server_assets
-
-###### 拉取镜像
-
-``` bash
-docker pull kbenginelab/kbengine-nex
-```
-
-###### 创建容器（Create）
-
-以下命令仅创建容器，不立即运行：
-
-``` bash
-docker create   --name kbenginex-nex-server   -p 20013-20025:20013-20025/tcp   -p 20005-20009:20005-20009/udp   -v /Users/KBE/worksapce/Kbengine/demo_kbengine_nex_assets:/KBE/server_assets   kbenginelab/kbengine-nex
-```
-
-说明：
-
--   `--name kbenginex-nex-server`：容器名称\
--   `-p`：开放并映射 TCP/UDP 端口\
--   `-v`：将本地资产目录挂载到容器内部 `/KBE/server_assets`\
--   创建完成后容器处于 *Created* 状态，不会立即运行
-
-###### 启动容器（Start）
-
-``` bash
-docker start kbenginex-nex-server
-```
-
-查看启动日志：
-
-``` bash
-docker logs -f kbenginex-nex-server
-```
-
-###### 进入容器（可选）
-
-``` bash
-docker exec -it kbenginex-nex-server /bin/bash
-```
-
-###### 停止与再次启动
-
-注意：docker stop 命令非安全退出，会导致持久化数据丢失，请在容器中执行safe_kill.sh 脚本
-
-``` bash
-docker stop kbenginex-nex-server
-docker start kbenginex-nex-server
-```
-
-###### 删除容器
-
-``` bash
-docker rm kbenginex-nex-server
-```
-
-###### 挂载的资产目录说明
-
-本地路径：
-
-    /Users/KBE/worksapce/Kbengine/demo_kbengine_nex_assets
-
-映射到容器内部：
-
-    /KBE/server_assets
 
 
 ---
@@ -295,6 +157,7 @@ docker rm kbenginex-nex-server
 | C++  | https://github.com/KBEngineLab/demo_kbengine_cxx_console           |
 | CocosCreator | https://github.com/KBEngineLab/demo_kbengine_cocos_creator_default |
 | Godot        | https://github.com/KBEngineLab/demo_kbengine_godot_default         |
+| Godot GDScript  | https://github.com/KBEngineLab/demo_kbengine_godot_gdscript         |
 
 <!-- Cocos2d_js	: https://github.com/kbengine/kbengine_cocos2d_js_demo -->
 <!-- Godot Engine	: https://github.com/krogank9/kbe_godot_demo -->

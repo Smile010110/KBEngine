@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "coordinate_system.h"
 #include "range_trigger.h"
@@ -46,6 +64,21 @@ RangeTriggerNode::~RangeTriggerNode()
 }
 
 //-------------------------------------------------------------------------------------
+bool RangeTriggerNode::wasInYRange(CoordinateNode* pNode)
+{
+	if (!CoordinateSystem::hasY)
+		return true;
+
+	const float originY = old_yy() - old_range_y_;
+	const float nodeY = pNode->old_yy();
+	const float radius = fabs(old_range_y_);
+
+	const float lowerBound = originY - radius;
+	const float upperBound = originY + radius;
+	return (nodeY >= lowerBound) && (nodeY <= upperBound);
+}
+
+//-------------------------------------------------------------------------------------
 void RangeTriggerNode::onTriggerUninstall()
 {
 	if (pRangeTrigger_->origin())
@@ -70,19 +103,6 @@ void RangeTriggerNode::onParentRemove(CoordinateNode* pParentNode)
 	// 既然自己都要删除了，通知pRangeTrigger_卸载
 	if (pRangeTrigger_)
 		pRangeTrigger_->uninstall();
-}
-
-//-------------------------------------------------------------------------------------
-bool RangeTriggerNode::wasInYRange(CoordinateNode * pNode)
-{
-	if (!CoordinateSystem::hasY)
-		return true;
-
-	float originY = old_yy() - old_range_y_;
-
-	volatile float lowerBound = originY - fabs(old_range_y_);
-	volatile float upperBound = originY + fabs(old_range_y_);
-	return (pNode->old_yy() >= lowerBound) && (pNode->old_yy() <= upperBound);
 }
 
 //-------------------------------------------------------------------------------------
@@ -115,21 +135,24 @@ float RangeTriggerNode::zz() const
 //-------------------------------------------------------------------------------------
 void RangeTriggerNode::onNodePassX(CoordinateNode* pNode, bool isfront)
 {
-	if (!hasFlags(COORDINATE_NODE_FLAG_REMOVED) && pRangeTrigger_)
+	if (!hasFlags(COORDINATE_NODE_FLAG_REMOVED) && pRangeTrigger_ &&
+		pNode != pRangeTrigger_->origin())
 		pRangeTrigger_->onNodePassX(this, pNode, isfront);
 }
 
 //-------------------------------------------------------------------------------------
 void RangeTriggerNode::onNodePassY(CoordinateNode* pNode, bool isfront)
 {
-	if (!hasFlags(COORDINATE_NODE_FLAG_REMOVED) && pRangeTrigger_)
+	if (!hasFlags(COORDINATE_NODE_FLAG_REMOVED) && pRangeTrigger_ &&
+		pNode != pRangeTrigger_->origin())
 		pRangeTrigger_->onNodePassY(this, pNode, isfront);
 }
 
 //-------------------------------------------------------------------------------------
 void RangeTriggerNode::onNodePassZ(CoordinateNode* pNode, bool isfront)
 {
-	if (!hasFlags(COORDINATE_NODE_FLAG_REMOVED) && pRangeTrigger_)
+	if (!hasFlags(COORDINATE_NODE_FLAG_REMOVED) && pRangeTrigger_ &&
+		pNode != pRangeTrigger_->origin())
 		pRangeTrigger_->onNodePassZ(this, pNode, isfront);
 }
 

@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 /*
@@ -130,28 +148,18 @@ class SafeRefCountable
 public:
 	inline void incRef(void) const
 	{
-	#if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__i386__)
 		__asm__ volatile (
 			"lock addl $1, %0"
-			:
-			: "m"(this->refCount_)
-			: "memory"
+			:						// no output
+			: "m"	(this->refCount_) 	// input: this->count_
+			: "memory" 				// clobbers memory
 		);
-	#elif defined(__aarch64__)
-		uint32_t tmp;
-		uint32_t status;
-		asm volatile(
-			"1: ldaxr %w0, [%2]\n"   // 从内存加载到 tmp
-			"   add %w0, %w0, #1\n"   // tmp = tmp + 1
-			"   stlxr %w1, %w0, [%2]\n" // 尝试存储，status 表示成功与否
-			"   cbnz %w1, 1b\n"        // 如果失败，重试
-			: "=&r"(tmp), "=&r"(status)
-			: "r"(&this->refCount_)
-			: "memory"
-		);
-	#else
-		refCount_++;  // fallback, 非线程安全
-	#endif
+#else
+		// ARM（含 Apple Silicon）使用编译器内建原子操作替代 x86 lock 指令。
+		// ARM (including Apple Silicon) uses compiler built-in atomics instead of the x86 lock prefix.
+		__atomic_fetch_add(&refCount_, 1, __ATOMIC_SEQ_CST);
+#endif
 	}
 
 	inline void decRef(void) const
@@ -197,36 +205,21 @@ private:
 	 */
 	inline int intDecRef() const
 	{
-	#if defined(__x86_64__) || defined(__i386__)
 		int ret;
+#if defined(__x86_64__) || defined(__i386__)
 		__asm__ volatile (
-			"mov $-1, %0      \n\t"
+			"mov $-1, %0  \n\t"
 			"lock xadd %0, %1"
-			: "=&a"(ret)                  // output only and early clobber
-			: "m"(this->refCount_)        // input (memory)
+			: "=&a"	(ret)				// output only and early clobber
+			: "m"	(this->refCount_)		// input (memory)
 			: "memory"
 		);
+#else
+		// ARM（含 Apple Silicon）使用编译器内建原子操作替代 x86 lock xadd。
+		// ARM (including Apple Silicon) uses compiler built-in atomics instead of the x86 lock xadd.
+		ret = __atomic_fetch_add(&refCount_, -1, __ATOMIC_SEQ_CST);
+#endif
 		return ret;
-
-	#elif defined(__aarch64__)
-		int old, tmp, res;
-		asm volatile(
-			"1: ldaxr %w0, [%3]\n"   // old = *refCount_
-			"   sub %w1, %w0, #1\n"  // tmp = old - 1
-			"   stlxr %w2, %w1, [%3]\n" // res = store success?
-			"   cbnz %w2, 1b\n"      // retry if failed
-			: "=&r"(old), "=&r"(tmp), "=&r"(res)
-			: "r"(&this->refCount_)
-			: "memory"
-		);
-		return old;
-
-	#else
-		// fallback，非线程安全
-		int old = this->refCount_;
-		this->refCount_--;
-		return old;
-	#endif
 	}
 };
 #endif

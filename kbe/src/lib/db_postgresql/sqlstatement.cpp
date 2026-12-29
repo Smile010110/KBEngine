@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved.
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "sqlstatement.h"
 #include "db_interface_postgresql.h"
@@ -72,7 +90,9 @@ void SqlStatement::setColumns(const std::vector<std::string>& columns)
 
 /*
 	执行已经拼好的普通 SQL。
+	Execute a fully assembled ordinary SQL statement.
 	这里保留为基类入口，适合 UPDATE/DELETE 这类不需要读取返回行的语句。
+	The base entry point handles UPDATE and DELETE statements that do not need returned rows.
 */
 bool SqlStatement::query(DBInterface* pdbi)
 {
@@ -99,7 +119,8 @@ SqlStatementInsert::SqlStatementInsert(DBInterface* pdbi, std::string tableName,
 	std::string columns;
 	std::string sqlValues;
 
-	// 非自增模式下显式写入主键id，由引擎生成UUID
+	// 非自增模式下显式写入主键 id，由引擎生成 UUID。
+	// In non-incrementing mode, explicitly persist an engine-generated UUID as the primary key.
 	if (!pg(pdbi)->isAutoIncrementDBID())
 	{
 		columns = columnSqlName(pdbi, TABLE_ID_CONST_STR);
@@ -132,8 +153,11 @@ SqlStatementInsert::SqlStatementInsert(DBInterface* pdbi, std::string tableName,
 
 /*
 	插入主表或子表记录，并读取 PostgreSQL RETURNING id 返回的新 dbid。
+	Insert a root or child row and read its new DBID from PostgreSQL RETURNING id.
 	PostgreSQL 没有 MySQL last_insert_id() 那套连接状态，这里直接让 INSERT 返回主键，
+	PostgreSQL does not expose MySQL-style last_insert_id() connection state, so INSERT returns the key directly.
 	这样批量写实体时也不会依赖额外的查询。
+	This also avoids an additional query during batched entity writes.
 */
 bool SqlStatementInsert::query(DBInterface* pdbi)
 {
@@ -154,7 +178,9 @@ bool SqlStatementInsert::query(DBInterface* pdbi)
 
 /*
 	构造按 dbid 更新的 SET 语句。
+	Build a SET statement targeting one DBID.
 	values 里已经是上层根据字段类型转换后的 SQL 字面量，这里只负责表名、列名和 WHERE 条件。
+	Values are already type-aware SQL literals, so this layer owns only quoted names and the WHERE predicate.
 */
 SqlStatementUpdate::SqlStatementUpdate(DBInterface* pdbi, std::string tableName, DBID dbid, const DBItemValues& values) :
 	SqlStatement(pdbi, tableName)
@@ -188,8 +214,11 @@ SqlStatementQueryIDs::SqlStatementQueryIDs(DBInterface* pdbi, std::string tableN
 
 /*
 	查询一组 dbid。
+	Query a set of DBIDs.
 	ARRAY、FIXED_DICT、ENTITY_COMPONENT 这类拆表结构都先取子表 id，
+	Split-table structures such as ARRAY, FIXED_DICT, and ENTITY_COMPONENT first collect child IDs,
 	再按 id 递归读取或删除子记录，逻辑和 MySQL 后端保持一致。
+	then recursively read or remove child rows, matching MySQL behavior.
 */
 bool SqlStatementQueryIDs::query(DBInterface* pdbi)
 {
@@ -211,8 +240,11 @@ bool SqlStatementQueryIDs::query(DBInterface* pdbi)
 
 /*
 	构造普通 SELECT 语句。
+	Build an ordinary SELECT statement.
 	调用方传入要读取的原生列名，字段值由 query() 后保留在 PGresult 中，
+	The caller supplies raw column names and query() retains field values in PGresult.
 	上层再根据 EntityDef 的类型逐列反序列化。
+	Higher layers then deserialize each column according to its EntityDef type.
 */
 SqlStatementQuery::SqlStatementQuery(DBInterface* pdbi, std::string tableName, const std::vector<std::string>& columns,
 	const std::string& whereSql, const std::string& orderSql) :
@@ -250,7 +282,9 @@ SqlStatementQuery::~SqlStatementQuery()
 
 /*
 	执行 SELECT 并持有结果集。
+	Execute SELECT and retain its result set.
 	结果集生命周期跟随 SqlStatementQuery 对象，读取 simple item 时可以直接拿列值和长度。
+	The result lifetime follows SqlStatementQuery so simple items can safely access values and lengths.
 */
 bool SqlStatementQuery::query(DBInterface* pdbi)
 {
@@ -288,7 +322,9 @@ int SqlStatementQuery::length(int row, int column) const
 
 /*
 	构造删除语句。
+	Build a DELETE statement.
 	子表清理和实体主表删除都走这里，方便以后统一加 RETURNING、审计或 prepared statement。
+	Child cleanup and root deletion share this path so RETURNING, auditing, or prepared statements can be added centrally.
 */
 SqlStatementDelete::SqlStatementDelete(DBInterface* pdbi, std::string tableName, const std::string& whereSql) :
 	SqlStatement(pdbi, tableName)

@@ -1,8 +1,28 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "entity_call.h"
 #include "entity_component_call.h"
+#include "component_lookup.h"
+#include "client_property.h"
 #include "scriptdef_module.h"
 #include "helper/debug_helper.h"
 #include "network/channel.h"	
@@ -14,10 +34,15 @@
 
 namespace KBEngine
 {
+
+// 获得某个entity的函数地址
+EntityCall::GetEntityFunc EntityCall::__getEntityFunc;
+EntityCall::FindChannelFunc EntityCall::__findChannelFunc;
+EntityCall::EntityCallCallHookFunc*	EntityCall::__hookCallFuncPtr = NULL;
 EntityCall::ENTITYCALLS EntityCall::entityCalls;
 
 SCRIPT_METHOD_DECLARE_BEGIN(EntityCall)
-SCRIPT_METHOD_DECLARE("getComponent",		pyGetComponent,		METH_VARARGS,		0)
+	SCRIPT_FAST_METHOD("getComponent", __py_pyGetComponent)
 SCRIPT_METHOD_DECLARE_END()
 
 SCRIPT_MEMBER_DECLARE_BEGIN(EntityCall)
@@ -124,57 +149,43 @@ PyObject* EntityCall::onScriptGetAttribute(PyObject* attr)
 	}
 	else
 	{
-		// 是否是组件方法调用
-		PropertyDescription* pComponentPropertyDescription = pScriptModule_->findComponentPropertyDescription(ccattr);
-		if (pComponentPropertyDescription)
-		{
+		// 组件属性必须先转换为携带父属性 UID 的调用代理，后续方法编码才能与普通实体 RPC 明确区分。
+		// Component properties must become call proxies carrying the parent-property UID so later method encoding remains distinct from regular entity RPCs.
+		PropertyDescription* pComponentPropertyDescription =
+			pScriptModule_->findComponentPropertyDescription(ccattr);
+
+		if(pComponentPropertyDescription != NULL)
 			return new EntityComponentCall(this, pComponentPropertyDescription);
-		}
 	}
 
-	// 首先要求名称不能为自己  比如：自身是一个cell， 不能使用cell.cell
-	if(strcmp(ccattr, ENTITYCALL_TYPE_TO_NAME_TABLE[type_]) != 0)
-	{
-		int8 mbtype = -1;
-
-		if(strcmp(ccattr, "cell") == 0)
-		{
-			if(type_ == ENTITYCALL_TYPE_BASE_VIA_CELL)
-				mbtype = ENTITYCALL_TYPE_CELL;
-			else
-				mbtype = ENTITYCALL_TYPE_CELL_VIA_BASE;
-		}
-		else if(strcmp(ccattr, "base") == 0)
-		{
-			if(type_ == ENTITYCALL_TYPE_CELL_VIA_BASE)
-				mbtype = ENTITYCALL_TYPE_BASE;
-			else
-				mbtype = ENTITYCALL_TYPE_BASE_VIA_CELL;
-		}
-		else if(strcmp(ccattr, "client") == 0)
-		{
-			if(type_ == ENTITYCALL_TYPE_BASE)
-				mbtype = ENTITYCALL_TYPE_CLIENT_VIA_BASE;
-			else if(type_ == ENTITYCALL_TYPE_CELL)
-				mbtype = ENTITYCALL_TYPE_CLIENT_VIA_CELL;
-		}
-		
-		if(mbtype != -1)
-		{
-			if(g_componentType != CLIENT_TYPE && g_componentType != BOTS_TYPE)
-			{
-				return new EntityCall(pScriptModule_, &addr_, componentID_, 
-					id_, (ENTITYCALL_TYPE)mbtype);
-			}
-			else
-			{
-				Py_INCREF(this);
-				return this;
-			}
-		}
-	}
+	if (auto* target = switchTarget(ccattr))
+		return target;
 
 	return ScriptObject::onScriptGetAttribute(attr);
+}
+
+// 实体与组件共用同一条物理连接。切回原端时去掉转发标记，不能叠加第二层转发。
+EntityCall* EntityCall::switchTarget(const char* name)
+{
+	if (strcmp(name, ENTITYCALL_TYPE_TO_NAME_TABLE[type_]) == 0)
+		return nullptr;
+
+	ENTITYCALL_TYPE target;
+	if (strcmp(name, "cell") == 0)
+		target = isBaseViaCell() ? ENTITYCALL_TYPE_CELL : ENTITYCALL_TYPE_CELL_VIA_BASE;
+	else if (strcmp(name, "base") == 0)
+		target = isCellViaBase() ? ENTITYCALL_TYPE_BASE : ENTITYCALL_TYPE_BASE_VIA_CELL;
+	else if (strcmp(name, "client") == 0 && (isBaseReal() || isCellReal()))
+		target = isBaseReal() ? ENTITYCALL_TYPE_CLIENT_VIA_BASE : ENTITYCALL_TYPE_CLIENT_VIA_CELL;
+	else
+		return nullptr;
+
+	if (g_componentType == CLIENT_TYPE || g_componentType == BOTS_TYPE)
+	{
+		Py_INCREF(this);
+		return this;
+	}
+	return new EntityCall(pScriptModule_, &addr_, componentID_, id_, target);
 }
 
 //-------------------------------------------------------------------------------------
@@ -212,6 +223,12 @@ PyObject* EntityCall::tp_str()
 }
 
 //-------------------------------------------------------------------------------------
+PyObject* EntityCall::tryGetEntity(COMPONENT_ID componentID, ENTITY_ID entityID)
+{
+	return __getEntityFunc(componentID, entityID);
+}
+
+//-------------------------------------------------------------------------------------
 PyObject* EntityCall::__unpickle__(PyObject* self, PyObject* args)
 {
 	ENTITY_ID eid = 0;
@@ -241,7 +258,7 @@ PyObject* EntityCall::__unpickle__(PyObject* self, PyObject* args)
 
 	// COMPONENT_TYPE componentType = ENTITYCALL_COMPONENT_TYPE_MAPPING[(ENTITYCALL_TYPE)type];
 	
-	PyObject* entity = EntityDef::tryGetEntity(componentID, eid);
+	PyObject* entity = tryGetEntity(componentID, eid);
 	if(entity != NULL)
 	{
 		Py_INCREF(entity);
@@ -264,9 +281,12 @@ void EntityCall::onInstallScript(PyObject* mod)
 }
 
 //-------------------------------------------------------------------------------------
-void EntityCall::reload()
-{ 
-	pScriptModule_ = EntityDef::findScriptModule(scriptModuleName_.c_str());
+Network::Channel* EntityCall::getChannel(void)
+{
+	if(__findChannelFunc == NULL)
+		return NULL;
+
+	return __findChannelFunc(*this);
 }
 
 //-------------------------------------------------------------------------------------
@@ -274,96 +294,36 @@ void EntityCall::newCall(Network::Bundle& bundle)
 {
 	newCall_(bundle);
 
-	if (isClient() && pScriptModule_->usePropertyDescrAlias())
-		bundle << (uint8)0;
+	// 客户端别名模式必须与生成 SDK 的一字节父 ID 对齐，其他链路保留完整 UID。
+	// Client alias mode must match the generated SDK's one-byte parent ID; other paths retain the full UID.
+	if (isClient())
+		ClientProperty::writeID(bundle, *pScriptModule_, nullptr);
 	else
-		bundle << (ENTITY_PROPERTY_UID)0;
+		bundle << static_cast<ENTITY_PROPERTY_UID>(0);
 }
 
 //-------------------------------------------------------------------------------------
 PyObject* EntityCall::pyGetComponent(const std::string& componentName, bool all)
 {
-	std::vector<EntityComponentCall*> founds =
-		EntityComponentCall::getComponents(componentName, this, pScriptModule_);
-
-	if (!all)
-	{
-		if (founds.size() > 0)
-			return founds[0];
-
-		Py_RETURN_NONE;
-	}
-	else
-	{
-			PyObject* pyObj = PyTuple_New(static_cast<Py_ssize_t>(founds.size()));
-
-			for (Py_ssize_t i = 0; i < static_cast<Py_ssize_t>(founds.size()); ++i)
-			{
-				PyTuple_SetItem(pyObj, i, founds[static_cast<size_t>(i)]);
-		}
-
-		return pyObj;
-	}
-
-	return NULL;
+	return ComponentLookup::result(EntityComponentCall::getComponents(componentName, this, pScriptModule_), all);
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* EntityCall::__py_pyGetComponent(PyObject* self, PyObject* args)
+PyObject* EntityCall::__py_pyGetComponent(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t currargsSize = PyTuple_Size(args);
-	EntityCall* pobj = static_cast<EntityCall*>(self);
+	const char* componentName = NULL;
+	int all;
+	if (!ComponentLookup::parse(args, componentName, all))
+		return NULL;
 
-	if (currargsSize == 0 || currargsSize > 2)
-	{
-		PyErr_Format(PyExc_AssertionError,
-			"EntityCall::getComponent: args require 1-2 args, gived %d!\n",
-			currargsSize);
-
-		PyErr_PrintEx(0);
-		Py_RETURN_NONE;
-	}
-
-	char* componentName = NULL;
-	if (currargsSize == 1)
-	{
-		if (!PyArg_ParseTuple(args, "s", &componentName))
-		{
-			PyErr_Format(PyExc_AssertionError, "EntityCall::getComponent:: args error!");
-			PyErr_PrintEx(0);
-			Py_RETURN_NONE;
-		}
-
-		if (!componentName)
-		{
-			PyErr_Format(PyExc_AssertionError, "EntityCall::getComponent:: componentName error!");
-			PyErr_PrintEx(0);
-			Py_RETURN_NONE;
-		}
-
-		return pobj->pyGetComponent(componentName, false);
-	}
-	else if (currargsSize == 2)
-	{
-		PyObject* pyobj = NULL;
-		if (!PyArg_ParseTuple(args, "sO", &componentName, &pyobj))
-		{
-			PyErr_Format(PyExc_AssertionError, "EntityCall::getComponent:: args error!");
-			PyErr_PrintEx(0);
-			Py_RETURN_NONE;
-		}
-
-		if (!componentName)
-		{
-			PyErr_Format(PyExc_AssertionError, "EntityCall::getComponent:: componentName error!");
-			PyErr_PrintEx(0);
-			Py_RETURN_NONE;
-		}
-
-		return pobj->pyGetComponent(componentName, (pyobj == Py_True));
-	}
-
-	Py_RETURN_NONE;
+	return static_cast<EntityCall*>(self)->pyGetComponent(componentName, all != 0);
 }
+
+//-------------------------------------------------------------------------------------
+void EntityCall::reload()
+{
+	pScriptModule_ = EntityDef::findScriptModule(scriptModuleName_.c_str());
+}
+
 //-------------------------------------------------------------------------------------
 }

@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "entity.h"
 #include "config.h"
@@ -18,14 +36,14 @@
 namespace KBEngine{
 
 SCRIPT_METHOD_DECLARE_BEGIN(ClientObjectBase)
-SCRIPT_DIRECT_METHOD_DECLARE("getSpaceData",		__py_GetSpaceData,			METH_VARARGS,					0)
-SCRIPT_DIRECT_METHOD_DECLARE("callback",			__py_callback,				METH_VARARGS,					0)
-SCRIPT_DIRECT_METHOD_DECLARE("cancelCallback",		__py_cancelCallback,		METH_VARARGS,					0)
-SCRIPT_DIRECT_METHOD_DECLARE("getWatcher",			__py_getWatcher,			METH_VARARGS,					0)
-SCRIPT_DIRECT_METHOD_DECLARE("getWatcherDir",		__py_getWatcherDir,			METH_VARARGS,					0)
-SCRIPT_DIRECT_METHOD_DECLARE("disconnect",			__py_disconnect,			METH_VARARGS,					0)
+SCRIPT_FAST_METHOD("getSpaceData", __py_GetSpaceData)
+SCRIPT_FAST_METHOD("callback", __py_callback)
+SCRIPT_FAST_METHOD("cancelCallback", __py_cancelCallback)
+SCRIPT_FAST_METHOD("getWatcher", __py_getWatcher)
+SCRIPT_FAST_METHOD("getWatcherDir", __py_getWatcherDir)
+SCRIPT_FAST_METHOD("disconnect", __py_disconnect)
 SCRIPT_DIRECT_METHOD_DECLARE("kbassert",			__py_assert,				METH_VARARGS,					0)
-SCRIPT_DIRECT_METHOD_DECLARE("player",				__py_getPlayer,				METH_VARARGS,					0)
+SCRIPT_DIRECT_METHOD_DECLARE("player", __py_getPlayer, METH_NOARGS, 0)
 SCRIPT_METHOD_DECLARE_END()
 
 SCRIPT_MEMBER_DECLARE_BEGIN(ClientObjectBase)
@@ -39,13 +57,32 @@ SCRIPT_INIT(ClientObjectBase, 0, 0, 0, 0, 0)
 
 static int32 g_appID = 1;
 
+ClientTickStageMetrics& clientTickTimerMetrics()
+{
+	// Timer processing executes Python movement callbacks, so sample more frequently than
+	// the mostly arithmetic movement-sync stage while keeping timestamp reads bounded.
+	// Timer阶段会执行Python移动回调，因此比纯算术为主的位移同步阶段更密集采样。
+	static ClientTickStageMetrics metrics(16);
+	return metrics;
+}
+
+ClientTickStageMetrics& clientTickMovementSyncMetrics()
+{
+	static ClientTickStageMetrics metrics(64);
+	return metrics;
+}
+
 //-------------------------------------------------------------------------------------
 ClientObjectBase::ClientObjectBase(Network::NetworkInterface& ninterface, PyTypeObject* pyType):
 ScriptObject(pyType != NULL ? pyType : getScriptType(), false),
 appID_(0),
 pServerChannel_(NULL),
-pEntities_(new Entities<client::Entity>()),
-pEntityIDAliasIDList_(),
+	pEntities_(new Entities<client::Entity>()),
+	pEntityIDAliasIDList_(),
+playerEntityChanged_(false),
+staleViewMessageDrops_(0),
+detachedEntityCount_(0),
+clearedEntityGarbageCount_(0),
 pyCallbackMgr_(),
 entityID_(0),
 spaceID_(0),
@@ -94,6 +131,10 @@ ClientObjectBase::~ClientObjectBase()
 //-------------------------------------------------------------------------------------		
 void ClientObjectBase::finalise(void)
 {
+	// Python callbacks may retain bound Entity methods. Cancel them while Entity owner links are
+	// still valid so callback destruction cannot outlive the ClientObject lifecycle.
+	// Python 回调可能持有 Entity 绑定方法；必须在 owner 链接仍有效时取消，避免回调析构越过 ClientObject 生命周期。
+	scriptCallbacks_.cancelAll();
 	pyCallbackMgr_.finalise();
 
 	if(pEntities_)
@@ -103,7 +144,7 @@ void ClientObjectBase::finalise(void)
 		if(entity && entity->inWorld())
 			entity->onBecomeNonPlayer();
 
-		pEntities_->finalise();
+		releaseOwnedEntities();
 		S_RELEASE(pEntities_);
 	}
 
@@ -118,9 +159,15 @@ void ClientObjectBase::finalise(void)
 //-------------------------------------------------------------------------------------		
 void ClientObjectBase::reset(void)
 {
-	pEntities_->finalise();
-	pEntityIDAliasIDList_.clear();
+	// The callback managers can own the final Python reference to an Entity. Release callbacks
+	// before detaching entities so a bound-method DECREF cannot destroy an ownerless Entity.
+	// 回调管理器可能持有 Entity 的最后一个 Python 引用；先释放回调，避免绑定方法 DECREF 析构已解绑 Entity。
+	scriptCallbacks_.cancelAll();
 	pyCallbackMgr_.finalise();
+	releaseOwnedEntities();
+	pEntityIDAliasIDList_.clear();
+	playerEntityChanged_ = false;
+	staleViewMessageDrops_ = 0;
 
 	entityID_ = 0;
 	dbid_ = 0;
@@ -154,6 +201,38 @@ void ClientObjectBase::reset(void)
 }
 
 //-------------------------------------------------------------------------------------
+void ClientObjectBase::releaseOwnedEntities()
+{
+	if (pEntities_ == NULL)
+		return;
+
+	// Entities 持有 Entity，Entity 同时强引用 ClientObject。先断开反向引用，随后 destroy/clear
+	// 才能让引用计数自然归零；外部脚本仍持有的已销毁 Entity 会安全地返回 clientapp=None。
+	// Entities own Entity objects while each Entity strongly references ClientObject. Break the reverse
+	// edge before destroy/clear; externally retained destroyed entities then safely expose clientapp=None.
+	Entities<client::Entity>::ENTITYS_MAP& entities = pEntities_->getEntities();
+	for (Entities<client::Entity>::ENTITYS_MAP::iterator iter = entities.begin(); iter != entities.end(); ++iter)
+	{
+		client::Entity* pEntity = static_cast<client::Entity*>(iter->second.get());
+		if (pEntity != NULL && pEntity->pClientApp() == this)
+		{
+			pEntity->pClientApp(NULL);
+			++detachedEntityCount_;
+		}
+	}
+
+	pEntities_->finalise();
+	EntityGarbages<client::Entity>* pGarbages = pEntities_->pGetbages();
+	if (pGarbages != NULL)
+	{
+		clearedEntityGarbageCount_ += static_cast<uint64>(pGarbages->size());
+		// Owner 已结束生命周期，残留 Entity 已与 owner 解耦；继续保存裸指针既无法诊断，也会产生重复泄漏 ERROR。
+		// The owner lifetime has ended and retained entities are detached; keeping raw pointers adds no diagnosis and duplicates leak errors.
+		pGarbages->clear();
+	}
+}
+
+//-------------------------------------------------------------------------------------
 void ClientObjectBase::onServerClosed()
 {
 	EventData_ServerCloased eventdata;
@@ -167,7 +246,16 @@ void ClientObjectBase::onServerClosed()
 //-------------------------------------------------------------------------------------
 void ClientObjectBase::tickSend()
 {
+	ClientTickStageMetrics& timerMetrics = clientTickTimerMetrics();
+	const bool sampleTimers = g_componentType == BOTS_TYPE && timerMetrics.beginCall();
+	const uint64 timerStarted = sampleTimers ? timestamp() : 0;
 	handleTimers();
+	if (sampleTimers)
+	{
+		const uint64 elapsed = timestamp() - timerStarted;
+		timerMetrics.recordSample(static_cast<uint64>(
+			static_cast<double>(elapsed) * 1000000000.0 / stampsPerSecondD()));
+	}
 
 	if(!pServerChannel_ || !pServerChannel_->pEndPoint())
 		return;
@@ -197,7 +285,16 @@ void ClientObjectBase::tickSend()
 		pServerChannel_->send(pBundle);
 	}
 
+	ClientTickStageMetrics& movementMetrics = clientTickMovementSyncMetrics();
+	const bool sampleMovement = g_componentType == BOTS_TYPE && movementMetrics.beginCall();
+	const uint64 movementStarted = sampleMovement ? timestamp() : 0;
 	updatePlayerToServer();
+	if (sampleMovement)
+	{
+		const uint64 elapsed = timestamp() - movementStarted;
+		movementMetrics.recordSample(static_cast<uint64>(
+			static_cast<double>(elapsed) * 1000000000.0 / stampsPerSecondD()));
+	}
 }
 
 //-------------------------------------------------------------------------------------	
@@ -215,24 +312,26 @@ bool ClientObjectBase::destroyEntity(ENTITY_ID entityID, bool callScript)
 }
 
 //-------------------------------------------------------------------------------------	
-Network::Channel* ClientObjectBase::findChannelByEntityCall(EntityCallAbstract& entityCall)
+Network::Channel* ClientObjectBase::findChannelByEntityCall(EntityCall& entitycall)
 {
 	return pServerChannel_;
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* ClientObjectBase::tryGetEntity(COMPONENT_ID componentID, ENTITY_ID eid)
+PyObject* ClientObjectBase::tryGetEntity(COMPONENT_ID componentID, ENTITY_ID entityID)
 {
-	client::Entity* entity = pEntities_->find(eid);
-	if (entity == NULL) {
-		ERROR_MSG(fmt::format("ClientObjectBase::tryGetEntity: can't found entity:{}.\n", eid));
+	(void)componentID;
+	client::Entity* entity = pEntities_->find(entityID);
+	if (!entity)
+	{
+		ERROR_MSG(fmt::format("ClientObjectBase::tryGetEntity: entity[{}] was not found.\n", entityID));
 		return NULL;
 	}
 
 	return entity;
 }
 
-//-------------------------------------------------------------------------------------	
+//-------------------------------------------------------------------------------------
 void ClientObjectBase::onKicked(Network::Channel * pChannel, SERVER_ERROR_CODE failedcode)
 {
 	INFO_MSG(fmt::format("ClientObjectBase::onKicked: code={}\n", failedcode));
@@ -251,30 +350,18 @@ void ClientObjectBase::handleTimers()
 }
 
 //-------------------------------------------------------------------------------------	
-PyObject* ClientObjectBase::__py_callback(PyObject* self, PyObject* args)
+PyObject* ClientObjectBase::__py_callback(PyObject* self, const script::Args& args)
 {
-	if(PyTuple_Size(args) != 2)
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::callback: (argssize != (time, callback)) error!");
-		PyErr_PrintEx(0);
-		S_Return;
-	}
-	
 	float time = 0;
 	PyObject* pyCallback = NULL;
 
-	if(!PyArg_ParseTuple(args, "f|O",  &time, &pyCallback))
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::callback: args error!");
-		PyErr_PrintEx(0);
-		S_Return;
-	}
+	if (!args.parse(script::sig::callback, &time, &pyCallback))
+		return nullptr;
 
 	if(!PyCallable_Check(pyCallback))
 	{
 		PyErr_Format(PyExc_TypeError, "KBEngine::callback: invalid pycallback!");
-		PyErr_PrintEx(0);
-		return NULL;
+		return nullptr;
 	}
 	
 	ClientObjectBase* pClientObjectBase = static_cast<ClientObjectBase*>(self);
@@ -284,25 +371,14 @@ PyObject* ClientObjectBase::__py_callback(PyObject* self, PyObject* args)
 }
 
 //-------------------------------------------------------------------------------------	
-PyObject* ClientObjectBase::__py_cancelCallback(PyObject* self, PyObject* args)
+PyObject* ClientObjectBase::__py_cancelCallback(PyObject* self, const script::Args& args)
 {
-	if(PyTuple_Size(args) != 1)
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::cancelCallback: (argssize != (callbackID)) error!");
-		PyErr_PrintEx(0);
-		S_Return;
-	}
-	
 	ClientObjectBase* pClientObjectBase = static_cast<ClientObjectBase*>(self);
 
 	ScriptID id = 0;
 
-	if(!PyArg_ParseTuple(args, "i",  &id))
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::cancelCallback: args error!");
-		PyErr_PrintEx(0);
-		S_Return;
-	}
+	if (!args.parse(script::sig::cancelCallback, &id))
+		return nullptr;
 
 	pClientObjectBase->scriptCallbacks().delCallback(id);
 	S_Return;
@@ -315,6 +391,8 @@ client::Entity* ClientObjectBase::createEntity(const char* entityType, PyObject*
 {
 	KBE_ASSERT(eid > 0);
 
+	// 客户端实体构造期间的组件默认值依赖完整运行上下文。
+	// Component defaults created with a client entity require the complete runtime context.
 	EntityDef::context().currClientappID = appID();
 	EntityDef::context().currEntityID = eid;
 	EntityDef::context().currComponentType = CLIENT_TYPE;
@@ -367,7 +445,7 @@ client::Entity* ClientObjectBase::createEntity(const char* entityType, PyObject*
 	if(g_debugEntity)
 	{
 		INFO_MSG(fmt::format("ClientObjectBase::createEntity: new {} ({}) refc={}.\n", 
-			entityType, eid, obj->ob_refcnt));
+			entityType, eid, Py_REFCNT(obj)));
 	}
 	else
 	{
@@ -419,7 +497,12 @@ ENTITY_ID ClientObjectBase::getViewEntityIDFromStream(MemoryStream& s)
 		// 则可以忽略这个错误, 因为cellapp可能一直在向baseapp发送同步消息， 当客户端重连上时未等
 		// 服务端初始化步骤开始则收到同步信息, 此时这里就会出错。
 		if (pEntityIDAliasIDList_.size() <= aliasID)
+		{
+			// 跨组件转发可能让旧 View 更新晚于结构消息到达；计数并丢弃，后续 Enter 会恢复别名表。
+			// Cross-component forwarding may deliver an old view update after structural messages; count and drop until Enter repairs the table.
+			++staleViewMessageDrops_;
 			return 0;
+		}
 
 		id = pEntityIDAliasIDList_[aliasID];
 	}
@@ -615,14 +698,14 @@ bool ClientObjectBase::login()
 	if (g_componentType == BOTS_TYPE)
 	{
 		if (!g_kbeSrvConfig.getDBMgr().allowEmptyDigest)
-			(*pBundle) << EntityDef::md5().getDigestStr();
+			(*pBundle) << EntityDef::clientMd5().getDigestStr();
 
 		ENGINE_COMPONENT_INFO& infos = g_kbeSrvConfig.getBots();
 		(*pBundle) << infos.forceInternalLogin;
 	}
 	else
 	{
-		(*pBundle) << EntityDef::md5().getDigestStr();
+		(*pBundle) << EntityDef::clientMd5().getDigestStr();
 	}
 
 	onLogin(pBundle);
@@ -754,12 +837,16 @@ void ClientObjectBase::onReloginBaseappFailed(Network::Channel * pChannel, SERVE
 void ClientObjectBase::onReloginBaseappSuccessfully(Network::Channel * pChannel, MemoryStream& s)
 {
 	s >> rndUUID_;
-	INFO_MSG(fmt::format("ClientObjectBase::onReloginBaseappSuccessfully! name={}, rndUUID={}.\n", name_, rndUUID_));
+	INFO_MSG(fmt::format("ClientObjectBase::onReloginBaseappSuccessfully! name={}.\n", name_));
 }
 
 //-------------------------------------------------------------------------------------	
 void ClientObjectBase::onCreatedProxies(Network::Channel * pChannel, uint64 rndUUID, ENTITY_ID eid, std::string& entityType)
 {
+	// giveClientTo 会在同一客户端对象上切换玩家 EID；首次创建和同 EID 重连不应清理提前到达的当前视野。
+	// giveClientTo changes the player EID on one client object; initial creation and same-EID reconnects preserve early current-view data.
+	playerEntityChanged_ = entityID_ > 0 && entityID_ != eid;
+
 	if(entityID_ == 0)
 	{
 		EventData_LoginBaseappSuccess eventdata;
@@ -779,14 +866,14 @@ void ClientObjectBase::onCreatedProxies(Network::Channel * pChannel, uint64 rndU
 
 	if(entity == NULL)
 	{
-		INFO_MSG(fmt::format("ClientObject::onCreatedProxies({}): rndUUID={} eid={} entityType={}!\n",
-			name_, rndUUID, eid, entityType));
+		INFO_MSG(fmt::format("ClientObject::onCreatedProxies({}): eid={} entityType={}!\n",
+			name_, eid, entityType));
 
 		// 设置entity的baseEntityCall
-		EntityCall* entityCall = new EntityCall(EntityDef::findScriptModule(entityType.c_str()), 
+		EntityCall* entitycall = new EntityCall(EntityDef::findScriptModule(entityType.c_str()), 
 			NULL, appID(), eid, ENTITYCALL_TYPE_BASE);
 
-		client::Entity* pEntity = createEntity(entityType.c_str(), NULL, !hasBufferedMessage, eid, true, entityCall, NULL);
+		client::Entity* pEntity = createEntity(entityType.c_str(), NULL, !hasBufferedMessage, eid, true, entitycall, NULL);
 		KBE_ASSERT(pEntity != NULL);
 
 		if(hasBufferedMessage)
@@ -856,10 +943,10 @@ void ClientObjectBase::onEntityEnterWorld(Network::Channel * pChannel, MemoryStr
 			KBE_ASSERT(sm);
 			
 			// 设置entity的cellEntityCall
-			EntityCall* entityCall = new EntityCall(EntityDef::findScriptModule(sm->getName()), 
+			EntityCall* entitycall = new EntityCall(EntityDef::findScriptModule(sm->getName()), 
 				NULL, appID(), eid, ENTITYCALL_TYPE_CELL);
 
-			entity = createEntity(sm->getName(), NULL, false, eid, true, NULL, entityCall);
+			entity = createEntity(sm->getName(), NULL, false, eid, true, NULL, entitycall);
 			KBE_ASSERT(entity != NULL);
 
 			// 先更新属性再初始化脚本
@@ -899,18 +986,22 @@ void ClientObjectBase::onEntityEnterWorld(Network::Channel * pChannel, MemoryStr
 			KBE_ASSERT(entity->cellEntityCall() == NULL);
 
 			// 设置entity的cellEntityCall
-			EntityCall* entityCall = new EntityCall(entity->pScriptModule(), 
+			EntityCall* entitycall = new EntityCall(entity->pScriptModule(), 
 				NULL, appID(), eid, ENTITYCALL_TYPE_CELL);
 
-			entity->cellEntityCall(entityCall);
+			entity->cellEntityCall(entitycall);
 
-			// 安全起见， 这里清空一下
-			// 如果服务端上使用giveClientTo切换控制权
-			// 之前的实体已经进入世界， 切换后的实体也进入世界， 这里可能会残留之前那个实体进入世界的信息
-			pEntityIDAliasIDList_.clear();
-			std::vector<ENTITY_ID> excludes;
-			excludes.push_back(entityID_);
-			pEntities_->clear(true, excludes);
+			if (playerEntityChanged_)
+			{
+				// 只有 giveClientTo 的玩家 EID 真正改变时才清旧视野；首次登录时 CellApp 的 View Enter 可能先于玩家 Enter 到达。
+				// Clear stale views only after a real giveClientTo EID change; initial CellApp view enters may precede the player's EnterWorld.
+				pEntityIDAliasIDList_.clear();
+				std::vector<ENTITY_ID> excludes;
+				excludes.push_back(entityID_);
+				pEntities_->clear(true, excludes);
+			}
+
+			playerEntityChanged_ = false;
 		}
 	}
 
@@ -945,7 +1036,14 @@ void ClientObjectBase::onEntityEnterWorld(Network::Channel * pChannel, MemoryStr
 //-------------------------------------------------------------------------------------	
 void ClientObjectBase::onEntityLeaveWorldOptimized(Network::Channel * pChannel, MemoryStream& s)
 {
-	onEntityLeaveWorld(pChannel, getViewEntityIDFromStream(s));
+	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
+
+	onEntityLeaveWorld(pChannel, eid);
 }
 
 //-------------------------------------------------------------------------------------	
@@ -954,8 +1052,13 @@ void ClientObjectBase::onEntityLeaveWorld(Network::Channel * pChannel, ENTITY_ID
 	bufferedCreateEntityMessage_.erase(eid);
 	client::Entity* entity = pEntities_->find(eid);
 	if(entity == NULL)
-	{	
-		ERROR_MSG(fmt::format("ClientObjectBase::onEntityLeaveWorld: not found entity({}), appID({}).\n", eid, appID()));
+	{
+		// CellApp streams converge at BaseApp and a lifecycle cleanup can arrive after the same
+		// Entity was already removed, or while its buffered Enter is being cancelled. Leave is
+		// idempotent, so count the stale transition without turning it into a protocol error.
+		// 多个 CellApp 流在 BaseApp 汇聚，同一实体可能已被旧流移除，或其缓冲 Enter 正被取消。
+		// Leave 是幂等清理操作，因此只统计过期生命周期转换，不将其放大为协议错误。
+		++staleViewMessageDrops_;
 		return;
 	}
 
@@ -1084,6 +1187,11 @@ void ClientObjectBase::onEntityDestroyed(Network::Channel * pChannel, ENTITY_ID 
 void ClientObjectBase::onRemoteMethodCallOptimized(Network::Channel * pChannel, KBEngine::MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 	onRemoteMethodCall_(eid, s);
 }
 
@@ -1101,8 +1209,11 @@ void ClientObjectBase::onRemoteMethodCall_(ENTITY_ID eid, KBEngine::MemoryStream
 	client::Entity* entity = pEntities_->find(eid);
 	if(entity == NULL)
 	{	
+		// CellApp streams converge at BaseApp, so a semantic event from the old CellApp can arrive
+		// after LeaveWorld from the new stream. RPCs cannot be replayed safely without an Entity.
+		// 多个 CellApp 流在 BaseApp 汇聚，旧 CellApp 的语义事件可能晚于 LeaveWorld；无 Entity 时 RPC 无法安全重放。
+		++staleViewMessageDrops_;
 		s.done();
-		ERROR_MSG(fmt::format("ClientObjectBase::onRemoteMethodCall: not found entity({}).\n", eid));
 		return;
 	}
 
@@ -1120,8 +1231,40 @@ void ClientObjectBase::onUpdatePropertys(Network::Channel * pChannel, MemoryStre
 //-------------------------------------------------------------------------------------
 void ClientObjectBase::onUpdatePropertysOptimized(Network::Channel * pChannel, MemoryStream& s)
 {
-	ENTITY_ID eid = getViewEntityIDFromStream(s);
-	onUpdatePropertys_(eid, s);
+	const size_t messageStart = s.rpos();
+	ENTITY_ID eid = 0;
+	try
+	{
+		eid = getViewEntityIDFromStream(s);
+		if (eid == 0)
+		{
+			s.done();
+			return;
+		}
+
+		onUpdatePropertys_(eid, s);
+	}
+	catch (const MemoryStreamException&)
+	{
+		// Malformed optimized updates are isolated to one framed message. The payload and resolved
+		// Entity type make alias-table drift diagnosable without enabling global packet tracing.
+		// 非法优化属性更新只隔离当前定长帧；记录载荷与解析出的 Entity 类型，无需开启全局封包跟踪即可诊断别名漂移。
+		std::string payloadHex;
+		for (size_t pos = messageStart; pos < s.wpos(); ++pos)
+		{
+			if (!payloadHex.empty())
+				payloadHex += ' ';
+			payloadHex += fmt::format("{:02x}", static_cast<unsigned int>(s.data()[pos]));
+		}
+
+		client::Entity* pEntity = pEntities_ ? pEntities_->find(eid) : NULL;
+		WARNING_MSG(fmt::format(
+			"ClientObjectBase::onUpdatePropertysOptimized: malformed payload, eid={}, entityType={}, "
+			"viewAliases={}, payloadBytes={}, payload=[{}].\n",
+			eid, pEntity ? pEntity->scriptName() : "unknown", pEntityIDAliasIDList_.size(),
+			s.wpos() - messageStart, payloadHex));
+		s.done();
+	}
 }
 
 //-------------------------------------------------------------------------------------
@@ -1130,19 +1273,24 @@ void ClientObjectBase::onUpdatePropertys_(ENTITY_ID eid, MemoryStream& s)
 	client::Entity* entity = pEntities_->find(eid);
 	if(entity == NULL)
 	{	
-		if(bufferedCreateEntityMessage_.find(eid) == bufferedCreateEntityMessage_.end())
+		BUFFEREDMESSAGE::iterator iter = bufferedCreateEntityMessage_.find(eid);
+		if(iter == bufferedCreateEntityMessage_.end())
 		{
 			MemoryStream* buffered = new MemoryStream();
 			(*buffered) << eid;
 			(*buffered).append(s.data() + s.rpos(), s.length());
 			bufferedCreateEntityMessage_[eid].reset(buffered);
-			s.done();
 		}
 		else
 		{
-			ERROR_MSG(fmt::format("ClientObjectBase::onUpdatePropertys: not found entity({}).\n", eid));
+			// Multiple property updates may precede EnterWorld when messages from CellApps converge at
+			// BaseApp. Concatenating complete property fields preserves their wire order for replay.
+			// 多个属性更新可能在 CellApp 消息汇聚时先于 EnterWorld；拼接完整属性字段可按线序重放。
+			iter->second->append(s.data() + s.rpos(), s.length());
 		}
 
+		++staleViewMessageDrops_;
+		s.done();
 		return;
 	}
 
@@ -1336,7 +1484,12 @@ void ClientObjectBase::onSetEntityPosAndDir(Network::Channel* pChannel, MemorySt
 	client::Entity* entity = pEntities_->find(eid);
 	if(entity == NULL)
 	{
-		ERROR_MSG(fmt::format("ClientObjectBase::onSetEntityPosAndDir: not found entity({}).\n", eid));
+		// A force-position update from an old Cell stream may arrive after LeaveWorld from the
+		// current stream. Position is volatile and cannot recreate the Entity, so discard it as
+		// a stale lifecycle message while retaining malformed-payload errors elsewhere.
+		// 旧 Cell 流的强制位置可能晚于当前流的 LeaveWorld 到达。位置属于易变数据且不能重建
+		// Entity，因此按过期生命周期消息丢弃；其他位置仍保留非法载荷错误检查。
+		++staleViewMessageDrops_;
 		s.done();
 		return;
 	}
@@ -1375,6 +1528,11 @@ void ClientObjectBase::onSetEntityPosAndDir(Network::Channel* pChannel, MemorySt
 void ClientObjectBase::onUpdateData(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	client::Entity* entity = pEntities_->find(eid);
 	if(entity == NULL)
@@ -1388,6 +1546,11 @@ void ClientObjectBase::onUpdateData(Network::Channel* pChannel, MemoryStream& s)
 void ClientObjectBase::onUpdateData_ypr_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float y, p, r;
 
@@ -1409,6 +1572,11 @@ void ClientObjectBase::onUpdateData_ypr_optimized(Network::Channel* pChannel, Me
 void ClientObjectBase::onUpdateData_yp_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float y, p;
 
@@ -1427,6 +1595,11 @@ void ClientObjectBase::onUpdateData_yp_optimized(Network::Channel* pChannel, Mem
 void ClientObjectBase::onUpdateData_yr_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float y, r;
 
@@ -1445,6 +1618,11 @@ void ClientObjectBase::onUpdateData_yr_optimized(Network::Channel* pChannel, Mem
 void ClientObjectBase::onUpdateData_pr_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float p, r;
 
@@ -1463,6 +1641,11 @@ void ClientObjectBase::onUpdateData_pr_optimized(Network::Channel* pChannel, Mem
 void ClientObjectBase::onUpdateData_y_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float y;
 
@@ -1478,6 +1661,11 @@ void ClientObjectBase::onUpdateData_y_optimized(Network::Channel* pChannel, Memo
 void ClientObjectBase::onUpdateData_p_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float p;
 
@@ -1493,6 +1681,11 @@ void ClientObjectBase::onUpdateData_p_optimized(Network::Channel* pChannel, Memo
 void ClientObjectBase::onUpdateData_r_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float r;
 
@@ -1508,6 +1701,11 @@ void ClientObjectBase::onUpdateData_r_optimized(Network::Channel* pChannel, Memo
 void ClientObjectBase::onUpdateData_xz_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x,z;
 
@@ -1521,6 +1719,11 @@ void ClientObjectBase::onUpdateData_xz_optimized(Network::Channel* pChannel, Mem
 void ClientObjectBase::onUpdateData_xz_ypr_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, y, p, r;
 	
@@ -1544,6 +1747,11 @@ void ClientObjectBase::onUpdateData_xz_ypr_optimized(Network::Channel* pChannel,
 void ClientObjectBase::onUpdateData_xz_yp_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x,z, y, p;
 
@@ -1564,6 +1772,11 @@ void ClientObjectBase::onUpdateData_xz_yp_optimized(Network::Channel* pChannel, 
 void ClientObjectBase::onUpdateData_xz_yr_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, y,  r;
 	
@@ -1584,6 +1797,11 @@ void ClientObjectBase::onUpdateData_xz_yr_optimized(Network::Channel* pChannel, 
 void ClientObjectBase::onUpdateData_xz_pr_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, p, r;
 	
@@ -1604,6 +1822,11 @@ void ClientObjectBase::onUpdateData_xz_pr_optimized(Network::Channel* pChannel, 
 void ClientObjectBase::onUpdateData_xz_y_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, y;
 	
@@ -1621,6 +1844,11 @@ void ClientObjectBase::onUpdateData_xz_y_optimized(Network::Channel* pChannel, M
 void ClientObjectBase::onUpdateData_xz_p_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, p;
 	
@@ -1638,6 +1866,11 @@ void ClientObjectBase::onUpdateData_xz_p_optimized(Network::Channel* pChannel, M
 void ClientObjectBase::onUpdateData_xz_r_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, r;
 	
@@ -1655,6 +1888,11 @@ void ClientObjectBase::onUpdateData_xz_r_optimized(Network::Channel* pChannel, M
 void ClientObjectBase::onUpdateData_xyz_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, y;
 	
@@ -1668,6 +1906,11 @@ void ClientObjectBase::onUpdateData_xyz_optimized(Network::Channel* pChannel, Me
 void ClientObjectBase::onUpdateData_xyz_ypr_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, y;
 	
@@ -1694,6 +1937,11 @@ void ClientObjectBase::onUpdateData_xyz_ypr_optimized(Network::Channel* pChannel
 void ClientObjectBase::onUpdateData_xyz_yp_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, y;
 	
@@ -1717,6 +1965,11 @@ void ClientObjectBase::onUpdateData_xyz_yp_optimized(Network::Channel* pChannel,
 void ClientObjectBase::onUpdateData_xyz_yr_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, y;
 	
@@ -1740,6 +1993,11 @@ void ClientObjectBase::onUpdateData_xyz_yr_optimized(Network::Channel* pChannel,
 void ClientObjectBase::onUpdateData_xyz_pr_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, y;
 	
@@ -1763,6 +2021,11 @@ void ClientObjectBase::onUpdateData_xyz_pr_optimized(Network::Channel* pChannel,
 void ClientObjectBase::onUpdateData_xyz_y_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, y;
 	
@@ -1783,6 +2046,11 @@ void ClientObjectBase::onUpdateData_xyz_y_optimized(Network::Channel* pChannel, 
 void ClientObjectBase::onUpdateData_xyz_p_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, y;
 	
@@ -1803,6 +2071,11 @@ void ClientObjectBase::onUpdateData_xyz_p_optimized(Network::Channel* pChannel, 
 void ClientObjectBase::onUpdateData_xyz_r_optimized(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, y;
 	
@@ -1823,6 +2096,11 @@ void ClientObjectBase::onUpdateData_xyz_r_optimized(Network::Channel* pChannel, 
 void ClientObjectBase::onUpdateData_ypr(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float y, p, r;
 	s >> y;
@@ -1836,6 +2114,11 @@ void ClientObjectBase::onUpdateData_ypr(Network::Channel* pChannel, MemoryStream
 void ClientObjectBase::onUpdateData_yp(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float y, p;
 	s >> y;
@@ -1848,6 +2131,11 @@ void ClientObjectBase::onUpdateData_yp(Network::Channel* pChannel, MemoryStream&
 void ClientObjectBase::onUpdateData_yr(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float y, r;
 	s >> y;
@@ -1860,6 +2148,11 @@ void ClientObjectBase::onUpdateData_yr(Network::Channel* pChannel, MemoryStream&
 void ClientObjectBase::onUpdateData_pr(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float p, r;
 	s >> p;
@@ -1872,6 +2165,11 @@ void ClientObjectBase::onUpdateData_pr(Network::Channel* pChannel, MemoryStream&
 void ClientObjectBase::onUpdateData_y(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float y;
 	s >> y;
@@ -1883,6 +2181,11 @@ void ClientObjectBase::onUpdateData_y(Network::Channel* pChannel, MemoryStream& 
 void ClientObjectBase::onUpdateData_p(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float p;
 	s >> p;
@@ -1894,6 +2197,11 @@ void ClientObjectBase::onUpdateData_p(Network::Channel* pChannel, MemoryStream& 
 void ClientObjectBase::onUpdateData_r(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float r;
 	s >> r;
@@ -1905,6 +2213,11 @@ void ClientObjectBase::onUpdateData_r(Network::Channel* pChannel, MemoryStream& 
 void ClientObjectBase::onUpdateData_xz(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z;
 	s >> x;
@@ -1917,6 +2230,11 @@ void ClientObjectBase::onUpdateData_xz(Network::Channel* pChannel, MemoryStream&
 void ClientObjectBase::onUpdateData_xz_ypr(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, y, p, r;
 	s >> x;
@@ -1932,6 +2250,11 @@ void ClientObjectBase::onUpdateData_xz_ypr(Network::Channel* pChannel, MemoryStr
 void ClientObjectBase::onUpdateData_xz_yp(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, y, p;
 	s >> x;
@@ -1946,6 +2269,11 @@ void ClientObjectBase::onUpdateData_xz_yp(Network::Channel* pChannel, MemoryStre
 void ClientObjectBase::onUpdateData_xz_yr(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, y, r;
 	s >> x;
@@ -1960,6 +2288,11 @@ void ClientObjectBase::onUpdateData_xz_yr(Network::Channel* pChannel, MemoryStre
 void ClientObjectBase::onUpdateData_xz_pr(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, p, r;
 	s >> x;
@@ -1974,6 +2307,11 @@ void ClientObjectBase::onUpdateData_xz_pr(Network::Channel* pChannel, MemoryStre
 void ClientObjectBase::onUpdateData_xz_y(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, y;
 	s >> x;
@@ -1987,6 +2325,11 @@ void ClientObjectBase::onUpdateData_xz_y(Network::Channel* pChannel, MemoryStrea
 void ClientObjectBase::onUpdateData_xz_p(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, p;
 	s >> x;
@@ -2000,6 +2343,11 @@ void ClientObjectBase::onUpdateData_xz_p(Network::Channel* pChannel, MemoryStrea
 void ClientObjectBase::onUpdateData_xz_r(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, z, r;
 	s >> x;
@@ -2013,6 +2361,11 @@ void ClientObjectBase::onUpdateData_xz_r(Network::Channel* pChannel, MemoryStrea
 void ClientObjectBase::onUpdateData_xyz(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, y, z;
 	s >> x;
@@ -2026,6 +2379,11 @@ void ClientObjectBase::onUpdateData_xyz(Network::Channel* pChannel, MemoryStream
 void ClientObjectBase::onUpdateData_xyz_ypr(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, y, z;
 	s >> x;
@@ -2044,6 +2402,11 @@ void ClientObjectBase::onUpdateData_xyz_ypr(Network::Channel* pChannel, MemorySt
 void ClientObjectBase::onUpdateData_xyz_yp(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, y, z;
 	s >> x;
@@ -2061,6 +2424,11 @@ void ClientObjectBase::onUpdateData_xyz_yp(Network::Channel* pChannel, MemoryStr
 void ClientObjectBase::onUpdateData_xyz_yr(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, y, z;
 	s >> x;
@@ -2078,6 +2446,11 @@ void ClientObjectBase::onUpdateData_xyz_yr(Network::Channel* pChannel, MemoryStr
 void ClientObjectBase::onUpdateData_xyz_pr(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, y, z;
 	s >> x;
@@ -2095,6 +2468,11 @@ void ClientObjectBase::onUpdateData_xyz_pr(Network::Channel* pChannel, MemoryStr
 void ClientObjectBase::onUpdateData_xyz_y(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, y, z;
 	s >> x;
@@ -2111,6 +2489,11 @@ void ClientObjectBase::onUpdateData_xyz_y(Network::Channel* pChannel, MemoryStre
 void ClientObjectBase::onUpdateData_xyz_p(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, y, z;
 	s >> x;
@@ -2127,6 +2510,11 @@ void ClientObjectBase::onUpdateData_xyz_p(Network::Channel* pChannel, MemoryStre
 void ClientObjectBase::onUpdateData_xyz_r(Network::Channel* pChannel, MemoryStream& s)
 {
 	ENTITY_ID eid = getViewEntityIDFromStream(s);
+	if (eid == 0)
+	{
+		s.done();
+		return;
+	}
 
 	float x, y, z;
 	s >> x;
@@ -2417,22 +2805,11 @@ void ClientObjectBase::delSpaceData(Network::Channel* pChannel, SPACE_ID spaceID
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* ClientObjectBase::__py_GetSpaceData(PyObject* self, PyObject* args)
+PyObject* ClientObjectBase::__py_GetSpaceData(PyObject* self, const script::Args& args)
 {
-	if(PyTuple_Size(args) != 1)
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::getSpaceData: (argssize != (key)) error!");
-		PyErr_PrintEx(0);
-		S_Return
-	}
-	
 	char* key = NULL;
-	if(!PyArg_ParseTuple(args, "s",  &key))
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::getSpaceData: args error!");
-		PyErr_PrintEx(0);
-		S_Return
-	}
+	if (!args.parse(script::sig::clientGetSpaceData, &key))
+		return nullptr;
 	
 	ClientObjectBase* pClientObjectBase = static_cast<ClientObjectBase*>(self);
 
@@ -2449,24 +2826,12 @@ PyObject* ClientObjectBase::__py_GetSpaceData(PyObject* self, PyObject* args)
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* ClientObjectBase::__py_getWatcher(PyObject* self, PyObject* args)
+PyObject* ClientObjectBase::__py_getWatcher(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t argCount = PyTuple_Size(args);
-	if(argCount != 1)
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::getWatcher(): args[strpath] error!");
-		PyErr_PrintEx(0);
-		S_Return
-	}
-	
 	char* path;
 
-	if(!PyArg_ParseTuple(args, "s", &path))
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::getWatcher(): args[strpath] error!");
-		PyErr_PrintEx(0);
-		S_Return
-	}
+	if (!args.parse(script::sig::getWatcher, &path))
+		return nullptr;
 
 	//DebugHelper::getSingleton().setScriptMsgType(type);
 
@@ -2547,14 +2912,14 @@ PyObject* ClientObjectBase::__py_getWatcher(PyObject* self, PyObject* args)
 		{
 			float v;
 			(*stream) >> v;
-			pyval = PyLong_FromDouble(v);
+			pyval = PyFloat_FromDouble(v);
 		}
 		break;
 	case WATCHER_VALUE_TYPE_DOUBLE:
 		{
 			double v;
 			(*stream) >> v;
-			pyval = PyLong_FromDouble(v);
+			pyval = PyFloat_FromDouble(v);
 		}
 		break;
 	case WATCHER_VALUE_TYPE_CHAR:
@@ -2588,31 +2953,19 @@ PyObject* ClientObjectBase::__py_getWatcher(PyObject* self, PyObject* args)
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* ClientObjectBase::__py_getWatcherDir(PyObject* self, PyObject* args)
+PyObject* ClientObjectBase::__py_getWatcherDir(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t argCount = PyTuple_Size(args);
-	if(argCount != 1)
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::getWatcherDir(): args[strpath] error!");
-		PyErr_PrintEx(0);
-		S_Return
-	}
-	
 	char* path;
 
-	if(!PyArg_ParseTuple(args, "s", &path))
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::getWatcherDir(): args[strpath] error!");
-		PyErr_PrintEx(0);
-		S_Return
-	}
+	if (!args.parse(script::sig::getWatcherDir, &path))
+		return nullptr;
 
 	std::vector<std::string> vec;
 	WatcherPaths::root().dirPath(path, vec);
 
-	PyObject* pyTuple = PyTuple_New(static_cast<Py_ssize_t>(vec.size()));
+	PyObject* pyTuple = PyTuple_New(vec.size());
 	std::vector<std::string>::iterator iter = vec.begin();
-	Py_ssize_t i = 0;
+	int i = 0;
 	for(; iter != vec.end(); ++iter)
 	{
 		PyTuple_SET_ITEM(pyTuple, i++, PyUnicode_FromString((*iter).c_str()));
@@ -2622,26 +2975,17 @@ PyObject* ClientObjectBase::__py_getWatcherDir(PyObject* self, PyObject* args)
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* ClientObjectBase::__py_disconnect(PyObject* self, PyObject* args)
+PyObject* ClientObjectBase::__py_disconnect(PyObject* self, const script::Args& args)
 {
-	ClientObjectBase* pClientObjectBase = static_cast<ClientObjectBase*>(self);
-	pClientObjectBase->reset();
-	pClientObjectBase->canReset(true);
-
-	if(PyTuple_Size(args) == 1)
-	{
-		uint32 i = 0;
-		if(!PyArg_ParseTuple(args, "I", &i))
-		{
-			PyErr_Format(PyExc_TypeError, "KBEngine::disconnect(): args[lock_secs] error!");
-			PyErr_PrintEx(0);
-			S_Return
-		}
-
-		pClientObjectBase->locktime(timestamp() + stampsPerSecond() * i);
-	}
-
-	S_Return;
+	uint32 seconds = 0;
+	if (!args.parse(script::sig::disconnect, &seconds))
+		return nullptr;
+	auto* client = static_cast<ClientObjectBase*>(self);
+	client->reset();
+	client->canReset(true);
+	if (args.size())
+		client->locktime(timestamp() + stampsPerSecond() * seconds);
+	Py_RETURN_NONE;
 }
 
 //-------------------------------------------------------------------------------------

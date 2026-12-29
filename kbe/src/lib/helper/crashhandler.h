@@ -1,59 +1,59 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+*/
 
 #ifndef KBE_CRASHHANDLER_H
 #define KBE_CRASHHANDLER_H
-	
-// common include	
-//#define NDEBUG
+
 #include "common/common.h"
-// windows include	
+
 #ifdef _WIN32
 #include <windows.h>
 #include <tchar.h>
 #include <dbghelp.h>
 #include <stdio.h>
 #include <crtdbg.h>
-#include <time.h> 
+#include <time.h>
 #include <exception>
-#pragma comment (lib, "dbghelp.lib")
+#pragma comment(lib, "dbghelp.lib")
 #else
-// linux include
 #include <errno.h>
 #endif
-	
-namespace KBEngine{ namespace exception {
-/** 安装 */
+
+namespace KBEngine { namespace exception {
+
+// 重复安装只刷新组件身份，进程级处理器只注册一次。
+// Reinstalling only refreshes component identity; process-wide handlers are registered once.
 void installCrashHandler(const char* dumpType, COMPONENT_ID componentID);
 
 #ifdef _WIN32
-/** 处理SEH异常并生成崩溃文件 */
 LONG WINAPI handleStructuredException(EXCEPTION_POINTERS* pep);
+void createMiniDump(EXCEPTION_POINTERS* pep);
 
-/** 创建dump文件函数 */
-void createMiniDump(EXCEPTION_POINTERS* pep ); 
-
-/**  自定义的 minidump callback */
 BOOL CALLBACK dumpCallback(
-	PVOID                            pParam, 
-	const PMINIDUMP_CALLBACK_INPUT   pInput, 
-	PMINIDUMP_CALLBACK_OUTPUT        pOutput 
-); 
+	PVOID pParam,
+	const PMINIDUMP_CALLBACK_INPUT pInput,
+	PMINIDUMP_CALLBACK_OUTPUT pOutput);
 #endif
 
 #ifndef _DEBUG
-	/** 在要截获crash的代码最开始的地方写上这个宏 */
-	#define THREAD_TRY_EXECUTION int exceptionCode = 0;																												\
-								__try{
-		
-	/** 在要截获crash的代码最末尾的地方写上这个宏 */
-	#define THREAD_HANDLE_CRASH  }__except(exceptionCode = GetExceptionCode(), KBEngine::exception::handleStructuredException(GetExceptionInformation())) {			\
-									printf("Unhandled SEH exception: 0x%08X\n", exceptionCode);																		\
-								}
+	#define THREAD_TRY_EXECUTION int exceptionCode = 0; __try {
+	#define THREAD_HANDLE_CRASH } __except(exceptionCode = GetExceptionCode(), KBEngine::exception::handleStructuredException(GetExceptionInformation())) { \
+		printf("Unhandled SEH exception: 0x%08X\n", exceptionCode); \
+	}
 #else
-	#define THREAD_TRY_EXECUTION 
-	#define THREAD_HANDLE_CRASH 
+	#define THREAD_TRY_EXECUTION
+	#define THREAD_HANDLE_CRASH
 #endif
 
-}
-}
+}}
+
 #endif

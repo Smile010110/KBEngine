@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved.
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_DB_INTERFACE_POSTGRESQL_H
 #define KBE_DB_INTERFACE_POSTGRESQL_H
@@ -15,7 +33,9 @@ namespace KBEngine {
 
 /*
 	PostgreSQL数据库接口
+	PostgreSQL database interface.
 	databaseInterfaces/type=postgresql 时由 DBUtil 创建。
+	DBUtil creates this backend when databaseInterfaces/type is postgresql.
 */
 class DBInterfacePostgresql : public DBInterface
 {
@@ -34,7 +54,7 @@ public:
 	virtual bool detach();
 	bool reattach();
 
-	virtual bool query(const char* cmd, uint32 size, bool printlog = true, MemoryStream* result = NULL);
+	virtual bool query(const char* cmd, size_t size, bool printlog = true, MemoryStream* result = NULL);
 	bool write_query_result(PGresult* pgResult, MemoryStream* result);
 	PGresult* queryResult(const std::string& sql, const char* caller,
 		ExecStatusType expectedStatus = PGRES_TUPLES_OK, bool traceQuery = true);
@@ -51,13 +71,12 @@ public:
 	virtual int getlasterror();
 
 	virtual bool lock();
-	virtual bool unlock();
+	virtual DBTransactionResult unlock();
 	virtual bool rollback();
 	virtual bool processException(std::exception& e);
-	virtual const char* getAutoIncrementInit() const;
-
 	/**
 		是否为自动增长id
+		Whether database identifiers use automatic incrementing.
 	*/
 	bool isAutoIncrementDBID() const;
 
@@ -70,8 +89,7 @@ public:
 	std::string quoteIdentifier(const char* identifier);
 
 private:
-	std::string buildConnInfo(const char* databaseName) const;
-	bool connectToDatabase(const char* databaseName);
+	bool connectToDatabase(const char* databaseName, bool logFailure = true);
 	bool ensureDatabaseExists();
 	void updateLastError(PGresult* result);
 

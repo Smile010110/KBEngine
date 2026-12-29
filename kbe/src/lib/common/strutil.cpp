@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "common.h"
 #include "strutil.h"
@@ -8,26 +26,11 @@
 #include <utility>
 #include <functional>
 #include <cctype>
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable: 4244)
-#endif
-#include "utf8cpp/utf8.h"
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
+#include <utf8.h>
 #include "memorystream.h"
-
-#include <codecvt>
 
 namespace KBEngine{ 
 namespace strutil {
-
-	std::wstring to_wide_string(const std::string& input)
-	{
-		std::wstring_convert<std::codecvt_utf8<wchar_t>> converter;
-		return converter.from_bytes(input);
-	}
 
 	int bytes2string(unsigned char *src, int srcsize, unsigned char *dst, int dstsize)     
 	{     
@@ -79,127 +82,44 @@ namespace strutil {
 
     std::string toLower(const std::string& str) {
         std::string t = str;
-        std::transform(t.begin(), t.end(), t.begin(), tolower);
+		// C locale 分类函数只接受 EOF 或 unsigned char 范围，先转换可避免 UTF-8 高位字节在 MSVC Debug CRT 中触发断言。
+		// C locale classifiers accept only EOF or unsigned-char values; conversion prevents UTF-8 bytes from asserting in the MSVC Debug CRT.
+		std::transform(t.begin(), t.end(), t.begin(),
+			[](unsigned char value) { return static_cast<char>(std::tolower(value)); });
         return t;
     }
 
     std::string toUpper(const std::string& str) {
         std::string t = str;
-        std::transform(t.begin(), t.end(), t.begin(), toupper);
+		// 保持非 ASCII 字节原样，只让当前 locale 对合法范围内的单字节字符执行大小写转换。
+		// Preserve non-ASCII bytes while allowing the active locale to convert valid single-byte characters.
+		std::transform(t.begin(), t.end(), t.begin(),
+			[](unsigned char value) { return static_cast<char>(std::toupper(value)); });
         return t;
     }
 
 	std::string &kbe_ltrim(std::string &s) 
 	{
+		// 空白判断同样必须先提升为 unsigned char，否则 UTF-8 路径和 XML 文本可能触发未定义行为。
+		// Whitespace checks require the same unsigned-char promotion to avoid undefined behavior in UTF-8 paths and XML text.
 		s.erase(s.begin(), std::find_if(s.begin(), s.end(),
-			[](unsigned char ch) { return !std::isspace(ch); }));
+			[](unsigned char value) { return std::isspace(value) == 0; }));
 		return s;
 	}
 
 	std::string &kbe_rtrim(std::string &s) 
 	{
 		s.erase(std::find_if(s.rbegin(), s.rend(),
-			[](unsigned char ch) { return !std::isspace(ch); }).base(), s.end());
+			[](unsigned char value) { return std::isspace(value) == 0; }).base(), s.end());
 		return s;
 	}
 
-	std::string kbe_trim(std::string s)
+	std::string kbe_trim(std::string s) 
 	{
 		return kbe_ltrim(kbe_rtrim(s));
 	}
 
-	// 判断是否是空白字符（支持中英文空格）
-	inline bool is_space(char32_t ch)
-	{
-		return ch == U'\u0020'   // 半角空格
-			|| ch == U'\u3000'   // 中文全角空格
-			|| ch == U'\t'       // Tab
-			|| ch == U'\n'       // 换行
-			|| ch == U'\r';      // 回车
-	}
-
-	// UTF-8 -> UTF-32
-	std::u32string utf8_to_u32(const std::string& s)
-	{
-		std::u32string out;
-		size_t i = 0;
-		while (i < s.size()) {
-			unsigned char c = s[i];
-			char32_t cp = 0;
-			size_t extra = 0;
-
-			if (c < 0x80) {
-				cp = c;
-			}
-			else if ((c >> 5) == 0x6) {
-				cp = c & 0x1F;
-				extra = 1;
-			}
-			else if ((c >> 4) == 0xE) {
-				cp = c & 0x0F;
-				extra = 2;
-			}
-			else if ((c >> 3) == 0x1E) {
-				cp = c & 0x07;
-				extra = 3;
-			}
-			i++;
-			for (size_t j = 0; j < extra && i < s.size(); j++, i++) {
-				cp = (cp << 6) | (s[i] & 0x3F);
-			}
-			out.push_back(cp);
-		}
-		return out;
-	}
-
-	// UTF-32 -> UTF-8
-	std::string u32_to_utf8(const std::u32string& s)
-	{
-		std::string out;
-		for (char32_t cp : s) {
-			if (cp < 0x80) {
-				out.push_back(static_cast<char>(cp));
-			}
-			else if (cp < 0x800) {
-				out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-				out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-			}
-			else if (cp < 0x10000) {
-				out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-				out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-				out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-			}
-			else {
-				out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-				out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-				out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-				out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-			}
-		}
-		return out;
-	}
-
-	// trim 中文支持
-	std::string kbe_unicodeTrim(const std::string& s)
-	{
-		std::u32string u32 = utf8_to_u32(s);
-
-		size_t start = 0;
-		while (start < u32.size() && is_space(u32[start])) {
-			start++;
-		}
-
-		size_t end = u32.size();
-		while (end > start && is_space(u32[end - 1])) {
-			end--;
-		}
-
-		std::u32string result = u32.substr(start, end - start);
-		return u32_to_utf8(result);
-	}
-
-
-
+	// 字符串替换
 	int kbe_replace(std::string& str,  const std::string& pattern,  const std::string& newpat) 
 	{ 
 		int count = 0; 
@@ -235,11 +155,11 @@ namespace strutil {
 	}
 
 
-	int kbe_splits(const std::string& s, const std::string& delim, std::vector< std::string >& out_result, const bool keep_empty)
+	size_t kbe_splits(const std::string& s, const std::string& delim, std::vector< std::string >& out_result, const bool keep_empty)
 	{
 		if (delim.empty()) {
 			out_result.push_back(s);
-			return static_cast<int>(out_result.size());
+			return out_result.size();
 		}
 
 		std::string::const_iterator substart = s.begin(), subend;
@@ -256,7 +176,7 @@ namespace strutil {
 			substart = subend + delim.size();
 		}
 
-		return static_cast<int>(out_result.size());
+		return out_result.size();
 	}
 
 	char* wchar2char(const wchar_t* ts, size_t* outlen)
@@ -280,73 +200,47 @@ namespace strutil {
 
 	void wchar2char(const wchar_t* ts, MemoryStream* pOutStream)
 	{
-		size_t len = (wcslen(ts) + 1) * sizeof(wchar_t);
+		int len = (int)((wcslen(ts) + 1) * sizeof(wchar_t));
 		pOutStream->data_resize(pOutStream->wpos() + len);
 		size_t slen = wcstombs((char*)&pOutStream->data()[pOutStream->wpos()], ts, len);
 		
 		if((size_t)-1 != slen)
 		{
-			size_t newWpos = pOutStream->wpos() + slen + 1;
-			KBE_ASSERT(newWpos <= static_cast<size_t>(std::numeric_limits<int>::max()));
-			pOutStream->wpos(static_cast<int>(newWpos));
+			pOutStream->wpos(pOutStream->wpos() + slen + 1);
 			pOutStream->data()[pOutStream->wpos() - 1] = 0;
 		}
 	};
 
-	// wchar_t* char2wchar(const char* cs, size_t* outlen)
-	// {
-	// 	int len = (int)((strlen(cs) + 1) * sizeof(wchar_t));
-	// 	wchar_t* ccattr =(wchar_t *)malloc(len);
-	// 	memset(ccattr, 0, len);
-
-	// 	size_t slen = mbstowcs(ccattr, cs, len);
-
-	// 	if (outlen)
-	// 	{
-	// 		if ((size_t)-1 != slen)
-	// 			*outlen = slen;
-	// 		else
-	// 			*outlen = 0;
-	// 	}
-		
-	// 	return ccattr;
-	// };
-
-
-
-	// 修复g++ 13 下，溢出的问题
-	// 目前测试下来Ubuntu 24会报 *** buffer overflow detected ***: terminated
 	wchar_t* char2wchar(const char* cs, size_t* outlen)
 	{
-		if (!cs) return nullptr;
-
-		// 字符串长度（字节）
-		size_t csl = strlen(cs);
-
-		// wchar_t 个数 = 字符数 + 1（\0）
-		size_t wlen = csl + 1;
-
-		// 分配空间：按 wchar_t 数组大小
-		wchar_t* ccattr = (wchar_t*)malloc(wlen * sizeof(wchar_t));
-		if (!ccattr) {
-			if (outlen) *outlen = 0;
-			return nullptr;
+		// A multibyte string cannot produce more wide characters than input bytes.
+		// mbstowcs() takes a wchar_t element count, not an allocation size in bytes;
+		// passing the byte count trips glibc Fortify and can permit a real overflow.
+		// 多字节字符串转换后的宽字符数不会超过输入字节数。mbstowcs() 的第三个参数
+		// 是 wchar_t 元素数而非分配字节数；传入字节数会触发 glibc Fortify，并可能真实越界。
+		const size_t capacity = strlen(cs) + 1;
+		const size_t allocationBytes = capacity * sizeof(wchar_t);
+		wchar_t* ccattr = (wchar_t*)malloc(allocationBytes);
+		if (ccattr == NULL)
+		{
+			if (outlen)
+				*outlen = 0;
+			return NULL;
 		}
-		memset(ccattr, 0, wlen * sizeof(wchar_t));
+		memset(ccattr, 0, allocationBytes);
 
-		// mbstowcs 的第三个参数是 wchar_t 个数（不是字节数）
-		size_t slen = mbstowcs(ccattr, cs, wlen);
+		size_t slen = mbstowcs(ccattr, cs, capacity);
 
-		if (outlen) {
-			if (slen != (size_t)-1)
+		if (outlen)
+		{
+			if ((size_t)-1 != slen)
 				*outlen = slen;
 			else
 				*outlen = 0;
 		}
-
+		
 		return ccattr;
-	}
-
+	};
 
 	/*
 	int wchar2utf8(const wchar_t* in, int in_len, char* out, int out_max)   

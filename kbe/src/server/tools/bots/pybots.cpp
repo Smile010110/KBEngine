@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "bots.h"
@@ -27,11 +45,11 @@ PyMappingMethods PyBots::mappingMethods =
 };
 
 SCRIPT_METHOD_DECLARE_BEGIN(PyBots)
-SCRIPT_METHOD_DECLARE("has_key",			pyHas_key,		METH_VARARGS,		0)
-SCRIPT_METHOD_DECLARE("keys",				pyKeys,			METH_VARARGS,		0)
-SCRIPT_METHOD_DECLARE("values",				pyValues,		METH_VARARGS,		0)
-SCRIPT_METHOD_DECLARE("items",				pyItems,		METH_VARARGS,		0)
-SCRIPT_METHOD_DECLARE("get",				pyGet,			METH_VARARGS,		0)
+SCRIPT_TYPED_METHOD("has_key", pyHas_key, has_key)
+SCRIPT_NOARGS_METHOD("keys", pyKeys)
+SCRIPT_NOARGS_METHOD("values", pyValues)
+SCRIPT_NOARGS_METHOD("items", pyItems)
+SCRIPT_FAST_METHOD("get", __py_pyGet)
 SCRIPT_METHOD_DECLARE_END()
 
 SCRIPT_MEMBER_DECLARE_BEGIN(PyBots)
@@ -55,7 +73,7 @@ PyBots::~PyBots()
 //-------------------------------------------------------------------------------------
 int PyBots::mp_length(PyObject * self)
 {
-	return static_cast<int>(Bots::getSingleton().clients().size());
+	return (int)Bots::getSingleton().clients().size();
 }
 	
 //-------------------------------------------------------------------------------------
@@ -150,15 +168,13 @@ PyObject* PyBots::pyItems()
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* PyBots::__py_pyGet(PyObject* self, PyObject * args, PyObject* kwds)
+PyObject* PyBots::__py_pyGet(PyObject* self, const script::Args& args)
 {
 	Bots* bots = &Bots::getSingleton();
 	PyObject * pDefault = Py_None;
 	int32 id = 0;
-	if (!PyArg_ParseTuple( args, "i|O", &id, &pDefault))
-	{
-		return NULL;
-	}
+	if (!args.parse(script::sig::get, &id, &pDefault))
+		return nullptr;
 
 	PyObject* pClient = static_cast<PyObject*>(bots->findClientByAppID(id));
 

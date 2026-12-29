@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 #ifndef KBE_TIMER_H
 #define KBE_TIMER_H
 
@@ -50,7 +68,7 @@ public:
 	virtual void handleTimeout(TimerHandle handle, void * pUser) = 0;
 
 protected:
-	virtual void onRelease( TimerHandle handle, void * pUser ) {
+	virtual void onRelease( TimerHandle /* handle */, void * /* pUser */ ) {
 	}
 
 private:
@@ -82,6 +100,8 @@ public:
 
 	bool isCancelled() const{ return state_ == TIME_CANCELLED; }
 	bool isExecuting() const{ return state_ == TIME_EXECUTING; }
+	// onRelease 可能递归取消其他定时器。在外层回调结束且计入取消数之前，节点仍在使用中。
+	bool canPurge() const { return isCancelled() && pHandler_ == nullptr; }
 
 protected:
 	enum TimeState
@@ -112,10 +132,15 @@ public:
 	TimersT();
 	virtual ~TimersT();
 	
-	inline uint32 size() const	{ return static_cast<uint32>(timeQueue_.size()); }
+	inline size_t size() const	{ return timeQueue_.size(); }
 	inline bool empty() const	{ return timeQueue_.empty(); }
 	
-	int	process(TimeStamp now);
+	int	process(TimeStamp now, size_t maxCallbacks = 0);
+	inline uint64 skippedIntervals() const { return skippedIntervals_; }
+	inline uint64 budgetExhaustions() const { return budgetExhaustions_; }
+	inline uint64 maxLateness() const { return maxLateness_; }
+	inline uint64 lastFired() const { return lastFired_; }
+	inline uint64 maxFired() const { return maxFired_; }
 	bool legal( TimerHandle handle ) const;
 	TIME_STAMP nextExp( TimeStamp now ) const;
 	void clear( bool shouldCallCancel = true );
@@ -145,7 +170,7 @@ private:
 		TIME_STAMP time() const			{ return time_; }
 		TIME_STAMP interval() const		{ return interval_; }
 
-		void triggerTimer();
+		uint64 triggerTimer(TimeStamp now);
 
 	private:
 		TimeStamp			time_;
@@ -213,6 +238,11 @@ private:
 	Time * 			pProcessingNode_;
 	TimeStamp 		lastProcessTime_;
 	int				numCancelled_;
+	uint64			skippedIntervals_;
+	uint64			budgetExhaustions_;
+	uint64			maxLateness_;
+	uint64			lastFired_;
+	uint64			maxFired_;
 
 	TimersT( const TimersT & );
 	TimersT & operator=( const TimersT & );

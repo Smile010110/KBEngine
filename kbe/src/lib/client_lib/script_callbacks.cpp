@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "config.h"
 #include "script_callbacks.h"
@@ -129,13 +147,17 @@ void ScriptCallbacks::releaseCallback( TimerHandle handle )
 //-------------------------------------------------------------------------------------
 void ScriptCallbacks::cancelAll()
 {
-	Map::size_type size = map_.size();
-
-	for (Map::size_type i = 0; i < size; ++i)
+	while (!map_.empty())
 	{
-		KBE_ASSERT( i + map_.size() == size );
+		// Releasing a bound Entity method may synchronously destroy that Entity and cancel another
+		// callback (for example its movement controller). Require progress instead of assuming one
+		// erased map entry per iteration.
+		// 释放 Entity 绑定方法可能同步析构 Entity，并取消另一个回调（例如移动控制器）；
+		// 因此只要求每轮有进展，不能假定每次恰好删除一个条目。
+		Map::size_type sizeBeforeCancel = map_.size();
 		TimerHandle handle = map_.begin()->second;
 		handle.cancel();
+		KBE_ASSERT(map_.size() < sizeBeforeCancel);
 	}
 }
 

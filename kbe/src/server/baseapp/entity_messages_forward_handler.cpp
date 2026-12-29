@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "proxy.h"
 #include "baseapp.h"
@@ -123,16 +141,19 @@ bool EntityMessagesForwardCellappHandler::process()
 }
 
 //-------------------------------------------------------------------------------------
-BaseMessagesForwardClientHandler::BaseMessagesForwardClientHandler(Entity* pEntity, COMPONENT_ID cellappID):
+BaseMessagesForwardClientHandler::BaseMessagesForwardClientHandler(Entity* pEntity,
+	COMPONENT_ID sourceCellappID, COMPONENT_ID targetCellappID):
 Task(),
 pEntity_(pEntity),
 completed_(false),
 startForward_(false),
-cellappID_(cellappID),
+sourceCellappID_(sourceCellappID),
+targetCellappID_(targetCellappID),
 createTime_(0)
 {
-	DEBUG_MSG(fmt::format("BaseMessagesForwardClientHandler::BaseMessagesForwardClientHandler() : cellappID({}), entityID({})!\n", 
-		cellappID_, (pEntity_ ? pEntity_->id() : 0)));
+	DEBUG_MSG(fmt::format("BaseMessagesForwardClientHandler::BaseMessagesForwardClientHandler() : "
+		"sourceCellappID({}), targetCellappID({}), entityID({})!\n",
+		sourceCellappID_, targetCellappID_, (pEntity_ ? pEntity_->id() : 0)));
 	
 	Baseapp::getSingleton().networkInterface().dispatcher().addTask(this);
 
@@ -142,8 +163,10 @@ createTime_(0)
 //-------------------------------------------------------------------------------------
 BaseMessagesForwardClientHandler::~BaseMessagesForwardClientHandler()
 {
-	DEBUG_MSG(fmt::format("BaseMessagesForwardClientHandler::~BaseMessagesForwardClientHandler(): size({}), cellappID({}), entityID({})!\n", 
-		bufferedSendToClientMessages_.size(), cellappID_, (pEntity_ ? pEntity_->id() : 0)));
+	DEBUG_MSG(fmt::format("BaseMessagesForwardClientHandler::~BaseMessagesForwardClientHandler(): "
+		"size({}), sourceCellappID({}), targetCellappID({}), entityID({})!\n",
+		bufferedSendToClientMessages_.size(), sourceCellappID_, targetCellappID_,
+		(pEntity_ ? pEntity_->id() : 0)));
 
 	if(!completed_)
 		Baseapp::getSingleton().networkInterface().dispatcher().cancelTask(this);
@@ -166,13 +189,15 @@ void BaseMessagesForwardClientHandler::pushMessages(Network::Bundle* pBundle)
 	
 	if(msgsize > 4096 && msgsize <= 10240)
 	{
-		WARNING_MSG(fmt::format("BaseMessagesForwardClientHandler::pushMessages(): size({}) > 4096! cellappID={}, entityID={}\n", 
-			msgsize, cellappID_, (pEntity_ ? pEntity_->id() : 0)));
+		WARNING_MSG(fmt::format("BaseMessagesForwardClientHandler::pushMessages(): size({}) > 4096! "
+			"targetCellappID={}, entityID={}\n",
+			msgsize, targetCellappID_, (pEntity_ ? pEntity_->id() : 0)));
 	}
 	else if(msgsize > 10240)
 	{
-		ERROR_MSG(fmt::format("BaseMessagesForwardClientHandler::pushMessages(): size({}) > 10240! cellappID={}, entityID={}\n", 
-			msgsize, cellappID_, (pEntity_ ? pEntity_->id() : 0)));
+		ERROR_MSG(fmt::format("BaseMessagesForwardClientHandler::pushMessages(): size({}) > 10240! "
+			"targetCellappID={}, entityID={}\n",
+			msgsize, targetCellappID_, (pEntity_ ? pEntity_->id() : 0)));
 	}
 }
 
@@ -181,8 +206,9 @@ void BaseMessagesForwardClientHandler::startForward()
 {
 	startForward_ = true;
 
-	DEBUG_MSG(fmt::format("BaseMessagesForwardClientHandler::startForward(): size({}), cellappID({}), entityID({})!\n", 
-		bufferedSendToClientMessages_.size(), cellappID_, (pEntity_ ? pEntity_->id() : 0)));
+	DEBUG_MSG(fmt::format("BaseMessagesForwardClientHandler::startForward(): size({}), "
+		"targetCellappID({}), entityID({})!\n",
+		bufferedSendToClientMessages_.size(), targetCellappID_, (pEntity_ ? pEntity_->id() : 0)));
 }
 
 //-------------------------------------------------------------------------------------

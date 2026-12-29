@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 namespace KBEngine { 
@@ -13,11 +31,6 @@ INLINE bool PropertyDescription::isPersistent(void) const
 	return isPersistent_; 
 };
 
-INLINE void PropertyDescription::isPersistent(bool v)
-{
-	isPersistent_ = v;
-}
-
 INLINE DataType* PropertyDescription::getDataType(void) const
 { 
 	return dataType_; 
@@ -27,11 +40,6 @@ INLINE uint32 PropertyDescription::getFlags(void) const
 { 
 	return flags_; 
 };
-
-INLINE void PropertyDescription::setFlags(uint32 flags)
-{
-	flags_ = flags;
-}
 
 INLINE const char* PropertyDescription::getName(void) const
 { 
@@ -44,15 +52,14 @@ INLINE const char* PropertyDescription::getDataTypeName(void) const
 }
 
 INLINE const char* PropertyDescription::getDefaultValStr(void) const
-{
-	return defaultValStr_.c_str();
+{ 
+	return defaultValStr_.c_str(); 
 }
 
 INLINE const char* PropertyDescription::getDescriptionStr(void) const
 {
 	return descriptionStr_.c_str();
 }
-
 
 INLINE ENTITY_PROPERTY_UID PropertyDescription::getUType(void) const
 { 

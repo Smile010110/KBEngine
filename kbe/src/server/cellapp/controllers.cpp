@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "controllers.h"	
 #include "cellapp.h"	
@@ -81,14 +99,24 @@ bool Controllers::remove(uint32 id)
 }
 
 //-------------------------------------------------------------------------------------
-void Controllers::addToStream(KBEngine::MemoryStream& s)
+void Controllers::addToStream(KBEngine::MemoryStream& s, bool proximityOnly)
 {
 	uint32 size = (uint32)objects_.size();
+	if (proximityOnly)
+	{
+		// 移动和转向已由 Entity 单独写入；交接前不能停止它们来过滤这里的列表。
+		size = 0;
+		for (const auto& entry : objects_)
+			if (entry.second->type() == Controller::CONTROLLER_TYPE_PROXIMITY)
+				++size;
+	}
 	s << lastid_ << size;
 
 	CONTROLLERS_MAP::iterator iter = objects_.begin();
 	for(; iter != objects_.end(); ++iter)
 	{
+		if (proximityOnly && iter->second->type() != Controller::CONTROLLER_TYPE_PROXIMITY)
+			continue;
 		uint8 itype = (uint8)iter->second->type();
 		s << itype;
 		iter->second->addToStream(s);
@@ -96,13 +124,17 @@ void Controllers::addToStream(KBEngine::MemoryStream& s)
 }
 
 //-------------------------------------------------------------------------------------
-void Controllers::createFromStream(KBEngine::MemoryStream& s)
+void Controllers::createFromStream(KBEngine::MemoryStream& s, bool strict)
+{
+	Entity* entity = Cellapp::getSingleton().findEntity(entityID_);
+	KBE_ASSERT(entity);
+	readFromStream(s, entity, strict);
+}
+
+void Controllers::readFromStream(KBEngine::MemoryStream& s, Entity* entity, bool strict)
 {
 	uint32 size = 0;
 	s >> lastid_ >> size;
-
-	Entity* pEntity = Cellapp::getSingleton().findEntity(entityID_);
-	KBE_ASSERT(pEntity);
 
 	for(uint32 i=0; i<size; ++i)
 	{
@@ -116,11 +148,13 @@ void Controllers::createFromStream(KBEngine::MemoryStream& s)
 		switch(type)
 		{
 		case Controller::CONTROLLER_TYPE_PROXIMITY:
-			pController = KBEShared_ptr<Controller>(new ProximityController(pEntity));
+			pController = KBEShared_ptr<Controller>(new ProximityController(entity));
 			break;
 		case Controller::CONTROLLER_TYPE_ROTATE:
 		case Controller::CONTROLLER_TYPE_MOVE:
 		default:
+			if (strict)
+				throw MemoryStreamException(false, s.rpos(), sizeof(itype), s.length());
 			KBE_ASSERT(false);
 			break;
 		};
@@ -130,9 +164,18 @@ void Controllers::createFromStream(KBEngine::MemoryStream& s)
 		
 		pController->type(type);
 		pController->createFromStream(s);
+		if (strict && (!pController->id() || objects_.count(pController->id())))
+			throw MemoryStreamException(false, s.rpos(), 0, s.length());
 
 		add(pController);
 	}
+}
+
+void Controllers::installPrepared(const Controllers& prepared)
+{
+	lastid_ = std::max(lastid_, prepared.lastid_);
+	for (const auto& entry : prepared.objects_)
+		add(entry.second);
 }
 
 //-------------------------------------------------------------------------------------

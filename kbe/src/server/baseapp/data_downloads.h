@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_DATA_DOWNLOADS_H
 #define KBE_DATA_DOWNLOADS_H
@@ -14,18 +32,14 @@ class DataDownload;
 class DataDownloads
 {
 public:
-	DataDownloads();
-	~DataDownloads();
-	
 	int16 pushDownload(DataDownload* pdl);
-
-	void onDownloadCompleted(DataDownload* pdl);
-
-	int16 freeID(int16 id);
+	bool contains(const DataDownload& task) const;
+	void remove(int16 id) { downloads_.erase(id); }
 private:
-	std::map<int16, DataDownload*> downloads_;
+	int16 freeID(int16 id) const;
 
-	std::set< uint16 > usedIDs_;
+	// 线程池持有任务，主线程仅用任务地址核对编号归属。
+	std::map<int16, const DataDownload*> downloads_;
 };
 
 class DataDownloadFactory

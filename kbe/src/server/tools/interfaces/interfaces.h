@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_INTERFACES_TOOL_H
 #define KBE_INTERFACES_TOOL_H
@@ -41,6 +59,7 @@ public:
 	
 	void handleTimeout(TimerHandle handle, void * arg);
 	void handleMainTick();
+	void cleanupExpiredOrders();
 
 	/* 初始化相关接口 */
 	bool initializeBegin();
@@ -89,21 +108,21 @@ public:
 	    充值响应
 	*/
 	void chargeResponse(std::string orderID, std::string extraDatas, KBEngine::SERVER_ERROR_CODE errorCode);
-	static PyObject* __py_chargeResponse(PyObject* self, PyObject* args);
+	static PyObject* __py_chargeResponse(PyObject* self, const script::Args& args);
 
 	/** Python回调接口
 	    请求登录账号的响应
 	*/
 	void accountLoginResponse(std::string commitName, std::string realAccountName, 
 		std::string extraDatas, KBEngine::SERVER_ERROR_CODE errorCode);
-	static PyObject* __py_accountLoginResponse(PyObject* self, PyObject* args);
+	static PyObject* __py_accountLoginResponse(PyObject* self, const script::Args& args);
 
 	/** Python回调接口
 	    请求创建账号的响应
 	*/
 	void createAccountResponse(std::string commitName, std::string realAccountName, 
 		std::string extraDatas, KBEngine::SERVER_ERROR_CODE errorCode);
-	static PyObject* __py_createAccountResponse(PyObject* self, PyObject* args);
+	static PyObject* __py_createAccountResponse(PyObject* self, const script::Args& args);
 
 	typedef KBEUnordered_map<std::string, KBEShared_ptr<Orders> > ORDERS;
 	Interfaces::ORDERS& orders(){ return orders_; }
@@ -119,8 +138,7 @@ public:
 	/**
 		向dbmgr请求执行一个数据库命令
 	*/
-	static PyObject* __py_executeRawDatabaseCommand(PyObject* self, PyObject* args);
-	void executeRawDatabaseCommand(const char* datas, uint32 size, PyObject* pycallback, ENTITY_ID eid, const std::string& dbInterfaceName);
+	static PyObject* __py_executeRawDatabaseCommand(PyObject* self, const script::Args& args);
 	void onExecuteRawDatabaseCommandCB(Network::Channel* pChannel, KBEngine::MemoryStream& s);
 
 	PY_CALLBACKMGR& callbackMgr() { return pyCallbackMgr_; }
@@ -130,6 +148,7 @@ protected:
 
 	// 订单
 	ORDERS																	orders_;
+	uint64																	nextOrdersTimeout_;
 
 	// 所有的请求记录， 避免某类重复性请求。
 	REQCREATE_MAP															reqCreateAccount_requests_;
@@ -138,7 +157,6 @@ protected:
 	TelnetServer*															pTelnetServer_;
 
 	PY_CALLBACKMGR															pyCallbackMgr_;
-
 };
 
 }

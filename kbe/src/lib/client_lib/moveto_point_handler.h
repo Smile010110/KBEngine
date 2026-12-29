@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_CLIENT_MOVETOPOINTHANDLER_H
 #define KBE_CLIENT_MOVETOPOINTHANDLER_H
@@ -10,6 +28,20 @@
 namespace KBEngine{
 namespace client
 {
+
+// These counters are updated by the client event-loop thread and read by Bots Watchers
+// on the same thread. Keeping them process-wide avoids per-Entity allocations in the
+// movement hot path while still exposing whether scheduler lateness affects movement.
+// 这些计数由客户端事件循环线程更新，并由同线程的 Bots Watcher 读取。使用进程级
+// 计数可避免在移动热路径给每个 Entity 增加分配，同时仍能观测调度迟到对移动的影响。
+extern uint64 g_moveControllerStarts;
+extern uint64 g_moveControllerReplacements;
+extern uint64 g_moveControllerCompletions;
+extern uint64 g_moveUpdateCalls;
+extern uint64 g_moveDelayedUpdates;
+extern uint64 g_moveSkippedTicks;
+extern uint64 g_moveCatchupClamps;
+extern uint64 g_moveMaxElapsedMicros;
 
 class Entity;
 class MoveToPointHandler : public ScriptCallbackHandler
@@ -51,6 +83,7 @@ protected:
 	float distance_;
 	int layer_;
 	client::Entity* pEntity_;
+	uint64 lastUpdateTimestamp_;
 };
  
 }

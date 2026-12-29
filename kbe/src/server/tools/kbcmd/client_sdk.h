@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_CLIENT_SDK_H
 #define KBE_CLIENT_SDK_H
@@ -28,6 +46,7 @@ public:
 		return "unknown";
 	}
 
+	virtual bool validateDefinitions() const { return true; }
 	virtual bool create(const std::string& path);
 
 	virtual void onCreateEntityModuleFileName(const std::string& moduleName);
@@ -230,7 +249,7 @@ public:
 		return false;
 	}
 
-	virtual bool saveFile(bool overwrite = true);
+	virtual bool saveFile();
 
 	virtual bool writeEntityModule(ScriptDefModule* pEntityScriptDefModule);
 	virtual bool writeEntityModuleBegin(ScriptDefModule* pEntityScriptDefModule);
@@ -239,6 +258,8 @@ public:
 	virtual bool writeEntityPropertys(ScriptDefModule* pEntityScriptDefModule,
 		ScriptDefModule* pCurrScriptDefModule);
 
+	// 组件属性需要由各语言生成器写出强类型组件成员，不能进入普通数据类型名称分派。
+	// Component properties require each language generator to emit a strongly typed component member instead of using ordinary type-name dispatch.
 	virtual bool writeEntityPropertyComponent(ScriptDefModule* pEntityScriptDefModule,
 		ScriptDefModule* pCurrScriptDefModule, PropertyDescription* pPropertyDescription) {
 		return false;

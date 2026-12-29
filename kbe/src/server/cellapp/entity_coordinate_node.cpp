@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include <iterator>
 #include "entity_coordinate_node.h"
@@ -221,7 +239,7 @@ CoordinateNode* findNearestNode(CoordinateNode* rootNode, const Position3D& orig
 */
 template <class NODEWRAP>
 void entitiesInAxisRange(std::set<Entity*>& foundEntities, CoordinateNode* rootNode,
-	const Position3D& originPos, float radius, int entityUType)
+	const Position3D& originPos, float radius, int entityUType, const AOIFilter* filter)
 {
 	CoordinateNode* pCoordinateNode = findNearestNode<NODEWRAP>(rootNode, originPos);
 	if (!pCoordinateNode)
@@ -229,61 +247,27 @@ void entitiesInAxisRange(std::set<Entity*>& foundEntities, CoordinateNode* rootN
 
 	NODEWRAP wrap(pCoordinateNode, originPos);
 
-	// 如果节点自己也符合条件，则把自己加进去
-	if (wrap.isEntityNode() && wrap.valid())
+	const auto accept = [&]()
 	{
-		Entity* pEntity = wrap.currentNodeEntity();
-
-		if (entityUType == -1 || pEntity->pScriptModule()->getUType() == (ENTITY_SCRIPT_UID)entityUType)
-		{
-			if (wrap.length() <= radius)
-			{
-				foundEntities.insert(pEntity);
-			}
-		}
-	}
-
-	while (wrap.prev())
-	{
-		if (wrap.isEntityNode() && wrap.valid())
-		{
-			Entity* pEntity = wrap.currentNodeEntity();
-
-			if (entityUType == -1 || pEntity->pScriptModule()->getUType() == (ENTITY_SCRIPT_UID)entityUType)
-			{
-				if (wrap.length() <= radius)
-				{
-					foundEntities.insert(pEntity);
-				}
-				else
-				{
-					break;
-				}
-			}
-		}
+		if (!wrap.isEntityNode() || !wrap.valid())
+			return true;
+		// 先检查距离，避免稀疏白名单让坐标遍历继续扫描整个轴。
+		if (wrap.length() > radius)
+			return false;
+		Entity* entity = wrap.currentNodeEntity();
+		const auto type = entity->pScriptModule()->getUType();
+		if ((entityUType == -1 || type == entityUType) && (!filter || filter->allows(type)))
+			foundEntities.insert(entity);
+		return true;
 	};
+
+	accept();
+	while (wrap.prev() && accept())
+		;
 
 	wrap.reset();
-
-	while (wrap.next())
-	{
-		if (wrap.isEntityNode() && wrap.valid())
-		{
-			Entity* pEntity = wrap.currentNodeEntity();
-
-			if (entityUType == -1 || pEntity->pScriptModule()->getUType() == (ENTITY_SCRIPT_UID)entityUType)
-			{
-				if (wrap.length() <= radius)
-				{
-					foundEntities.insert(pEntity);
-				}
-				else
-				{
-					break;
-				}
-			}
-		}
-	};
+	while (wrap.next() && accept())
+		;
 }
 
 //-------------------------------------------------------------------------------------
@@ -348,9 +332,17 @@ void EntityCoordinateNode::update()
 	// 而导致次数update被调用，在某种情况下会出现问题
 	// 例如：// A->B, B-A（此时old_*是B）, A->B（此时old_*是B，而xx等目的地就是B）,此时update中会误判为没有移动。
 	// https://github.com/kbengine/kbengine/issues/407
-	old_xx(x());
-	old_yy(y());
-	old_zz(z());
+	//
+	// 排序完成后旧坐标与链表坐标相等。必须比较实体的目标坐标，否则会跳过下一次移动。
+	const float currentX = x();
+	const float currentY = y();
+	const float currentZ = z();
+	if (currentX == xx() && currentZ == zz() && (!CoordinateSystem::hasY || currentY == yy()))
+		return;
+
+	old_xx(currentX);
+	old_yy(currentY);
+	old_zz(currentZ);
 
 	CoordinateNode::update();
 
@@ -382,22 +374,23 @@ void EntityCoordinateNode::clearDelWatcherNodes()
 
 	if (delWatcherNodeNum_ > 0)
 	{
-		WATCHER_NODES::iterator iter = watcherNodes_.begin();
-		for (; iter != watcherNodes_.end();)
+		// 批量 Leave 时不能逐项 erase：每次 erase 都会搬移后续指针，
+		// 使一次清理退化为 O(n^2)。使用读写游标一次压紧，保持原有顺序。
+		// Batch Leave must not erase one element at a time: each erase shifts the
+		// remaining pointers and turns cleanup into O(n^2). Compact once in linear
+		// time while preserving the established watcher order.
+		WATCHER_NODES::size_type writeIndex = 0;
+		for (WATCHER_NODES::size_type readIndex = 0; readIndex < watcherNodes_.size(); ++readIndex)
 		{
-			if (!(*iter))
-			{
-				iter = watcherNodes_.erase(iter);
-				--delWatcherNodeNum_;
+			CoordinateNode* pNode = watcherNodes_[readIndex];
+			if (!pNode)
+				continue;
 
-				if (delWatcherNodeNum_ <= 0)
-					return;
-			}
-			else
-			{
-				++iter;
-			}
+			watcherNodes_[writeIndex++] = pNode;
 		}
+
+		watcherNodes_.resize(writeIndex);
+		delWatcherNodeNum_ = 0;
 	}
 }
 
@@ -465,19 +458,24 @@ bool EntityCoordinateNode::delWatcherNode(CoordinateNode* pNode)
 
 //-------------------------------------------------------------------------------------
 void EntityCoordinateNode::entitiesInRange(std::vector<Entity*>& foundEntities, CoordinateNode* rootNode,
-									  const Position3D& originPos, float radius, int entityUType)
+									  const Position3D& originPos, float radius, int entityUType,
+									  const AOIFilter* filter, RangeAxes axes)
 {
+	if (!rootNode || !(radius >= 0.f) || (filter && !filter->all() &&
+		(filter->types().empty() || (entityUType >= 0 && !filter->allows(static_cast<ENTITY_SCRIPT_UID>(entityUType))))))
+		return;
+
 	std::set<Entity*> entities_X;
 	std::set<Entity*> entities_Z;
 
-	entitiesInAxisRange<CoordinateNodeWrapX>(entities_X, rootNode, originPos, radius, entityUType);
-	entitiesInAxisRange<CoordinateNodeWrapZ>(entities_Z, rootNode, originPos, radius, entityUType);
+	entitiesInAxisRange<CoordinateNodeWrapX>(entities_X, rootNode, originPos, radius, entityUType, filter);
+	entitiesInAxisRange<CoordinateNodeWrapZ>(entities_Z, rootNode, originPos, radius, entityUType, filter);
 
 	// 查找Y
-	if (CoordinateSystem::hasY)
+	if (axes == RangeAxes::Spatial && CoordinateSystem::hasY)
 	{
 		std::set<Entity*> entities_Y;
-		entitiesInAxisRange<CoordinateNodeWrapY>(entities_Y, rootNode, originPos, radius, entityUType);
+		entitiesInAxisRange<CoordinateNodeWrapY>(entities_Y, rootNode, originPos, radius, entityUType, filter);
 
 
 		std::set<Entity*> res_set;

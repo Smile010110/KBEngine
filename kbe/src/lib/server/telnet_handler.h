@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_TELNET_HANDLER_H
 #define KBE_TELNET_HANDLER_H
@@ -97,7 +115,7 @@ private:
 
 	void checkAfterStr();
 
-	int	handleInputNotification(int fd);
+	int	handleInputNotification(KBESOCKET fd);
 	bool onRecvInput(const char *buffer, int size);
 	bool processCommand();
 	void processPythonCommand(std::string command);
@@ -112,7 +130,7 @@ private:
 	std::string getHistoryCommand(bool isNextCommand);
 
 	std::deque<std::string> historyCommand_;
-	int8 historyCommandIndex_;
+	size_t historyCommandIndex_;
 
 	std::string command_;
 	Network::EndPoint* pEndPoint_;
@@ -120,7 +138,7 @@ private:
 
 	uint8 state_;
 
-	int32 currPos_;
+	size_t currPos_;
 
 	TelnetProfileHandler* pProfileHandler_;
 

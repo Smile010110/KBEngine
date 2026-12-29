@@ -9,8 +9,37 @@ import * as ExportEntity from "./ExportEntity";
 import { Vector2, Vector3, Vector4, Int8ToAngle,AngleToInt8 } from "./KBEMath";
 
 import { ServerErr, ServerErrorDescrs } from "./ServerErrorDescrs";
-import Messages,{ Message } from "./Messages";
+import Messages from "./Messages";
+import type { Message } from "./Messages";
 import EntityDef from "./EntityDef";
+import * as Int64 from "./Int64";
+import { MemoryStream } from "./MemoryStream";
+import NetworkInterface from "./NetworkInterface";
+import { DataTypes } from "./DataTypes";
+import * as KBETypes from "./KBETypes";
+import {
+    DefaultWebSocketTransportFactory,
+    KBEChannel,
+    KBEPlatform,
+    WebSocketTransportFactory
+} from "./WebSocketTransport";
+import {
+    DefaultHostLifecycleFactory,
+    HostLifecycleAdapter
+} from "./HostLifecycle";
+import {
+    DefaultMonotonicClock,
+    HeartbeatState,
+    MonotonicClock
+} from "./HeartbeatState";
+
+// 兼容入口只重新导出唯一实现，避免聚合文件再次定义协议与网络类。
+// The compatibility entry point only re-exports canonical implementations instead of redefining protocol and network classes.
+export { MemoryStream, NetworkInterface, DataTypes, KBETypes, KBEChannel, KBEPlatform };
+export type { WebSocketTransport, WebSocketTransportFactory } from "./WebSocketTransport";
+export type { HostLifecycleAdapter, HostLifecycleCallbacks, HostLifecycleIntervals } from "./HostLifecycle";
+export { DefaultMonotonicClock, HeartbeatState };
+export type { MonotonicClock } from "./HeartbeatState";
 
 //#region KBEngine app
 export class KBEngineArgs {
@@ -25,6 +54,14 @@ export class KBEngineArgs {
     isOnInitCallPropertysSetMethods: boolean = true;
     useWss = false;
     wssBaseappPort = 443;
+    platform: KBEPlatform = KBEPlatform.TypeScript;
+    channel: KBEChannel = KBEChannel.Auto;
+    webSocketTransportFactory: WebSocketTransportFactory | undefined;
+    hostLifecycleAdapter: HostLifecycleAdapter | undefined;
+    heartbeatClock: MonotonicClock | undefined;
+    // 上限覆盖当前底层积压与下一次完整 Bundle，超限时断开以避免静默丢失 RPC。
+    // The limit covers native backlog plus the next complete Bundle; overflow disconnects instead of silently dropping an RPC.
+    sendQueueMax: number = 256 * 1024;
 
     
     domainMapping : { [key: string]: string } = { };
@@ -43,9 +80,9 @@ const KBE_FLT_MAX: number = 3.402823466e+38;
 
 export class KBEngineApp {
     private args: KBEngineArgs;
-    private idInterval: number;
-    private updatePlayerToServerInterval: number;
-    private kbEventInterval: number;
+    private hostLifecycle: HostLifecycleAdapter;
+    private hostPaused = false;
+    private heartbeatState: HeartbeatState;
 
     private userName: string = "test";
     private password: string = "123456";
@@ -90,9 +127,6 @@ export class KBEngineApp {
     private serverEntityDefMD5 = "@{KBE_SERVER_ENTITYDEF_MD5}";
     private clientVersion = "@{KBE_VERSION}";
     private clientScriptVersion = "@{KBE_SCRIPT_VERSION}";
-
-    private lastTickTime: number = 0;
-    private lastTickCBTime: number = 0;
 
     entities: { [id: number]: Entity } = {};
     private bufferedCreateEntityMessage: { [id: number]: MemoryStream } = {};
@@ -142,34 +176,42 @@ export class KBEngineApp {
     }
 
     static Destroy() {
-        if (KBEngineApp.app === undefined) {
+        const app = KBEngineApp.app;
+        if (app === undefined) {
             return;
         }
 
-        if(KBEngineApp.app.currserver == "baseapp")
-            KBEngineApp.app.Logout();
-
-        if (KBEngineApp.app.idInterval) {
-            clearInterval(KBEngineApp.app.idInterval);
+        try
+        {
+            if(app.currserver == "baseapp")
+                app.Logout();
         }
-
-        
-        if (KBEngineApp.app.updatePlayerToServerInterval) {
-            clearInterval(KBEngineApp.app.updatePlayerToServerInterval);
+        finally
+        {
+            try
+            {
+                app.hostLifecycle.stop();
+            }
+            finally
+            {
+                // 宿主清理异常不能阻止全局所有权释放，否则单例和消息派发目标会永久指向失效实例。
+                // Host cleanup failures must not prevent global ownership release or the singleton and message target remain stuck on a dead instance.
+                try
+                {
+                    app.UninstallEvents();
+                    app.Reset();
+                }
+                finally
+                {
+                    Messages.UnbindDispatchTarget(app);
+                    KBEngineApp._app = undefined;
+                }
+            }
         }
-
-        if(KBEngineApp.app.kbEventInterval){
-            clearInterval(KBEngineApp.app.kbEventInterval);
-        }
-
-        KBEngineApp.app.UninstallEvents();
-        KBEngineApp.app.Reset();
-        KBEngineApp._app = undefined;
     }
 
     private constructor(args: KBEngineArgs) {
         KBELog.ASSERT(KBEngineApp._app === undefined, "KBEngineApp::constructor:singleton KBEngineApp._app must be undefined.");
-        KBEngineApp._app = this;
 
         this.args = args;
         this.serverAddress = args.address;
@@ -178,27 +220,90 @@ export class KBEngineApp {
         this.wssBaseappPort = args.wssBaseappPort;
         this.protocol = args.useWss ? "wss://" : "ws://";
 
+        // 显式工厂优先于渠道选择，便于项目接入尚未内置的平台并进行确定性测试。
+        // An explicit factory takes precedence over channel selection so projects can integrate new runtimes and write deterministic tests.
+        this.networkInterface.ConfigureTransport(args.webSocketTransportFactory || new DefaultWebSocketTransportFactory(args.channel));
+        this.networkInterface.ConfigureSendQueueLimit(args.sendQueueMax);
+        this.hostLifecycle = args.hostLifecycleAdapter || new DefaultHostLifecycleFactory(args.platform).create();
+        this.heartbeatState = new HeartbeatState(args.heartbeatClock ?? new DefaultMonotonicClock());
+
         this.portMapping = args.portMapping;
         this.domainMapping = args.domainMapping;
 
-        EntityDef.init();
+        try
+        {
+            KBEngineApp._app = this;
+            EntityDef.init();
 
-        this.InstallEvents();
+            this.InstallEvents();
 
-        Messages.BindFixedMessage();
-        // DataTypes.InitDatatypeMapping();
+            // 消息模块只持有显式派发目标，不再反向导入聚合入口或读取 KBEngineApp 全局单例。
+            // The message module keeps only an explicit dispatch target instead of importing the aggregate or reading the KBEngineApp singleton.
+            Messages.BindDispatchTarget(this);
+            Messages.BindFixedMessage();
+            // DataTypes.InitDatatypeMapping();
 
-        let now = new Date().getTime();
-        this.lastTickTime = now;
-        this.lastTickCBTime = now;
-        this.idInterval = setInterval(this.Update.bind(this), this.args.updateTick);
-        this.updatePlayerToServerInterval = setInterval(this.UpdatePlayer.bind(this), this.args.syncPlayerMS);
-        this.kbEventInterval = setInterval(this.ProcessOutEvents.bind(this), 50);
+            this.hostLifecycle.start(
+                {
+                    update: this.Update.bind(this),
+                    updatePlayer: this.UpdatePlayer.bind(this),
+                    processEvents: this.ProcessOutEvents.bind(this),
+                    pause: this.OnHostPause.bind(this),
+                    resume: this.OnHostResume.bind(this)
+                },
+                {
+                    updateMS: this.args.updateTick,
+                    updatePlayerMS: this.args.syncPlayerMS,
+                    processEventsMS: 50
+                });
+        }
+        catch(error)
+        {
+            // 构造失败不得遗留单例、消息目标或宿主任务，否则调用方无法修正配置后重新创建应用。
+            // Failed construction must not retain the singleton, message target, or host tasks so callers can fix configuration and retry creation.
+            try
+            {
+                this.hostLifecycle.stop();
+            }
+            catch(_cleanupError)
+            {
+                // 保留初始化异常作为根因，同时继续清理不依赖宿主适配器的全局状态。
+                // Preserve the initialization failure as the root cause while continuing to clear global state independent of the host adapter.
+            }
+            finally
+            {
+                try
+                {
+                    this.UninstallEvents();
+                }
+                finally
+                {
+                    Messages.UnbindDispatchTarget(this);
+                    KBEngineApp._app = undefined;
+                }
+            }
+            throw error;
+        }
     }
 
     ProcessOutEvents(){
+        if(this.hostPaused)
+            return;
         KBEEvent.processOutEvents();
         KBEEvent.processInEvents();
+    }
+
+    private OnHostPause(): void {
+        this.hostPaused = true;
+    }
+
+    private OnHostResume(): void {
+        if(!this.hostPaused)
+            return;
+
+        this.hostPaused = false;
+        this.heartbeatState.scheduleImmediate();
+        this.ProcessOutEvents();
     }
 
     InstallEvents(): void {
@@ -218,12 +323,15 @@ export class KBEngineApp {
     }
 
     OnDisconnected() {
-        this.networkInterface.Close();
+        // socket 生命周期由 NetworkInterface 的 close 事件收口；此处不能再次关闭，否则同步重登录回调创建的新连接会被误杀。
+        // NetworkInterface owns socket cleanup in its close event; closing again here could kill a new connection created synchronously by a relogin callback.
+        return;
     }
 
-    OnNetworkError(event: MessageEvent) {
-        KBELog.ERROR_MSG("KBEngineApp::OnNetworkError:%s.", event.toString())
-        this.networkInterface.Close();
+    OnNetworkError(event: unknown) {
+        KBELog.ERROR_MSG("KBEngineApp::OnNetworkError:%s.", String(event))
+        // NetworkInterface 在错误来源仍可识别时已经完成关闭和单次通知；排队事件只能记录，不能关闭可能已重连的新 transport。
+        // NetworkInterface closes and notifies while the failing source is still identifiable; this queued event may only log and must not close a newly reconnected transport.
     }
 
     UninstallEvents() {
@@ -231,6 +339,8 @@ export class KBEngineApp {
     }
 
     Update(): void {
+        if(this.hostPaused)
+            return;
         KBEngineApp.app!.SendTick();
     }
 
@@ -290,26 +400,28 @@ export class KBEngineApp {
             return;
         }
 
-        let now = (new Date()).getTime();
-        //KBELog.DEBUG_MSG("KBEngineApp::SendTick...now(%d), this.lastTickTime(%d), this.lastTickCBTime(%d).", now, this.lastTickTime, this.lastTickCBTime);
-        if ((now - this.lastTickTime) / 1000 > 15) {
-            if (this.lastTickCBTime < this.lastTickTime) {
+        const now = this.heartbeatState.timestamp();
+        if (this.heartbeatState.isDue(now)) {
+            if (this.heartbeatState.replyPending) {
                 KBELog.ERROR_MSG("KBEngineApp::Update: Receive appTick timeout!");
-                this.networkInterface.Close();
+                // 心跳超时属于被动断线，必须显式通知业务层；登录切换、Reset 和 Destroy 仍使用默认静默关闭。
+                // A heartbeat timeout is a passive disconnect and must notify the application; login handoff, Reset, and Destroy keep using the silent default.
+                this.networkInterface.Close(true);
                 return;
             }
 
-            let bundle = new Bundle();
-
-            if (this.currserver === "loginapp") {
-                bundle.NewMessage(Messages.messages["Loginapp_onClientActiveTick"]);
+            const messageName = this.currserver === "loginapp"
+                ? "Loginapp_onClientActiveTick"
+                : "Baseapp_onClientActiveTick";
+            const message = Messages.messages[messageName];
+            let sent = false;
+            if(message !== undefined)
+            {
+                const bundle = new Bundle();
+                bundle.NewMessage(message);
+                sent = bundle.Send(this.networkInterface);
             }
-            else {
-                bundle.NewMessage(Messages.messages["Baseapp_onClientActiveTick"]);
-            }
-            bundle.Send(this.networkInterface);
-
-            this.lastTickTime = now;
+            this.heartbeatState.markAttempt(now, sent);
         }
 
         // this.UpdatePlayerToServer();
@@ -352,11 +464,9 @@ export class KBEngineApp {
         this.spaceResPath = "";
         this.isLoadedGeometry = false;
 
-        // 对象实例化时用即时时间初始化，否则update会不断执行，然而此时可能刚连接上服务器，但还未登陆，没导入协议，有可能导致出错
-        // 如此初始化后会等待15s才会向服务器tick，时间已经足够服务器准备好
-        var dateObject = new Date();
-        this.lastTickTime = dateObject.getTime();
-        this.lastTickCBTime = dateObject.getTime();
+        // 重置连接状态后等待一个完整周期再发心跳，避免协议尚未导入时提前构造消息。
+        // Wait one full interval after resetting connection state so heartbeat messages are not built before protocol import completes.
+        this.heartbeatState.reset();
 
         // DataTypes.Reset();
 
@@ -399,13 +509,13 @@ export class KBEngineApp {
     private OnOpenLoginapp_login(event: MessageEvent) {
         KBELog.DEBUG_MSG("KBEngineApp::onOpenLoginapp_login:success to %s.", this.serverAddress);
         
-        this.lastTickCBTime = (new Date()).getTime();
-
         if (!this.networkInterface.IsGood)   // 有可能在连接过程中被关闭
         {
             KBELog.WARNING_MSG("KBEngineApp::onOpenLoginapp_login:network has been closed in connecting!");
             return;
         }
+
+        this.heartbeatState.reset();
 
         this.currserver = "loginapp";
         this.currstate = "login";
@@ -460,6 +570,7 @@ export class KBEngineApp {
         KBELog.DEBUG_MSG("KBEngineApp::onOpenLoginapp_resetpassword: successfully!");
         this.currserver = "loginapp";
         this.currstate = "resetpassword";
+        this.heartbeatState.reset();
 
         this.Resetpassword_loginapp(false);
    
@@ -479,6 +590,7 @@ export class KBEngineApp {
         KBELog.DEBUG_MSG("KBEngineApp::OnOpenLoginapp_createAccount: successfully!");
         this.currserver = "loginapp";
         this.currstate = "createAccount";
+        this.heartbeatState.reset();
 
         this.CreateAccount_loginapp(false);
     }
@@ -501,8 +613,7 @@ export class KBEngineApp {
     }
 
     ReloginBaseapp() {
-        this.lastTickTime = (new Date()).getTime();
-        this.lastTickCBTime = (new Date()).getTime();
+        this.heartbeatState.reset();
 
         if (this.networkInterface.IsGood)
             return;
@@ -517,6 +628,7 @@ export class KBEngineApp {
     OnReOpenBaseapp(event: MessageEvent) {
         KBELog.DEBUG_MSG("KBEngineApp::onReOpenBaseapp: successfully!");
         this.currserver = "baseapp";
+        this.heartbeatState.reset();
 
         let bundle = new Bundle();
         bundle.NewMessage(Messages.messages["Baseapp_reloginBaseapp"]);
@@ -526,7 +638,6 @@ export class KBEngineApp {
         bundle.WriteUint32(this.entity_id);
         bundle.Send(this.networkInterface);
 
-        this.lastTickCBTime = (new Date()).getTime();
     }
 
     Client_onImportClientMessages(stream: MemoryStream) {
@@ -594,8 +705,6 @@ export class KBEngineApp {
             this.serverScriptVersion + "), serverProtocolMD5(" + this.serverProtocolMD5 + "), serverEntityDefMD5(" +
             this.serverEntityDefMD5 + "), ctype(" + ctype + ")!");
 
-        this.lastTickCBTime = (new Date()).getTime();
-
         if(this.currserver == "baseapp")
         {
             this.Login_baseapp(false);
@@ -624,9 +733,8 @@ export class KBEngineApp {
      * 服务器心跳回调
      */
     Client_onAppActiveTickCB() {
-        let dateObject = new Date();
-        this.lastTickCBTime = dateObject.getTime();
-        KBELog.DEBUG_MSG("KBEngine::Client_onAppActiveTickCB.........lastTickCBTime:%d.", this.lastTickCBTime);
+        this.heartbeatState.markReply();
+        KBELog.DEBUG_MSG("KBEngine::Client_onAppActiveTickCB");
     }
 
     /**
@@ -639,6 +747,8 @@ export class KBEngineApp {
 
 
     private UpdatePlayer(){
+        if(this.hostPaused)
+            return;
         KBEngineApp.app!.UpdatePlayerToServer();
     }
 
@@ -775,9 +885,8 @@ export class KBEngineApp {
         KBELog.DEBUG_MSG("KBEngineApp::onOpenBaseapp: successfully!");
         this.currserver = "baseapp";
         this.currstate = "";
+        this.heartbeatState.reset();
         this.Hello();
-
-        this.lastTickCBTime = (new Date()).getTime();
     }
 
 
@@ -815,6 +924,13 @@ export class KBEngineApp {
     // 服务端使用优化的方式更新实体属性数据
     Client_onUpdatePropertysOptimized(stream: MemoryStream) {
         let eid = this.GetViewEntityIDFromStream(stream);
+        if (eid === 0) {
+            // An unresolved alias is a stale update; never create a cache entry for entity 0.
+            // 别名无法解析时属于过期更新，不能为实体 0 创建缓存。
+            stream.Done();
+            return;
+        }
+
         this.OnUpdatePropertys(eid, stream);
     }
 
@@ -829,13 +945,18 @@ export class KBEngineApp {
         if (entity === undefined) {
             let entityStream = this.bufferedCreateEntityMessage[eid];
             if (entityStream !== undefined) {
-                KBELog.ERROR_MSG("KBEngineApp::OnUpdatePropertys: entity(%i) not found.", eid);
+                // Preserve every pre-EnterWorld payload in wire order. Generated entity readers
+                // consume the concatenated property records with their existing length loop.
+                // 按线序保留 EnterWorld 前收到的全部属性 payload，生成代码会按长度连续消费。
+                entityStream.Append(stream.GetBuffer());
                 return;
             }
 
-            let tempStream = new MemoryStream(stream.GetRawBuffer());
-            tempStream.wpos = stream.wpos;
-            tempStream.rpos = stream.rpos - 4;
+            // Normalize normal and optimized messages to the same replay header.
+            // 统一普通消息和优化消息的缓存头，确保二者使用相同的回放路径。
+            let tempStream = new MemoryStream(4 + stream.Length());
+            tempStream.WriteInt32(eid);
+            tempStream.Append(stream.GetBuffer());
             this.bufferedCreateEntityMessage[eid] = tempStream;
             return;
         }
@@ -850,7 +971,7 @@ export class KBEngineApp {
 
         let entity = this.entities[eid];
         if (entity === undefined) {
-            let scriptModule: ScriptModule = EntityDef.moduledefs[entityType];
+            let scriptModule = EntityDef.moduledefs.get(entityType);
             if (scriptModule === undefined) {
                 KBELog.ERROR_MSG("KBEngineApp::Client_onCreatedProxies:script(%s) is undefined.", entityType);
                 return;
@@ -876,7 +997,7 @@ export class KBEngineApp {
                 entity.inited = true;
 
                 if (this.args.isOnInitCallPropertysSetMethods)
-                    entity.CallPropertysSetMethods();
+                    entity.callPropertysSetMethods();
             }
             catch(e)
             {
@@ -923,7 +1044,7 @@ export class KBEngineApp {
             this.entityIDAliasIDList.push(eid);
 
         let uentityType = 0;
-        let useScriptModuleAlias: boolean = Object.keys(EntityDef.moduledefs).length > 255;
+        let useScriptModuleAlias: boolean = EntityDef.moduledefs.size > 255;
         if (useScriptModuleAlias)
             uentityType = stream.ReadUint16();
         else
@@ -941,13 +1062,13 @@ export class KBEngineApp {
                 return;
             }
 
-            let entityTypeIdMod = EntityDef.idmoduledefs[uentityType];
+            let entityTypeIdMod = EntityDef.idmoduledefs.get(uentityType);
             if (entityTypeIdMod === undefined) {
                 KBELog.ERROR_MSG("KBEngine::Client_onEntityEnterWorld: not found entityType for utype(" + uentityType + ")!");
                 return;
             }
             let entityType  = entityTypeIdMod.name
-            let module: ScriptModule = EntityDef.moduledefs[entityType]
+            let module = EntityDef.moduledefs.get(entityType);
             if (module === undefined) {
                 KBELog.ERROR_MSG("KBEngine::Client_onEntityEnterWorld: not found module(" + entityType + ")!");
                 return;
@@ -966,17 +1087,23 @@ export class KBEngineApp {
             {
                 this.entities[eid] = entity;
 
+                // 进入世界回调必须看到服务端创建消息中的完整属性，组件也必须在属性反序列化后再附着。
+                // Enter-world callbacks must observe the complete create-message state, and components must attach after property deserialization.
+                this.Client_onUpdatePropertys(entityStream);
+                delete this.bufferedCreateEntityMessage[eid];
+
                 entity.isOnGround = isOnGround > 0;
+                entity.onDirectionChanged(entity.direction);
+                entity.onPositionChanged(entity.position);
 
                 entity.__init__();
+                entity.attachComponents();
+                entity.inited = true;
                 entity.inWorld = true;
                 entity.EnterWorld();
 
                 if (this.args.isOnInitCallPropertysSetMethods)
-                    entity.CallPropertysSetMethods();
-
-                this.Client_onUpdatePropertys(entityStream);
-                delete this.bufferedCreateEntityMessage[eid];
+                    entity.callPropertysSetMethods();
             }
             catch(e)
             {
@@ -1010,7 +1137,7 @@ export class KBEngineApp {
                 entity.onPositionChanged(entity.position);
                 
                 if (this.args.isOnInitCallPropertysSetMethods)
-                    entity.CallPropertysSetMethods();
+                    entity.callPropertysSetMethods();
             }
         }
     }
@@ -1967,19 +2094,6 @@ export class KBEngineApp {
         this.UpdateVolatileData(eid, xz[0], y, xz[1], KBE_FLT_MAX, KBE_FLT_MAX, r, 0, true);
     }
 
-    Client_onImportClientSDK(stream: MemoryStream) {
-        let remainingFiles = stream.ReadInt32();
-
-        let fileName = stream.ReadString();
-
-        let fileSize = stream.ReadInt32();
-
-        let fileDatas = stream.ReadBlob();
-
-        // this.Event.fireIn("onImportClientSDK", remainingFiles, fileName, fileSize, fileDatas);
-    }
-
-
 }
 
 //#endregion
@@ -1988,14 +2102,14 @@ export class KBEngineApp {
 //#region KBEngine Bundle
 const MAX_BUFFER: number = 1460 * 4;
 const MESSAGE_ID_LENGTH: number = 2;
+const EXTENDED_MESSAGE_LENGTH: number = 65535;
 
 export class Bundle
 {
     private stream: MemoryStream = new MemoryStream(MAX_BUFFER);
-    private streams: Array<MemoryStream> = new Array<MemoryStream>();
 
     private messageNum = 0;
-    private messageLengthBuffer: Uint8Array | null = null;
+    private messageLengthOffset: number | undefined;
     private messageLength = 0;
     private message: Message | null = null;
 
@@ -2005,11 +2119,18 @@ export class Bundle
 
     WriteMessageLength(len: number)
     {
-        if(this.messageLengthBuffer)
-        {
-            this.messageLengthBuffer[0] = len & 0xff;
-            this.messageLengthBuffer[1] = (len >> 8) & 0xff;
-        }
+        if(this.messageLengthOffset === undefined)
+            return;
+        if(!Number.isSafeInteger(len) || len < 0 || len > 0xffffffff)
+            throw new Error("Bundle variable message length exceeds uint32.");
+
+        if(len >= EXTENDED_MESSAGE_LENGTH)
+            this.stream.Insert(this.messageLengthOffset + 2, 4);
+        const data = new DataView(this.stream.GetRawBuffer());
+        data.setUint16(this.messageLengthOffset,
+            len >= EXTENDED_MESSAGE_LENGTH ? EXTENDED_MESSAGE_LENGTH : len, true);
+        if(len >= EXTENDED_MESSAGE_LENGTH)
+            data.setUint32(this.messageLengthOffset + 2, len, true);
     }
 
     Fini(isSend: boolean)
@@ -2018,20 +2139,14 @@ export class Bundle
         //     KBELog.DEBUG_MSG("Bundle::Fini............message(%s:%s):messageNum(%d).stream length(%d).", this.message!.name, isSend, this.messageNum, this.stream.Length());
 
         if(this.messageNum > 0)
-        {
             this.WriteMessageLength(this.messageLength);
-            if(this.stream)
-            {
-                this.streams.push(this.stream);
-            }
-        }
 
         if(isSend)
         {
-            this.messageLengthBuffer = null;
             this.messageNum = 0;
             this.message = null;
         }
+        this.messageLengthOffset = undefined;
         this.messageLength = 0;
     }
 
@@ -2041,44 +2156,54 @@ export class Bundle
 
         this.messageNum += 1;
         this.message = message;
+        this.stream.EnsureSpace(message.msglen == -1 ? 4 : MESSAGE_ID_LENGTH);
+        this.stream.WriteUint16(message.id);
 
         if(message.msglen == -1)
         {
-            this.messageLengthBuffer = new Uint8Array(this.stream.GetRawBuffer(), this.stream.wpos + MESSAGE_ID_LENGTH, 2);
+            this.messageLengthOffset = this.stream.wpos;
+            this.stream.WriteUint16(0);
         }
-
-        this.stream.WriteUint16(message.id);
-        
-        if(this.messageLengthBuffer)
-        {
-            this.WriteUint16(0);
-            this.messageLengthBuffer[0] = 0;
-            this.messageLengthBuffer[1] = 0;
-            this.messageLength = 0;
-        }
+        this.messageLength = 0;
     }
 
-    Send(networkInterface: NetworkInterface)
+    Send(networkInterface: NetworkInterface): boolean
     {
-        this.Fini(true);
-
-        for(let stream of this.streams)
+        let sent = false;
+        try
         {
-            networkInterface.Send(stream.GetBuffer());
+            this.Fini(true);
+            const payload = this.stream.GetBuffer();
+            // 同一 Bundle 内的消息具有顺序和提交原子性，必须作为一个 WebSocket 消息交给传输层。
+            // Messages in one Bundle have ordering and submission atomicity and must reach the transport as one WebSocket message.
+            sent = payload.byteLength > 0 && networkInterface.SendBatch([payload]);
         }
-
-        this.streams = new Array<MemoryStream>();
-        this.stream = new MemoryStream(MAX_BUFFER);
+        catch(error)
+        {
+            KBELog.ERROR_MSG("Bundle::Send error:%s.", error);
+            networkInterface.Close(true);
+        }
+        finally
+        {
+            // Bundle 是消费型对象；发送后恢复默认容量，避免偶发大 RPC 永久抬高后续常驻内存。
+            // A Bundle is consumed by send and returns to default capacity so an occasional large RPC cannot permanently raise later resident memory.
+            this.stream = new MemoryStream(MAX_BUFFER);
+            this.messageNum = 0;
+            this.messageLengthOffset = undefined;
+            this.messageLength = 0;
+            this.message = null;
+        }
+        return sent;
     }
 
     CheckStream(len: number)
     {
-        if(len > this.stream.Space())
-        {
-            this.streams.push(this.stream);
-            this.stream = new MemoryStream(MAX_BUFFER);
-        }
+        if(!Number.isSafeInteger(len) || len < 0)
+            throw new Error("Bundle field length must be a non-negative safe integer.");
+        if(this.messageLength > 0xffffffff - len)
+            throw new Error("Bundle variable message length exceeds uint32.");
 
+        this.stream.EnsureSpace(len);
         this.messageLength += len;
     }
 
@@ -2166,723 +2291,6 @@ export class Bundle
 //#endregion
 
 
-//#region KBEngine DataTypes
-
-
-export namespace DataTypes{
-    const TWO_PWR_16_DBL = 1 << 16;
-    const TWO_PWR_32_DBL = TWO_PWR_16_DBL * TWO_PWR_16_DBL;
-
-    export class KB_INT64 {
-        low: number;
-        high: number;
-        private _isNegative: boolean;
-
-        constructor(low: number, high: number) {
-            this.low = low >>> 0;
-
-            // 这里的 >>> 0 不是为了去掉符号，而是为了确保 输入的 high 是 32 位无符号格式，也就是说你即使传入了负数，它会正确转为补码整数。
-            // 但注意：后续 this._isNegative 是根据 high >>> 0 的结果来判断是否带符号的，然后我们立刻做了补码还原。
-            this.high = high >>> 0;
-            this._isNegative = (this.high & 0x80000000) !== 0;
-
-            // 补码转正（存储结构中仍然保留原始补码）
-            if (this._isNegative) {
-                const notLow = (~this.low + 1) >>> 0;
-                const carry = notLow === 0 ? 1 : 0;
-                const notHigh = (~this.high + carry) >>> 0;
-                this.low = notLow;
-                this.high = notHigh;
-            }
-        }
-
-        toNumber(): number {
-            let val = this.high * TWO_PWR_32_DBL + this.low;
-            return this._isNegative ? -val : val;
-        }
-
-        toBigInt(): bigint {
-            let bi = (BigInt(this.high) << 32n) | BigInt(this.low);
-            return this._isNegative ? -bi : bi;
-        }
-
-        toString(radix: number = 10): string {
-            return this.toBigInt().toString(radix);
-        }
-
-        equals(other: KB_INT64): boolean {
-            return this.toBigInt() === other.toBigInt();
-        }
-
-        static fromNumber(num: number): KB_INT64 {
-            const isNegative = num < 0;
-            if (isNegative) num = -num;
-
-            const low = num >>> 0;
-            const high = Math.floor(num / TWO_PWR_32_DBL) >>> 0;
-            let int64 = new KB_INT64(low, high);
-
-            if (isNegative) {
-                let l = (~int64.low + 1) >>> 0;
-                let h = (~int64.high + (l === 0 ? 1 : 0)) >>> 0;
-                int64.low = l;
-                int64.high = h;
-                int64._isNegative = true;
-            }
-
-            return int64;
-        }
-
-        static fromBigInt(bi: bigint): KB_INT64 {
-            const isNegative = bi < 0n;
-            if (isNegative) bi = -bi;
-
-            let low = Number(bi & 0xFFFFFFFFn);
-            let high = Number((bi >> 32n) & 0xFFFFFFFFn);
-
-            let int64 = new KB_INT64(low, high);
-
-            if (isNegative) {
-                let l = (~int64.low + 1) >>> 0;
-                let h = (~int64.high + (l === 0 ? 1 : 0)) >>> 0;
-                int64.low = l;
-                int64.high = h;
-                int64._isNegative = true;
-            }
-
-            return int64;
-        }
-    }
-
-
-    export class KB_UINT64 {
-        low: number;
-        high: number;
-
-        constructor(low: number, high: number) {
-            this.low = low >>> 0;
-            this.high = high >>> 0;
-        }
-
-        toNumber(): number {
-            return this.high * TWO_PWR_32_DBL + this.low;
-        }
-
-        toBigInt(): bigint {
-            return (BigInt(this.high) << 32n) | BigInt(this.low);
-        }
-
-        toString(radix: number = 10): string {
-            return this.toBigInt().toString(radix);
-        }
-
-        equals(other: KB_UINT64): boolean {
-            return this.toBigInt() === other.toBigInt();
-        }
-
-        static fromNumber(num: number): KB_UINT64 {
-            const low = num >>> 0;
-            const high = Math.floor(num / TWO_PWR_32_DBL) >>> 0;
-            return new KB_UINT64(low, high);
-        }
-
-        static fromBigInt(bi: bigint): KB_UINT64 {
-            const low = Number(bi & 0xFFFFFFFFn);
-            const high = Number((bi >> 32n) & 0xFFFFFFFFn);
-            return new KB_UINT64(low, high);
-        }
-    }
-
-
-    export class NumberUtil {
-        static toUInt8(n: number): number {
-            return n & 0xFF;
-        }
-
-        static toUInt16(n: number): number {
-            return n & 0xFFFF;
-        }
-
-        static toUInt32(n: number): number {
-            return n >>> 0;
-        }
-
-        // 模拟 UInt64 返回 BigInt
-        static toUInt64(n: number | bigint): bigint {
-            return BigInt(n) & BigInt("0xFFFFFFFFFFFFFFFF");
-        }
-
-        static toInt8(n: number): number {
-            const val = n & 0xFF;
-            return val > 0x7F ? val - 0x100 : val;
-        }
-
-        static toInt16(n: number): number {
-            const val = n & 0xFFFF;
-            return val > 0x7FFF ? val - 0x10000 : val;
-        }
-
-        static toInt32(n: number): number {
-            return n | 0; // 强制转换为有符号 Int32
-        }
-
-        // 模拟 Int64 返回 BigInt
-        static toInt64(n: number | bigint): bigint {
-            const big = BigInt(n);
-            return big >= BigInt("0x8000000000000000")
-                ? big - BigInt("0x10000000000000000")
-                : big;
-        }
-
-        // 强制转为 Float32 精度
-        static toFloat(n: number): number {
-            const f32 = new Float32Array(1);
-            f32[0] = n;
-            return f32[0];
-        }
-
-        // JS number 就是 Double
-        static toDouble(n: number): number {
-            return n;
-        }
-    }
-
-
-    export class UINT64_OLD {
-        low: number;
-        high: number;
-
-        constructor(p_low: number, p_high: number) {
-            this.low = p_low >>> 0;
-            this.high = p_high;
-        }
-
-        toString() {
-            let low = this.low.toString(16);
-            let high = this.high.toString(16);
-
-            let result = "";
-            if (this.high > 0) {
-                result += high;
-                for (let i = 8 - low.length; i > 0; --i) {
-                    result += "0";
-                }
-            }
-
-            return result + low;
-        }
-
-        static BuildUINT64(data: number): KB_UINT64 {
-            let low = (data % TWO_PWR_32_DBL) | 0;
-            low >>>= 0;
-            let high = (data / TWO_PWR_32_DBL) | 0;
-            high >>>= 0;
-            //KBELog.WARNING_MSG("Datatypes::BuildUINT64:low:%s, low hex(%s);high:%s, high hex(%s).", low, low.toString(16), high, high.toString(16));
-            return new KB_UINT64(low, high);
-        }
-    }
-
-
-    function IsNumber(anyObject: any): boolean {
-        return typeof anyObject === "number" || typeof anyObject == 'boolean';
-    }
-
-    export abstract class DATATYPE_BASE {
-        static readonly FLOATE_MAX = Number.MAX_VALUE;
-
-        Bind(): void { }
-
-        CreateFromStream(stream: MemoryStream): any {
-            return null;
-        }
-        AddToStream(stream: Bundle, value: any): void {
-
-        }
-        ParseDefaultValueString(value: string): any {
-            return null;
-        }
-        IsSameType(value: any): boolean {
-            return value == null;
-        }
-    }
-
-    export class DATATYPE_UINT8 extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-
-            return stream.ReadUint8();
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            return stream.WriteUint8(value);
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return parseInt(value);
-        }
-
-        IsSameType(value: any): boolean {
-            if (!IsNumber(value))
-                return false;
-
-            if (value < 0 || value > 0xff) {
-                return false;
-            }
-
-            return true;
-        }
-    }
-
-    export class DATATYPE_UINT16 extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-            return stream.ReadUint16();
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            return stream.WriteUint16(value);
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return parseInt(value);
-        }
-
-        IsSameType(value: any): boolean {
-            if (!IsNumber(value))
-                return false;
-
-            if (value < 0 || value > 0xffff) {
-                return false;
-            }
-
-            return true;
-        }
-    }
-
-    export class DATATYPE_UINT32 extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-            return stream.ReadUint32();
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            return stream.WriteUint32(value);
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return parseInt(value);
-        }
-
-        IsSameType(value: any): boolean {
-            if (!IsNumber(value))
-                return false;
-
-            if (value < 0 || value > 0xffffffff) {
-                return false;
-            }
-
-            return true;
-        }
-    }
-
-    export class DATATYPE_UINT64 extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-            return stream.ReadUint64();
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            return stream.WriteUint64(value);
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return parseInt(value);
-        }
-
-        IsSameType(value: any): boolean {
-            return value instanceof KB_UINT64 || typeof value === "bigint";
-        }
-    }
-
-    export class DATATYPE_INT8 extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-            return stream.ReadInt8();
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            return stream.WriteInt8(value);
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return parseInt(value);
-        }
-
-        IsSameType(value: any): boolean {
-            if (!IsNumber(value))
-                return false;
-
-            if (value < -0x80 || value > 0x7f) {
-                return false;
-            }
-
-            return true;
-        }
-    }
-
-    export class DATATYPE_INT16 extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-            return stream.ReadInt16();
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            return stream.WriteInt16(value);
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return parseInt(value);
-        }
-
-        IsSameType(value: any): boolean {
-            if (!IsNumber(value))
-                return false;
-
-            if (value < -0x8000 || value > 0x7fff) {
-                return false;
-            }
-
-            return true;
-        }
-    }
-
-    export class DATATYPE_INT32 extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-            return stream.ReadInt32();
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            return stream.WriteInt32(value);
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return parseInt(value);
-        }
-
-        IsSameType(value: any): boolean {
-            if (!IsNumber(value))
-                return false;
-
-            if (value < -0x80000000 || value > 0x7fffffff) {
-                return false;
-            }
-
-            return true;
-        }
-    }
-
-    export class DATATYPE_INT64 extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-            return stream.ReadInt64();
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            return stream.WriteInt64(value);
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return parseInt(value);
-        }
-
-        IsSameType(value: any): boolean {
-            return value instanceof KB_INT64 || typeof value === "bigint";
-        }
-    }
-
-    export class DATATYPE_FLOAT extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-            return stream.ReadFloat();
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            return stream.WriteFloat(value);
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return parseFloat(value);
-        }
-
-        IsSameType(value: any): boolean {
-            return typeof (value) === "number";
-        }
-    }
-
-    export class DATATYPE_DOUBLE extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-            return stream.ReadDouble();
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            return stream.WriteDouble(value);
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return parseFloat(value);
-        }
-
-        IsSameType(value: any): boolean {
-            return typeof (value) === "number";
-        }
-    }
-
-    export class DATATYPE_STRING extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-            return stream.ReadString();
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            return stream.WriteString(value);
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return value;   // TODO: 需要测试正确
-        }
-
-        IsSameType(value: any): boolean {
-            return typeof (value) === "string";
-        }
-    }
-
-    export class DATATYPE_VECTOR2 extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-            return new Vector2(stream.ReadFloat(), stream.ReadFloat());
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            stream.WriteFloat(value.x);
-            stream.WriteFloat(value.y);
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return new Vector2(0.0, 0.0);
-        }
-
-        IsSameType(value: any): boolean {
-            return value instanceof Vector2;
-        }
-    }
-
-    export class DATATYPE_VECTOR3 extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-            return new Vector3(stream.ReadFloat(), stream.ReadFloat(), stream.ReadFloat());
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            stream.WriteFloat(value.x);
-            stream.WriteFloat(value.y);
-            stream.WriteFloat(value.z);
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return new Vector3(0.0, 0.0, 0.0);
-        }
-
-        IsSameType(value: any): boolean {
-            return value instanceof Vector3;
-        }
-    }
-
-    export class DATATYPE_VECTOR4 extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-            return new Vector4(stream.ReadFloat(), stream.ReadFloat(), stream.ReadFloat(), stream.ReadFloat());
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            stream.WriteFloat(value.x);
-            stream.WriteFloat(value.y);
-            stream.WriteFloat(value.z);
-            stream.WriteFloat(value.w);
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return new Vector4(0.0, 0.0, 0.0, 0.0);
-        }
-
-        IsSameType(value: any): boolean {
-            return value instanceof Vector4;
-        }
-    }
-
-
-    export class DATATYPE_PYTHON extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-            return stream.ReadBlob();
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            stream.WriteBlob(value);
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return new Uint8Array(0);
-        }
-
-        IsSameType(value: any): boolean {
-            return value instanceof Uint8Array;
-        }
-    }
-
-    export class DATATYPE_UNKNOW extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-        }
-
-        ParseDefaultValueString(value: string): any {
-        }
-
-        IsSameType(value: any): any {
-        }
-    }
-
-    export class DATATYPE_UNICODE extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-            return KBEEncoding.UTF8ArrayToString(stream.ReadBlob());
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            stream.WriteBlob(KBEEncoding.StringToUTF8Array(value));
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return value;
-        }
-
-        IsSameType(value: any): boolean {
-            return typeof value === "string";
-        }
-    }
-
-    export class DATATYPE_ENTITYCALL extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-            stream.ReadInt32()
-            stream.ReadUint64()
-            stream.ReadUint16()
-            stream.ReadUint16()
-            return null
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            stream.WriteBlob(value);
-        }
-
-        ParseDefaultValueString(value: string): any {
-        }
-
-        IsSameType(value: any): boolean {
-            return false;
-        }
-    }
-
-    export class DATATYPE_BLOB extends DATATYPE_BASE {
-        CreateFromStream(stream: MemoryStream): any {
-            return stream.ReadBlob();
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            stream.WriteBlob(value);
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return new Uint8Array(0);
-        }
-
-        IsSameType(value: any): boolean {
-            return true;
-        }
-    }
-
-    export class DATATYPE_ARRAY extends DATATYPE_BASE {
-        type: any;
-
-        Bind() {
-            if (typeof (this.type) == "number")
-                this.type = EntityDef.datatypes[this.type];
-        }
-
-        CreateFromStream(stream: MemoryStream): Array<any> {
-            let size = stream.ReadUint32();
-            let items = [];
-            while (size-- > 0) {
-                size--;
-                // items.push(this.type.CreateFromStream(stream));
-            }
-
-            return items;
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            stream.WriteUint32(value.length);
-            for (let i = 0; i < value.length; i++) {
-                this.type.AddToStream(stream, value[i]);
-            }
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return [];
-        }
-
-        IsSameType(value: any): boolean {
-            for (let i = 0; i < value.length; i++) {
-                if (!this.type.IsSameType(value[i]))
-                    return false;
-            }
-
-            return true;
-        }
-    }
-
-    export class DATATYPE_FIXED_DICT extends DATATYPE_BASE {
-        dictType: { [key: string]: any } = {};
-        implementedBy: string;
-
-        Bind() {
-            for (let key in this.dictType) {
-                //KBELog.DEBUG_MSG("DATATYPE_FIXED_DICT::Bind------------------->>>show (key:%s, value:%s).", key, this.dictType[key]);
-                if (typeof (this.dictType[key]) == "number") {
-                    let utype = Number(this.dictType[key]);
-                    this.dictType[key] = EntityDef.datatypes[utype];
-                }
-            }
-        }
-
-        CreateFromStream(stream: MemoryStream): { [key: string]: any } {
-            let datas = {};
-            for (let key in this.dictType) {
-                KBELog.DEBUG_MSG("DATATYPE_FIXED_DICT::CreateFromStream------------------->>>FIXED_DICT(key:%s).", key);
-                datas[key] = this.dictType[key].CreateFromStream(stream);
-            }
-
-            return datas;
-        }
-
-        AddToStream(stream: Bundle, value: any): void {
-            for (let key in this.dictType) {
-                this.dictType[key].AddToStream(stream, value[key]);
-            }
-        }
-
-        ParseDefaultValueString(value: string): any {
-            return {};
-        }
-
-        IsSameType(value: any): boolean {
-            for (let key in this.dictType) {
-                if (!this.dictType[key].IsSameType(value[key]))
-                    return false;
-            }
-            return true;
-        }
-    }
-}
-//#endregion
-
-
 
 
 
@@ -2914,7 +2322,10 @@ export class Entity
 
     CallPropertysSetMethods()
     {
-        // 动态生成
+        // Keep the historical public entry point as a compatibility alias. Generated entities
+        // override the lower-camel-case method, so dispatch must end there.
+        // 保留历史公开入口作为兼容别名；生成实体覆盖的是小驼峰方法，最终必须分派到该实现。
+        this.callPropertysSetMethods();
     }
 
     GetPropertyValue(name: string)
@@ -2959,10 +2370,18 @@ export class Entity
         //     KBELog.ERROR_MSG("Entity::BaseCall: entity(%d) base is undefined.", this.id);
         // }
 
-        let method: Method = EntityDef.moduledefs[this.className].baseMethods[methodName];
+        const module = EntityDef.moduledefs.get(this.className);
+        if(module === undefined)
+        {
+            KBELog.ERROR_MSG("Entity::BaseCall: entity(%d) module(%s) not found.", this.id, this.className);
+            return;
+        }
+
+        let method: Method | undefined = module.baseMethods[methodName];
         if(method === undefined)
         {
             KBELog.ERROR_MSG("Entity::BaseCall: entity(%d) method(%s) not found.", this.id, methodName);
+            return;
         }
 
         if(args.length !== method.args.length)
@@ -2999,9 +2418,8 @@ export class Entity
         }
         catch(e)
         {
-            KBELog.ERROR_MSG(e.toString());
-            KBELog.ERROR_MSG("KBEngine.Entity::baseCall: args is error!");
             baseEntityCall.bundle = undefined;
+            KBELog.ERROR_MSG("Entity::BaseCall(%s): %s", methodName, String(e));
             return;
         }
 
@@ -3016,10 +2434,18 @@ export class Entity
         }
 
 
-        let method: Method = EntityDef.moduledefs[this.className].cellMethods[methodName];
+        const module = EntityDef.moduledefs.get(this.className);
+        if(module === undefined)
+        {
+            KBELog.ERROR_MSG("Entity::CellCall: entity(%d) module(%s) not found.", this.id, this.className);
+            return;
+        }
+
+        let method: Method | undefined = module.cellMethods[methodName];
         if(method === undefined)
         {
             KBELog.ERROR_MSG("Entity::CellCall: entity(%d) method(%s) not found.", this.id, methodName);
+            return;
         }
 
         if(args.length !== method.args.length)
@@ -3049,15 +2475,14 @@ export class Entity
                 }
                 else
                 {
-                    throw(new Error("KBEngine.Entity::baseCall: arg[" + i + "] is error!"));
+                    throw new Error("Invalid argument at index " + i);
                 }
             }
         }
         catch(e)
         {
-            KBELog.ERROR_MSG(e.tostring());
-            KBELog.ERROR_MSG("KBEngine.Entity::baseCall: args is error!");
             cellEntityCall.bundle = undefined;
+            KBELog.ERROR_MSG("Entity::CellCall(%s): %s", methodName, String(e));
             return;
         }
 
@@ -3351,7 +2776,7 @@ export abstract class EntityCall
             return null;
         }
 
-        const module = EntityDef.moduledefs[this.className];
+        const module = EntityDef.moduledefs.get(this.className);
         if(!module){
             KBELog.ERROR_MSG(this.className + "::newCall: entity-module(" + this.className + ") error, can not find from EntityDef.moduledefs");
             return null;
@@ -3366,6 +2791,7 @@ export abstract class EntityCall
         
         if(!method){
             KBELog.ERROR_MSG(this.className + "::newCall: entity-method(" + this.className + ") error, can not find from EntityDef.moduledefs");
+            return null;
         }
 
 
@@ -3425,566 +2851,3 @@ export abstract class EntityComponent {
     }
 } 
 //#endregion
-
-
-
-
-//#region KBEngine MemoryStream
-class PackFloatXType
-{
-    private _unionData: ArrayBuffer;
-    fv: Float32Array;
-    uv: Uint32Array;
-    iv: Int32Array;
-
-    constructor()
-    {
-        this._unionData = new ArrayBuffer(4);
-        this.fv = new Float32Array(this._unionData, 0, 1);
-        this.uv = new Uint32Array(this._unionData, 0, 1);
-        this.iv = new Int32Array(this._unionData, 0, 1);
-    }
-}
-
-export class MemoryStream
-{
-    rpos: number = 0;
-    wpos: number = 0;
-    private buffer: ArrayBuffer;
-
-    constructor(size_or_buffer: number | ArrayBuffer)
-    {
-        if(size_or_buffer instanceof ArrayBuffer)
-        {
-            this.buffer = size_or_buffer;
-        }
-        else
-        {
-            this.buffer = new ArrayBuffer(size_or_buffer);
-        }
-    }
-
-    Space(): number
-    {
-        return this.buffer.byteLength - this.wpos;
-    }
-
-    ReadInt8(): number
-    {
-        let buf = new Int8Array(this.buffer, this.rpos);
-        this.rpos += 1;
-        return buf[0];
-    }
-
-    ReadUint8(): number
-    {
-        let buf = new Uint8Array(this.buffer, this.rpos);
-        this.rpos += 1;
-        return buf[0];
-    }
-
-    ReadUint16(): number
-    {
-        let buf = new Uint8Array(this.buffer, this.rpos);
-        this.rpos += 2;
-        return ((buf[1] & 0xff) << 8) + (buf[0] & 0xff);
-    }
-
-    ReadInt16(): number
-    {
-        let value = this.ReadUint16();
-        if(value >= 32768)
-            value -= 65536;
-        return value;
-    }
-
-    ReadUint32(): number
-    {
-        let buf = new Uint8Array(this.buffer, this.rpos);
-        this.rpos += 4;
-
-        return (buf[3] << 24) + (buf[2] << 16) + (buf[1] << 8) + buf[0];
-    }
-
-    ReadInt32(): number
-    {
-        let value = this.ReadUint32();
-        if(value >= 2147483648)
-            value -= 4294967296;
-        return value;
-    }
-
-    ReadUint64(): DataTypes.KB_UINT64
-    {
-        return new DataTypes.KB_UINT64(this.ReadUint32(), this.ReadUint32());
-    }
-
-    ReadInt64(): DataTypes.KB_INT64
-    {
-        return new DataTypes.KB_INT64(this.ReadUint32(), this.ReadUint32());
-    }
-
-    ReadFloat(): number
-    {
-        let buf: Float32Array | undefined;
-        try
-        {
-            buf = new Float32Array(this.buffer, this.rpos, 1);
-        }
-        catch(e)
-        {
-            buf = new Float32Array(this.buffer.slice(this.rpos, this.rpos + 4));
-        }
-        
-        this.rpos += 4;
-
-        return buf[0];
-    }
-
-    ReadDouble(): number
-    {
-        let buf: Float64Array | undefined;
-		try
-		{
-			buf = new Float64Array(this.buffer, this.rpos, 1);
-		}
-		catch(e)
-		{
-			buf = new Float64Array(this.buffer.slice(this.rpos, this.rpos + 8), 0, 1);
-        }
-        
-        this.rpos += 8;
-        return buf[0];
-    }
-
-    ReadString(): string
-    {
-        let buf = new Int8Array(this.buffer, this.rpos);
-        let value: string = "";
-        let index: number = 0;
-        
-        while(true)
-        {
-            if(buf[index] != 0 )
-            {
-                value += String.fromCharCode(buf[index]);
-                index += 1;
-                if(this.rpos + index >= this.buffer.byteLength)
-                {
-                    throw(new Error("KBEngine.MemoryStream::ReadString overflow(>=) max length:" + this.buffer.byteLength));
-                }
-            }
-            else
-            {
-                index += 1;
-                break;
-            }
-        }
-
-        this.rpos += index;
-        return value;
-    }
-
-
-    ReadUnicode(): string {
-        const size = this.ReadUint32(); // 读取字节长度
-        const buf = new Uint8Array(this.buffer, this.rpos, size);
-        this.rpos += size;
-    
-        // 解码 UTF-8 buffer 到字符串
-        const decoder = new TextDecoder("utf-8");
-        return decoder.decode(buf);
-    }
-
-    ReadBlob(): Uint8Array
-    {
-        let size = this.ReadUint32();
-        let buf = new Uint8Array(this.buffer, this.rpos, size);
-        this.rpos += size;
-        return buf;
-    }
-
-    // ReadStream(): MemoryStream
-    // {
-    //     let buf = new Uint8Array(this.buffer, this.rpos, this.buffer.byteLength - this.rpos);
-    //     this.rpos = this.buffer.byteLength;
-    //     return new MemoryStream(buf);
-    // }
-
-
-    ReadVector2(): Vector2 {
-        return new Vector2(this.ReadFloat(), this.ReadFloat());
-    }
-
-    ReadVector3(): Vector3 {
-        return new Vector3(this.ReadFloat(), this.ReadFloat(), this.ReadFloat());
-    }
-
-    ReadVector4(): Vector4 {
-        return new Vector4(this.ReadFloat(), this.ReadFloat(), this.ReadFloat(), this.ReadFloat());
-    }
-
-    ReadPackXZ(): Array<number>
-    {
-        let xPackData = new PackFloatXType();
-        let zPackData = new PackFloatXType();
-
-        xPackData.fv[0] = 0.0;
-        zPackData.fv[0] = 0.0;
-
-        xPackData.uv[0] = 0x40000000;
-        zPackData.uv[0] = 0x40000000;
-		let v1 = this.ReadUint8();
-		let v2 = this.ReadUint8();
-		let v3 = this.ReadUint8();
-
-		let data = 0;
-		data |= (v1 << 16);
-		data |= (v2 << 8);
-		data |= v3;
-
-		xPackData.uv[0] |= (data & 0x7ff000) << 3;
-		zPackData.uv[0] |= (data & 0x0007ff) << 15;
-
-		xPackData.fv[0] -= 2.0;
-		zPackData.fv[0] -= 2.0;
-	
-		xPackData.uv[0] |= (data & 0x800000) << 8;
-		zPackData.uv[0] |= (data & 0x000800) << 20;
-		
-		let xzData = new Array(2);
-		xzData[0] = xPackData.fv[0];
-		xzData[1] = zPackData.fv[0];
-		return xzData;
-    }
-
-    ReadPackY(): number
-    {
-        let data = this.ReadUint16();
-        
-        let yPackData = new PackFloatXType();
-        yPackData.uv[0] = 0x40000000;
-        yPackData.uv[0] |= (data & 0x7fff) << 12;   // 解压，补足尾数
-        yPackData.fv[0] -= 2.0;                     // 此时还未设置符号位，当作正数处理，-2后再加上符号位即可，无需根据正负来+-2
-        yPackData.uv[0] |= (data & 0x8000) << 16;   // 设置符号位
-
-        return yPackData.fv[0];
-    }
-
-    WriteInt8(value: number): void
-    {
-        let buf = new Int8Array(this.buffer, this.wpos, 1);
-        buf[0] = value;
-        this.wpos += 1;
-    }
-
-    WriteInt16(value: number): void
-    {
-        this.WriteInt8(value & 0xff);
-        this.WriteInt8((value >> 8) & 0xff);
-    }
-
-    WriteInt32(value: number): void
-    {
-        for(let i = 0; i < 4; i++)
-            this.WriteInt8((value >> i * 8) & 0xff);
-    }
-
-    WriteInt64(value: DataTypes.KB_INT64): void
-    {
-        this.WriteInt32(value.low);
-        this.WriteInt32(value.high);
-    }
-
-    WriteUint8(value: number): void
-    {
-        let buf = new Uint8Array(this.buffer, this.wpos, 1);
-        buf[0] = value;
-        this.wpos += 1;
-    }
-
-    WriteUint16(value: number): void
-    {
-        this.WriteUint8(value & 0xff);
-        this.WriteUint8((value >> 8) & 0xff);
-    }
-
-    WriteUint32(value: number): void
-    {
-        for(let i = 0; i < 4; i++)
-            this.WriteUint8((value >> i*8) & 0xff);
-    }
-
-    WriteUint64(value: DataTypes.KB_UINT64): void
-    {
-        this.WriteUint32(value.low);
-        this.WriteUint32(value.high);
-    }
-
-    WriteFloat(value: number): void
-    {
-        try
-        {
-            let buf = new Float32Array(this.buffer, this.wpos, 1);
-            buf[0] = value;
-        }
-        catch(e)
-        {
-            let buf = new Float32Array(1);
-            buf[0] = value;
-            let buf1 = new Uint8Array(this.buffer);
-            let buf2 = new Uint8Array(buf.buffer);
-            buf1.set(buf2, this.wpos);
-        }
-
-        this.wpos += 4;
-    }
-
-    WriteDouble(value: number): void
-    {
-		try
-		{
-			let buf = new Float64Array(this.buffer, this.wpos, 1);
-			buf[0] = value;
-		}
-		catch(e)
-		{
-			let buf = new Float64Array(1);
-			buf[0] = value;
-			let buf1 = new Uint8Array(this.buffer);
-			let buf2 = new Uint8Array(buf.buffer);
-			buf1.set(buf2, this.wpos);
-        }
-        
-        this.wpos += 8;
-    }
-
-    WriteBlob(value: string|Uint8Array): void
-    {
-        let size = value.length;
-        if(size + 4 > this.Space())
-        {
-            KBELog.ERROR_MSG("KBE.MemoryStream:WriteBlob:there is no space for size:%d", size + 4);
-            return;
-        }
-
-        this.WriteUint32(size);
-
-        let buf = new Uint8Array(this.buffer, this.wpos, size);
-        if(typeof(value) == "string")
-        {
-            for(let i = 0; i < size; i++)
-            {
-                buf[i] = value.charCodeAt(i);
-            }
-        }
-        else
-        {
-            for(let i = 0; i< size; i++)
-            {
-                buf[i] = value[i];
-            }
-        }
-
-        this.wpos += size;
-    }
-
-    WriteString(value: string): void
-    {
-
-        if(value.length + 1 > this.Space())
-        {
-            KBELog.ERROR_MSG("KBE.MemoryStream:WriteString:there is no space for size:%d", value.length + 1);
-            return;
-        }
-
-        let buf = new Uint8Array(this.buffer, this.wpos, value.length);
-        for(let i = 0; i < value.length; i++)
-        {
-            buf[i] = value.charCodeAt(i);
-        }
-
-        buf[value.length] = 0;
-        this.wpos = this.wpos + value.length + 1;
-    }
-
-    ReadSkip(count: number): void
-    {
-        this.rpos += count;
-    }
-
-    Length(): number
-    {
-        return this.wpos - this.rpos;
-    }
-
-    ReadEOF(): boolean
-    {
-        return this.buffer.byteLength - this.rpos <= 0;
-    }
-
-    Done(): void
-    {
-        this.rpos = this.wpos;
-    }
-
-    GetBuffer(): ArrayBuffer
-    {
-        return this.buffer.slice(this.rpos, this.wpos);
-    }
-
-    GetRawBuffer(): ArrayBuffer
-    {
-        return this.buffer;
-    }
-}
-//#endregion
-
-
-
-//#region KBEngine NetworkInterface
-export class NetworkInterface
-{
-    private socket: WebSocket | undefined;
-    private onOpenCB: Function | undefined;
-
-    get IsGood(): boolean
-    {
-        return this.socket != undefined && this.socket.readyState === WebSocket.OPEN;
-    }
-
-    ConnectTo(addr: string, callbackFunc?: (event:Event)=>any)
-    {
-        try
-        {
-            this.socket = new WebSocket(addr);
-        }
-        catch(e)
-        {
-            KBELog.ERROR_MSG("NetworkInterface::Connect:Init socket error:" + e);
-            KBEEvent.fireAll("onConnectionState", false);
-            return;
-        }
-
-        this.socket.binaryType = "arraybuffer";
-
-        this.socket.onerror = this.onerror;
-        this.socket.onclose = this.onclose;
-        this.socket.onmessage = this.onmessage;
-        this.socket.onopen = this.onopen;
-        if(callbackFunc)
-        {
-            this.onOpenCB = callbackFunc;
-        }
-    }
-
-    Close()
-    {
-        try
-        {
-            KBELog.DEBUG_MSG("NetworkInterface::Close on good:" + this.IsGood)
-            if(this.socket != undefined)
-            {
-                this.socket.close();
-                this.socket.onclose = null;
-                this.socket = undefined;
-            }
-        }
-        catch(e)
-        {
-            KBELog.ERROR_MSG("NetworkInterface::Close error:%s.", e);
-        }
-    }
-
-    Send(buffer: ArrayBuffer)
-    {
-        if(!this.IsGood)
-        {
-            KBELog.ERROR_MSG("NetworkInterface::Send:socket is unavailable.");
-            return;
-        }
-
-        try
-        {
-            KBELog.DEBUG_MSG("NetworkInterface::Send buffer length:[%d].", buffer.byteLength);
-            this.socket!.send(buffer);
-        }
-        catch(e)
-        {
-            KBELog.ERROR_MSG("NetworkInterface::Send error:%s.", e);
-        }
-    }
-
-    private onopen = (event: Event) =>
-    {
-        KBELog.DEBUG_MSG("NetworkInterface::onopen:success!");
-        if(this.onOpenCB)
-        {
-            this.onOpenCB(event as MessageEvent);
-            this.onOpenCB = undefined;
-        }
-    }
-    
-    private onerror = (event: Event) =>
-    {
-        KBELog.DEBUG_MSG("NetworkInterface::onerror:...!");
-        KBEEvent.fireIn("onNetworkError", event as MessageEvent);
-    }
-
-    private onmessage = (event: MessageEvent) =>
-    {
-        let data: ArrayBuffer = event.data;
-        //KBELog.DEBUG_MSG("NetworkInterface::onmessage:...!" + data.byteLength);
-        let stream: MemoryStream = new MemoryStream(data);
-        stream.wpos = data.byteLength;
-
-        while(stream.rpos < stream.wpos)
-        {
-            let msgID = stream.ReadUint16();
-            //KBELog.DEBUG_MSG("NetworkInterface::onmessage:...!msgID:" + msgID);
-
-            let handler: Message = Messages.clientMessages[msgID];
-            if(!handler)
-            {
-                KBELog.ERROR_MSG("NetworkInterface::onmessage:message(%d) has not found.", msgID);
-                // msgID已消费但无法确定body长度→ 跳出循环防止流位置错位
-                break;
-            }
-            else
-            {
-                let msgLen = handler.msglen;
-                if(msgLen === -1)
-                {
-                    msgLen = stream.ReadUint16();
-                    if(msgLen === 65535)
-                    {
-                        msgLen = stream.ReadUint32();
-                    }
-                }
-
-                let wpos = stream.wpos;
-                let rpos = stream.rpos + msgLen;
-                stream.wpos = rpos;
-                try
-                {
-                    handler.handleMessage(stream);
-                }
-                catch(e)
-                {
-                    KBELog.ERROR_MSG("NetworkInterface::onmessage: handleMessage exception! msg=" + handler.name + ", error=" + e);
-                }
-                stream.wpos = wpos;
-                stream.rpos = rpos;
-            }
-        }
-    }
-
-    private onclose = () =>
-    {
-        KBELog.DEBUG_MSG("NetworkInterface::onclose:...!");
-        KBEEvent.fireAll("onDisconnected");
-    }
-}
-//#endregion
-
-

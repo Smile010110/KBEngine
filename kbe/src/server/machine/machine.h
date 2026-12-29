@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_MACHINE_H
 #define KBE_MACHINE_H
@@ -13,9 +31,11 @@
 #include "network/endpoint.h"
 #include "network/udp_packet_receiver.h"
 #include "network/common.h"
+#include "server/cell_process_message.h"
 
 //#define NDEBUG
 #include <map>	
+#include <tuple>
 // windows include	
 #if KBE_PLATFORM == PLATFORM_WIN32
 #else
@@ -83,6 +103,7 @@ public:
 	bool initializeBegin();
 	bool inInitialize();
 	bool initializeEnd();
+	bool initializeWatcher();
 	void finalise();
 	bool initNetwork();
 
@@ -102,7 +123,7 @@ public:
 	/**
 	* 在linux下启动一个新进程
 	*/
-	uint16 startLinuxProcess(int32 uid, COMPONENT_TYPE componentType, uint64 cid, uint16 gus, 
+	pid_t startLinuxProcess(int32 uid, COMPONENT_TYPE componentType, uint64 cid, uint16 gus,
 		std::string& KBE_ROOT, std::string& KBE_RES_PATH, std::string& KBE_BIN_PATH);
 #else
 	/**
@@ -125,10 +146,11 @@ public:
 	void killserver(Network::Channel* pChannel, KBEngine::MemoryStream& s);
 
 	/** 网络接口
-		设置flags
-		@uid: 提供启动的uid参数
+		设置 BaseApp/CellApp 的运行标志。
+		Set runtime flags for a BaseApp or CellApp.
 	*/
 	void setflags(Network::Channel* pChannel, KBEngine::MemoryStream& s);
+	void checkCellProcess(Network::Channel* channel, MemoryStream& stream);
 
 	/**
 		对本机运行的组件进行检查是否可用
@@ -136,6 +158,19 @@ public:
 	bool checkComponentUsable(const Components::ComponentInfos* info, bool getdatas, bool autoerase);
 
 protected:
+	struct CellProcess
+	{
+		CellRecovery::ProcessMessage binding;
+		Network::Address requester;
+		std::unique_ptr<CellRecovery::ProcessWatch> watch;
+		uint64 expires = 0;
+		bool terminationAttempted = false;
+		bool terminationRequested = false;
+	};
+
+	std::map<uint64, CellProcess> cellProcesses_;
+	TimerHandle cellProcessTimer_;
+
 	// udp广播地址
 	u_int32_t					broadcastAddr_;
 	Network::EndPoint			ep_;
@@ -155,6 +190,20 @@ protected:
 
 	std::map<int32, CID_MAP>		cidMap_;
 	std::map<std::string, COMPONENT_ID>		pidMD5Map_;
+
+	// 记录最近完成的集群查询，使重复广播包复用缓存数据而不再次阻塞事件线程。
+	// Track recently completed cluster queries so duplicate broadcasts reuse cached data without blocking the event thread again.
+	typedef std::tuple<uint32, int32, uint16> QueryRequestKey;
+	std::map<QueryRequestKey, TimeStamp> recentQueryRequests_;
+
+	// 组件发现只在 Machine 主线程更新，Watcher 读取无需锁和采样扫描。
+	// Discovery is updated only on Machine's main thread, so Watcher reads need no lock or sampling scan.
+	uint64 discoveryRequestCount_;
+	uint64 discoveryHitCount_;
+	uint64 discoveryMissCount_;
+	uint64 discoveryReplyCount_;
+	uint64 discoveryHandlerTotalMicros_;
+	uint64 discoveryHandlerMaxMicros_;
 };
 
 }

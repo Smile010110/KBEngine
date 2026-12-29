@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "datatype.h"
 #include "datatypes.h"
@@ -6,8 +24,6 @@
 #include "fixeddict.h"
 #include "fixedarray.h"
 #include "entity_call.h"
-#include "py_entitydef.h"	
-#include "property.h"
 #include "entity_component.h"
 #include "scriptdef_module.h"
 #include "pyscript/vector2.h"
@@ -15,7 +31,9 @@
 #include "pyscript/vector4.h"
 #include "pyscript/copy.h"
 #include "pyscript/py_memorystream.h"
-#include <limits>
+#include "pyscript/pyobject_pointer.h"
+
+#include <memory>
 
 #ifndef CODE_INLINE
 #include "datatype.inl"
@@ -66,8 +84,7 @@ static bool isVecotr(std::string str, std::size_t n, std::vector<float>& nums)
 	}
 
 	return true;
-}
-
+	}
 static bool isVector2(std::string str, std::vector<float>& nums)
 {
 	return isVecotr(str, 2, nums);
@@ -114,6 +131,23 @@ bool DataType::finalise()
 bool DataType::initialize(XML* xml, TiXmlNode* node)
 {
 	return true;
+}
+
+bool DataType::tryAddValue(MemoryStream& stream, PyObject* value, bool)
+{
+	if (!isSameType(value))
+	{
+		if (!PyErr_Occurred())
+			PyErr_Format(PyExc_TypeError, "invalid value for %s", getName());
+		return false;
+	}
+	// 部分旧标量编码器会打印并清除转换异常。即使空字符串也应写入长度或结束符，
+	// 没有产生任何字节意味着该字段只剩 UID，继续编码会使下一字段错位。
+	const auto start = stream.wpos();
+	addToStream(&stream, value);
+	if (stream.wpos() == start && !PyErr_Occurred())
+		PyErr_Format(PyExc_ValueError, "failed to encode %s", getName());
+	return !PyErr_Occurred();
 }
 
 //-------------------------------------------------------------------------------------
@@ -674,6 +708,30 @@ Vector2Type::~Vector2Type()
 }
 
 //-------------------------------------------------------------------------------------
+static bool checkVectorItems(PyObject* value, int dimensions)
+{
+	for (int i = 0; i < dimensions; ++i)
+	{
+		PyObject* item = PySequence_GetItem(value, i);
+		if (!item)
+		{
+			PyErr_Clear();
+			return false;
+		}
+
+		// 与写流使用相同的转换，合法的 -1 不能作为失败标志。
+		PyFloat_AsDouble(item);
+		Py_DECREF(item);
+		if (PyErr_Occurred())
+		{
+			PyErr_Clear();
+			return false;
+		}
+	}
+
+	return true;
+}
+
 bool Vector2Type::isSameType(PyObject* pyValue)
 {
 	if(pyValue == NULL)
@@ -694,22 +752,7 @@ bool Vector2Type::isSameType(PyObject* pyValue)
 		return false;
 	}
 
-	for(uint32 index=0; index<2; ++index)
-	{
-		PyObject* pyVal = PySequence_GetItem(pyValue, index);
-		if(!PyFloat_Check(pyVal) && !PyLong_Check(pyVal) && !PyLong_AsLongLong(pyVal))
-		{
-			PyErr_Format(PyExc_TypeError, 
-				"VECTOR2 item is not digit.");
-			
-			PyErr_PrintEx(0);
-			return false;
-		}
-
-		Py_DECREF(pyVal);
-	}
-
-	return true;
+	return checkVectorItems(pyValue, 2);
 }
 
 //-------------------------------------------------------------------------------------
@@ -797,22 +840,7 @@ bool Vector3Type::isSameType(PyObject* pyValue)
 		return false;
 	}
 
-	for (uint32 index = 0; index<3; ++index)
-	{
-		PyObject* pyVal = PySequence_GetItem(pyValue, index);
-		if (!PyFloat_Check(pyVal) && !PyLong_Check(pyVal) && !PyLong_AsLongLong(pyVal))
-		{
-			PyErr_Format(PyExc_TypeError,
-				"VECTOR3 item is not digit.");
-
-			PyErr_PrintEx(0);
-			return false;
-		}
-
-		Py_DECREF(pyVal);
-	}
-
-	return true;
+	return checkVectorItems(pyValue, 3);
 }
 
 //-------------------------------------------------------------------------------------
@@ -901,22 +929,7 @@ bool Vector4Type::isSameType(PyObject* pyValue)
 		return false;
 	}
 
-	for (uint32 index = 0; index<4; ++index)
-	{
-		PyObject* pyVal = PySequence_GetItem(pyValue, index);
-		if (!PyFloat_Check(pyVal) && !PyLong_Check(pyVal) && !PyLong_AsLongLong(pyVal))
-		{
-			PyErr_Format(PyExc_TypeError,
-				"VECTOR4 item is not digit.");
-
-			PyErr_PrintEx(0);
-			return false;
-		}
-
-		Py_DECREF(pyVal);
-	}
-
-	return true;
+	return checkVectorItems(pyValue, 4);
 }
 
 //-------------------------------------------------------------------------------------
@@ -1138,13 +1151,7 @@ void UnicodeType::addToStream(MemoryStream* mstream, PyObject* pyValue)
 		return;
 	}
 
-	if (size < 0 || static_cast<uint64>(size) > static_cast<uint64>(std::numeric_limits<ArraySize>::max()))
-	{
-		OUT_TYPE_ERROR("UNICODE");
-		return;
-	}
-
-	mstream->appendBlob(s, static_cast<ArraySize>(size));
+	mstream->appendBlob(s, size);
 }
 
 //-------------------------------------------------------------------------------------
@@ -1213,8 +1220,8 @@ PyObject* PythonType::parseDefaultStr(std::string defaultVal)
 
 		PyObject* mdict = PyModule_GetDict(module); // Borrowed reference.
 		
-		PyObject* result = PyRun_String(const_cast<char*>(defaultVal.c_str()), 
-							Py_eval_input, mdict, mdict);
+		PyObject* result = PyRun_String(const_cast<char*>(defaultVal.c_str()),
+			Py_eval_input, mdict, mdict);
 
 		if (result == NULL)
 		{
@@ -1233,6 +1240,21 @@ void PythonType::addToStream(MemoryStream* mstream, PyObject* pyValue)
 {
 	std::string datas = script::Pickler::pickle(pyValue);
 	mstream->appendBlob(datas);
+}
+
+bool PythonType::tryAddValue(MemoryStream& stream, PyObject* value, bool)
+{
+	// PYTHON 的 isSameType 本身就会 pickle，不能重复执行用户的 __reduce__。
+	if (type() != DATA_TYPE_PYTHON && !isSameType(value))
+	{
+		PyErr_Format(PyExc_TypeError, "invalid value for %s", getName());
+		return false;
+	}
+	std::string data;
+	if (!script::Pickler::tryPickle(value, data))
+		return false;
+	stream.appendBlob(data);
+	return true;
 }
 
 //-------------------------------------------------------------------------------------
@@ -1560,7 +1582,7 @@ void EntityCallType::addToStream(MemoryStream* mstream, PyObject* pyValue)
 				}
 				else
 				{
-					// 某些情况下会为NULL， 例如：使用了weakproxy，而entityCall已经变为NULL了
+					// 某些情况下会为NULL， 例如：使用了weakproxy，而entitycall已经变为NULL了
 					SCRIPT_ERROR_CHECK();
 					id = 0;
 					cid = 0;
@@ -1568,7 +1590,7 @@ void EntityCallType::addToStream(MemoryStream* mstream, PyObject* pyValue)
 			}
 		}
 		
-		// 只能是entityCall
+		// 只能是entitycall
 		if(id == 0)
 		{
 			EntityCallAbstract* pEntityCallAbstract = static_cast<EntityCallAbstract*>(pyValue);
@@ -1602,7 +1624,7 @@ PyObject* EntityCallType::createFromStream(MemoryStream* mstream)
 		{
 			if (entityCallType2ComponentType((ENTITYCALL_TYPE)type) == g_componentType)
 			{
-				PyObject* entity = EntityDef::tryGetEntity(cid, id);
+				PyObject* entity = EntityCall::tryGetEntity(cid, id);
 				if (entity != NULL)
 				{
 					Py_INCREF(entity);
@@ -1726,72 +1748,6 @@ bool FixedArrayType::initialize(XML* xml, TiXmlNode* node, const std::string& pa
 }
 
 //-------------------------------------------------------------------------------------
-bool FixedArrayType::initialize(script::entitydef::DefContext* pDefContext, const std::string& parentName)
-{
-	KBE_ASSERT(pDefContext->type == script::entitydef::DefContext::DC_TYPE_FIXED_ARRAY);
-
-	dataType_ = NULL;
-	std::string strType;
-
-	script::entitydef::DefContext* pDefContextItem = script::entitydef::DefContext::findDefContext(pDefContext->returnType);
-	if (pDefContextItem)
-	{
-		if (pDefContextItem->type == script::entitydef::DefContext::DC_TYPE_FIXED_ARRAY)
-		{
-			FixedArrayType* dataType = new FixedArrayType();
-
-			std::string childName = std::string("_") + parentName + dataType->aliasName() + "_ArrayType";
-			strType += childName;
-
-			if (dataType->initialize(pDefContextItem, childName))
-			{
-				dataType_ = dataType;
-				dataType_->incRef();
-				DataTypes::addDataType(childName, dataType);
-			}
-			else
-			{
-				ERROR_MSG("PyEntityDef::FixedArrayType::initialize: Array is wrong.\n");
-				delete dataType;
-				return false;
-			}
-		}
-		else
-		{
-			goto FIND_IN_DATATYPES;
-		}
-	}
-	else
-	{
-	FIND_IN_DATATYPES:
-		dataType_ = DataTypes::getDataType(pDefContext->returnType, false);
-		if (dataType_ != NULL)
-		{
-			dataType_->incRef();
-		}
-		else
-		{
-			ERROR_MSG(fmt::format("PyEntityDef::registerDefTypes: parse {} error, item({}), not a legal data type, file: \"{}\"\n",
-				pDefContext->moduleName.c_str(), pDefContext->returnType, pDefContext->pyObjectSourceFile));
-
-			return false;
-		}
-	}
-
-	if (dataType_ == NULL)
-	{
-		ERROR_MSG("PyEntityDef::FixedArrayType::initialize: dataType is NULL.\n");
-		return false;
-	}
-
-	strType += pDefContext->returnType;
-	DATATYPE_UID uid = dataType_->id();
-	EntityDef::md5().append((void*)&uid, sizeof(DATATYPE_UID));
-	EntityDef::md5().append((void*)strType.c_str(), (int)strType.size());
-	return true;
-}
-
-//-------------------------------------------------------------------------------------
 bool FixedArrayType::isSameItemType(PyObject* pyValue)
 {
 	return dataType_->isSameType(pyValue);
@@ -1838,6 +1794,26 @@ PyObject* FixedArrayType::parseDefaultStr(std::string defaultVal)
 void FixedArrayType::addToStream(MemoryStream* mstream, PyObject* pyValue)
 {
 	addToStreamEx(mstream, pyValue, false);
+}
+
+bool FixedArrayType::tryAddValue(MemoryStream& stream, PyObject* value, bool onlyPersistents)
+{
+	const auto size = PySequence_Size(value);
+	if (size < 0)
+		return false;
+	if (static_cast<size_t>(size) > UINT32_MAX)
+	{
+		PyErr_SetString(PyExc_OverflowError, "array too large");
+		return false;
+	}
+	stream << static_cast<ArraySize>(size);
+	for (Py_ssize_t i = 0; i < size; ++i)
+	{
+		PyObjectPtr item(PySequence_GetItem(value, i), PyObjectPtr::STEAL_REF);
+		if (!item || !dataType_->tryAddValue(stream, item.get(), onlyPersistents))
+			return false;
+	}
+	return true;
 }
 
 //-------------------------------------------------------------------------------------
@@ -2159,9 +2135,6 @@ bool FixedDictType::initialize(XML* xml, TiXmlNode* node, std::string& parentNam
 				{
 					ERROR_MSG(fmt::format("FixedDictType::initialize: key[{}] did not find type[{}]!\n", 
 						typeName.c_str(), strType.c_str()));
-				
-					dataType->decRef();
-					pDictItemDataType->dataType = NULL;
 					return false;
 				}
 			}
@@ -2196,139 +2169,6 @@ bool FixedDictType::initialize(XML* xml, TiXmlNode* node, std::string& parentNam
 	{
 		ERROR_MSG(fmt::format("FixedDictType::initialize(): FIXED_DICT({}) no keys! \n",
 			this->aliasName()));
-
-		return false;
-	}
-
-	return true;
-}
-
-//-------------------------------------------------------------------------------------
-bool FixedDictType::initialize(script::entitydef::DefContext* pDefContext, const std::string& parentName)
-{
-	KBE_ASSERT(pDefContext->type == script::entitydef::DefContext::DC_TYPE_FIXED_DICT);
-
-	if (pDefContext->implementedByModuleName.size() > 0)
-	{
-		if (g_componentType == CELLAPP_TYPE || g_componentType == BASEAPP_TYPE ||
-			g_componentType == CLIENT_TYPE)
-		{
-			PyObject* implementedBy = pDefContext->implementedBy.get();
-			Py_INCREF(implementedBy);
-
-			if (!setImplModule(implementedBy))
-			{
-				ERROR_MSG(fmt::format("PyEntityDef::FixedDictType::initialize(): FIXED_DICT({}) setImplModule error!, file: \"{}\"!\n",
-					this->aliasName(), pDefContext->pyObjectSourceFile));
-
-				return false;
-			}
-
-			moduleName_ = pDefContext->implementedByModuleName;
-		}
-	}
-
-	script::entitydef::DefContext::DEF_CONTEXTS::iterator propIter = pDefContext->propertys.begin();
-	for (; propIter != pDefContext->propertys.end(); ++propIter)
-	{
-		script::entitydef::DefContext& defContextItem = (*propIter);
-		KBE_ASSERT(defContextItem.type == script::entitydef::DefContext::DC_TYPE_FIXED_ITEM);
-
-		bool persistent = true;
-		if (defContextItem.persistent != -1)
-		{
-			if(defContextItem.persistent <= 0)
-				persistent = false;
-		}
-
-		uint32 databaseLength = defContextItem.databaseLength;
-
- 		script::entitydef::DefContext* pDefContextItemType = script::entitydef::DefContext::findDefContext(defContextItem.returnType);
-		if (pDefContextItemType)
-		{
-			if (pDefContextItemType->type == script::entitydef::DefContext::DC_TYPE_FIXED_ARRAY)
-			{
-				FixedArrayType* dataType = new FixedArrayType();
-				DictItemDataTypePtr pDictItemDataType(new DictItemDataType());
-				pDictItemDataType->dataType = dataType;
-
-				std::string childName = std::string("_") + parentName + std::string("_") + defContextItem.attrName + "_ArrayType";
-				if (dataType->initialize(pDefContextItemType, childName))
-				{
-					DATATYPE_UID uid = dataType->id();
-					EntityDef::md5().append((void*)&uid, sizeof(DATATYPE_UID));
-					EntityDef::md5().append((void*)defContextItem.attrName.c_str(), (int)defContextItem.attrName.size());
-					EntityDef::md5().append((void*)childName.c_str(), (int)childName.size());
-
-					keyTypes_.push_back(std::pair< std::string, DictItemDataTypePtr >(defContextItem.attrName, pDictItemDataType));
-					dataType->incRef();
-
-					if (dataType->getDataType()->type() == DATA_TYPE_ENTITYCALL)
-					{
-						persistent = false;
-					}
-
-					pDictItemDataType->persistent = persistent;
-					pDictItemDataType->databaseLength = databaseLength;
-					EntityDef::md5().append((void*)&persistent, sizeof(bool));
-					EntityDef::md5().append((void*)&databaseLength, sizeof(uint32));
-					DataTypes::addDataType(childName, dataType);
-				}
-				else
-				{
-					dataType->decRef();
-					pDictItemDataType->dataType = NULL;
-					return false;
-				}
-			}
-			else
-			{
-				goto FIND_IN_DATATYPES;
-			}
-		}
-		else
-		{
-		FIND_IN_DATATYPES:
-			DataType* dataType = DataTypes::getDataType(defContextItem.returnType, false);
-			DictItemDataTypePtr pDictItemDataType(new DictItemDataType());
-			pDictItemDataType->dataType = dataType;
-
-			if (dataType != NULL)
-			{
-				DATATYPE_UID uid = dataType->id();
-				EntityDef::md5().append((void*)&uid, sizeof(DATATYPE_UID));
-				EntityDef::md5().append((void*)defContextItem.attrName.c_str(), (int)defContextItem.attrName.size());
-				EntityDef::md5().append((void*)defContextItem.returnType.c_str(), (int)defContextItem.returnType.size());
-
-				keyTypes_.push_back(std::pair< std::string, DictItemDataTypePtr >(defContextItem.attrName, pDictItemDataType));
-				dataType->incRef();
-
-				if (dataType->type() == DATA_TYPE_ENTITYCALL)
-				{
-					persistent = false;
-				}
-
-				pDictItemDataType->persistent = persistent;
-				pDictItemDataType->databaseLength = databaseLength;
-				EntityDef::md5().append((void*)&persistent, sizeof(bool));
-				EntityDef::md5().append((void*)&databaseLength, sizeof(uint32));
-			}
-			else
-			{
-				ERROR_MSG(fmt::format("PyEntityDef::FixedDictType::initialize: {}.{} is not a legal data type[{}], file: \"{}\"!\n",
-					defContextItem.moduleName.c_str(), defContextItem.attrName.c_str(), defContextItem.returnType, defContextItem.pyObjectSourceFile));
-
-				dataType->decRef();
-				pDictItemDataType->dataType = NULL;
-				return false;
-			}
-		}
-	}
-
-	if (keyTypes_.size() == 0)
-	{
-		ERROR_MSG(fmt::format("PyEntityDef::FixedDictType::initialize(): FIXED_DICT({}) no keys!, file: \"{}\"!\n",
-			this->aliasName(), pDefContext->pyObjectSourceFile));
 
 		return false;
 	}
@@ -2536,11 +2376,11 @@ bool FixedDictType::isSameType(PyObject* pyValue)
 	Py_ssize_t dictSize = PyDict_Size(pyValue);
 	if(dictSize != (Py_ssize_t)keyTypes_.size())
 	{
-		PyErr_Format(PyExc_TypeError, 
-			"FIXED_DICT(%s) key does not match! giveKeySize=%d, dictKeySize=%d, dictKeyNames=[%s], notFoundKeys=[%s].", 
-			this->aliasName(), dictSize, keyTypes_.size(), 
+		PyErr_Format(PyExc_TypeError,
+			"FIXED_DICT(%s) key does not match! giveKeySize=%d, dictKeySize=%d, dictKeyNames=[%s], notFoundKeys=[%s].",
+			this->aliasName(), dictSize, keyTypes_.size(),
 			debugInfos().c_str(), getNotFoundKeys(pyValue).c_str());
-
+		
 		PyErr_PrintEx(0);
 		return false;
 	}
@@ -2549,7 +2389,7 @@ bool FixedDictType::isSameType(PyObject* pyValue)
 	for(; iter != keyTypes_.end(); ++iter)
 	{
 		PyObject* pyObject = PyDict_GetItemString(pyValue, const_cast<char*>(iter->first.c_str()));
-		if(pyObject == NULL)
+		if (pyObject == NULL)
 		{
 			PyErr_Format(PyExc_TypeError,
 				"set FIXED_DICT(%s) error! keys[%s] not found, allKeyNames=[%s].",
@@ -2595,6 +2435,49 @@ PyObject* FixedDictType::parseDefaultStr(std::string defaultVal)
 void FixedDictType::addToStream(MemoryStream* mstream, PyObject* pyValue)
 {
 	addToStreamEx(mstream, pyValue, false);
+}
+
+bool FixedDictType::tryAddValue(MemoryStream& stream, PyObject* value, bool onlyPersistents)
+{
+	PyObjectPtr converted;
+	if (hasImpl())
+	{
+		// 常规 impl_getDictFromObj 在转换异常时返回默认对象，这里必须保留原异常。
+		converted = PyObjectPtr(PyObject_CallOneArg(pygetDictFromObj_, value), PyObjectPtr::STEAL_REF);
+		if (!converted)
+			return false;
+		value = converted.get();
+	}
+	if (PyObject_TypeCheck(value, FixedDict::getScriptType()))
+	{
+		auto* dict = static_cast<FixedDict*>(value);
+		if (dict->getDataType()->id() != id())
+		{
+			PyErr_Format(PyExc_TypeError, "incompatible FIXED_DICT(%s)", aliasName());
+			return false;
+		}
+		value = dict->getDictObject();
+	}
+	if (!PyDict_Check(value) || PyDict_Size(value) != static_cast<Py_ssize_t>(keyTypes_.size()))
+	{
+		PyErr_Format(PyExc_TypeError, "invalid FIXED_DICT(%s)", aliasName());
+		return false;
+	}
+	for (const auto& field : keyTypes_)
+	{
+		if (onlyPersistents && !field.second->persistent)
+			continue;
+		// 子项序列化可能重入脚本并修改字典，持有强引用直至本次写入结束。
+		PyObjectPtr item(PyDict_GetItemString(value, field.first.c_str()));
+		if (!item)
+		{
+			PyErr_Format(PyExc_KeyError, "missing field '%s'", field.first.c_str());
+			return false;
+		}
+		if (!field.second->dataType->tryAddValue(stream, item.get(), onlyPersistents))
+			return false;
+	}
+	return true;
 }
 
 //-------------------------------------------------------------------------------------
@@ -2695,6 +2578,8 @@ PyObject* FixedDictType::createFromStreamEx(MemoryStream* mstream, bool onlyPers
 }
 
 //-------------------------------------------------------------------------------------
+// Entity component values use the same descriptor order on every endpoint.
+// 实体组件值在所有端点使用一致的描述顺序，确保 2.8 协议字段稳定。
 EntityComponentType::EntityComponentType(ScriptDefModule* pScriptDefModule, DATATYPE_UID did) :
 	DataType(did),
 	pScriptDefModule_(pScriptDefModule)
@@ -2704,7 +2589,7 @@ EntityComponentType::EntityComponentType(ScriptDefModule* pScriptDefModule, DATA
 //-------------------------------------------------------------------------------------
 EntityComponentType::~EntityComponentType()
 {
-} 
+}
 
 //-------------------------------------------------------------------------------------
 bool EntityComponentType::isSameType(PyObject* pyValue)
@@ -2759,7 +2644,7 @@ bool EntityComponentType::isSameCellDataType(PyObject* pyValue)
 			continue;
 
 		PyObject* pyVal = PyDict_GetItemString(pyValue, propertyDescription->getName());
-		
+
 		if (pyVal)
 		{
 			if (!propertyDescription->getDataType()->isSameType(pyVal))
@@ -2806,7 +2691,20 @@ void EntityComponentType::addToStream(MemoryStream* mstream, PyObject* pyValue)
 }
 
 //-------------------------------------------------------------------------------------
-void EntityComponentType::addPersistentToStream(MemoryStream* mstream, PyObject* pyValue)
+bool EntityComponentType::tryAddValue(MemoryStream& stream, PyObject* value, bool onlyPersistents)
+{
+	if (onlyPersistents)
+		return addPersistentToStream(&stream, value);
+	if (!PyObject_TypeCheck(value, EntityComponent::getScriptType()) ||
+		!static_cast<EntityComponent*>(value)->pPropertyDescription())
+	{
+		PyErr_SetString(PyExc_TypeError, "expected Cell component");
+		return false;
+	}
+	return static_cast<EntityComponent*>(value)->addToServerStream(&stream, value, true);
+}
+
+bool EntityComponentType::addPersistentToStream(MemoryStream* mstream, PyObject* pyValue)
 {
 	if (PyDict_Check(pyValue))
 	{
@@ -2821,29 +2719,26 @@ void EntityComponentType::addPersistentToStream(MemoryStream* mstream, PyObject*
 			if (!propertyDescription->hasCell())
 				continue;
 
-			PyObject* pyVal = PyDict_GetItemString(pyValue, propertyDescription->getName());
-
-			if (pyVal)
+			PyObjectPtr item(PyDict_GetItemString(pyValue, propertyDescription->getName()));
+			if (!item)
 			{
-				propertyDescription->getDataType()->addToStream(mstream, pyVal);
+				PyErr_Format(PyExc_KeyError, "missing component field '%s'", propertyDescription->getName());
+				return false;
 			}
-			else
-			{
-				SCRIPT_ERROR_CHECK();
-
-				ERROR_MSG(fmt::format("EntityComponent::addPersistentToStream: not found property({}), use default values! name={}, utype={}, domain={}.\n",
-					propertyDescription->getName(), pScriptDefModule_ ? pScriptDefModule_->getName() : "", pScriptDefModule_ ? pScriptDefModule_->getUType() : 0,
-					COMPONENT_NAME_EX(CELLAPP_TYPE)));
-
-				propertyDescription->addPersistentToStream(mstream, NULL);
-			}
+			if (!propertyDescription->getDataType()->tryAddPersistentValue(*mstream, item.get()))
+				return false;
 		}
 
-		return;
+		return true;
 	}
 
+	if (!PyObject_TypeCheck(pyValue, EntityComponent::getScriptType()))
+	{
+		PyErr_SetString(PyExc_TypeError, "expected persistent component");
+		return false;
+	}
 	EntityComponent* pEntityComponent = static_cast<EntityComponent*>(pyValue);
-	pEntityComponent->addPersistentToStream(mstream, pyValue);
+	return pEntityComponent->addPersistentToStream(mstream, pyValue);
 }
 
 //-------------------------------------------------------------------------------------
@@ -2882,7 +2777,7 @@ void EntityComponentType::addPersistentToStreamTemplates(ScriptDefModule* pScrip
 	}
 }
 //-------------------------------------------------------------------------------------
-void EntityComponentType::addCellDataToStream(MemoryStream* mstream, uint32 flags, PyObject* pyValue, 
+void EntityComponentType::addCellDataToStream(MemoryStream* mstream, uint32 flags, PyObject* pyValue,
 	ENTITY_ID ownerID, PropertyDescription* parentPropertyDescription, COMPONENT_TYPE sendtoComponentType, bool checkValue)
 {
 	KBE_ASSERT(PyDict_Check(pyValue));
@@ -2923,6 +2818,22 @@ void EntityComponentType::addCellDataToStream(MemoryStream* mstream, uint32 flag
 		{
 			PyObject* pyVal = PyDict_GetItemString(pyValue, propertyDescription->getName());
 
+			if (sendtoComponentType == CELLAPP_TYPE && checkValue)
+			{
+				PyObjectPtr held = pyVal ? PyObjectPtr(pyVal) :
+					PyObjectPtr(propertyDescription->newDefaultVal(), PyObjectPtr::STEAL_REF);
+				if (!held)
+				{
+					if (!PyErr_Occurred())
+						PyErr_Format(PyExc_KeyError, "missing component field '%s'", propertyDescription->getName());
+					return;
+				}
+				if (parentPropertyDescription)
+					(*mstream) << parentPropertyDescription->getUType() << propertyDescription->getUType();
+				if (!propertyDescription->getDataType()->tryAddCellValue(*mstream, held.get()))
+					return;
+				continue;
+			}
 			if (pyVal)
 			{
 				if (checkValue && !propertyDescription->getDataType()->isSameType(pyVal))
@@ -2998,14 +2909,23 @@ void EntityComponentType::addCellDataToStream(MemoryStream* mstream, uint32 flag
 //-------------------------------------------------------------------------------------
 PyObject* EntityComponentType::createFromStream(MemoryStream* mstream)
 {
+	return createFromStream(mstream, nullptr);
+}
+
+PyObject* EntityComponentType::createFromStream(MemoryStream* mstream, PropertyDescription* mount)
+{
 	KBE_ASSERT(EntityDef::context().currEntityID > 0);
 
 	PyObject* pyobj = pScriptDefModule_->createObject();
+	if (!pyobj)
+		return nullptr;
 
 	// 执行Entity的构造函数
 	PyObject* pyEntityComponent = new(pyobj) EntityComponent(EntityDef::context().currEntityID, pScriptDefModule_, EntityDef::context().currComponentType);
 
 	EntityComponent* pEntityComponent = static_cast<EntityComponent*>(pyEntityComponent);
+	// 客户端反序列化期间会调用 onAttached，同类型组件也必须能够区分自己的挂载名。
+	pEntityComponent->pPropertyDescription(mount);
 	return pEntityComponent->createFromStream(mstream);
 }
 
@@ -3054,7 +2974,8 @@ PyObject* EntityComponentType::createCellData()
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* EntityComponentType::createCellDataFromStream(MemoryStream* mstream)
+PyObject* EntityComponentType::createCellDataFromStream(MemoryStream* mstream, ENTITY_PROPERTY_UID parent,
+	const CellDataValueReader* readValue)
 {
 	COMPONENT_TYPE componentType;
 	ENTITY_SCRIPT_UID ComponentDescrsType;
@@ -3063,24 +2984,34 @@ PyObject* EntityComponentType::createCellDataFromStream(MemoryStream* mstream)
 
 	(*mstream) >> componentType >> ownerID >> ComponentDescrsType >> count;
 
-	PyObject* cellDataDict = PyDict_New();
-
 	ScriptDefModule::PROPERTYDESCRIPTION_MAP& propertyDescrs = pScriptDefModule_->getCellPropertyDescriptions();
+	if (parent && (componentType != CELLAPP_TYPE || ownerID != EntityDef::context().currEntityID ||
+		ComponentDescrsType != pScriptDefModule_->getUType() || count != propertyDescrs.size()))
+		return nullptr;
+
+	std::unique_ptr<PyObject, decltype(&Py_DecRef)> cellDataDict(PyDict_New(), Py_DecRef);
+	if (!cellDataDict)
+		return nullptr;
 	ScriptDefModule::PROPERTYDESCRIPTION_MAP::const_iterator iter = propertyDescrs.begin();
 
 	for (; iter != propertyDescrs.end(); ++iter)
 	{
 		PropertyDescription* propertyDescription = iter->second;
 
-		ENTITY_PROPERTY_UID uid;
-		(*mstream) >> uid >> uid;
+		ENTITY_PROPERTY_UID parentUID, uid;
+		(*mstream) >> parentUID >> uid;
 
+		if (parent && (parentUID != parent || uid != propertyDescription->getUType()))
+			return nullptr;
 		KBE_ASSERT(propertyDescription->getUType() == uid);
 
-		PyObject* pyobj = propertyDescription->createFromStream(mstream);
+		PyObject* pyobj = readValue ? (*readValue)(*propertyDescription, *mstream, cellDataDict.get()) :
+			propertyDescription->createFromStream(mstream);
 
 		if (pyobj == NULL)
 		{
+			if (parent)
+				return nullptr;
 			SCRIPT_ERROR_CHECK();
 
 			ERROR_MSG(fmt::format("EntityComponentType::createCellDataFromStream: property({}) error, use default values! name={}, utype={}.\n",
@@ -3089,11 +3020,13 @@ PyObject* EntityComponentType::createCellDataFromStream(MemoryStream* mstream)
 			pyobj = propertyDescription->newDefaultVal();
 		}
 
-		PyDict_SetItemString(cellDataDict, propertyDescription->getName(), pyobj);
+		const int result = PyDict_SetItemString(cellDataDict.get(), propertyDescription->getName(), pyobj);
 		Py_DECREF(pyobj);
+		if (parent && result != 0)
+			return nullptr;
 	}
 
-	return cellDataDict;
+	return cellDataDict.release();
 }
 
 //-------------------------------------------------------------------------------------
@@ -3112,7 +3045,7 @@ PyObject* EntityComponentType::createCellDataFromPersistentStream(MemoryStream* 
 			continue;
 
 		PyObject* pyobj = NULL;
-		
+
 		if(mstream)
 			pyobj = propertyDescription->createFromStream(mstream);
 

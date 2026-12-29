@@ -1,12 +1,17 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+实体组件运行时负责承载组件脚本对象、属性编解码和生命周期关联。
+The entity-component runtime owns component script objects, property serialization, and lifecycle binding.
+*/
 
 
 #include "entity_call.h"
 #include "property.h"
 #include "entity_component_call.h"
+#include "component_lookup.h"
+#include "client_property.h"
 #include "scriptdef_module.h"
 #include "helper/debug_helper.h"
-#include "network/channel.h"	
+#include "network/channel.h"
 #include "pyscript/pickler.h"
 #include "pyscript/py_gc.h"
 #include "entitydef/method.h"
@@ -53,12 +58,17 @@ EntityComponentCall::~EntityComponentCall()
 //-------------------------------------------------------------------------------------
 RemoteEntityMethod* EntityComponentCall::createRemoteMethod(MethodDescription* pMethodDescription)
 {
-	if(__hookCallFuncPtr != NULL)
-	{
-		return (*__hookCallFuncPtr)(pMethodDescription, this);
-	}
-
+	// 1.x 抽象调用层未提供 2.x 组件钩子，因此直接创建远程方法包装器。
+	// The 1.x abstract call layer does not expose the 2.x component hook, so create the remote-method wrapper directly.
 	return new RemoteEntityMethod(pMethodDescription, this);
+}
+
+//-------------------------------------------------------------------------------------
+Network::Channel* EntityComponentCall::getChannel(void)
+{
+	// 父调用对象集中管理本地直达与跨 Base/Cell 转发通道，组件代理只增加协议寻址信息。
+	// The parent call centralizes direct and Base/Cell-forwarded channels; the component proxy only adds protocol addressing data.
+	return pEntityCall_->getChannel();
 }
 
 //-------------------------------------------------------------------------------------
@@ -68,7 +78,7 @@ PyObject* EntityComponentCall::onScriptGetAttribute(PyObject* attr)
 
 	MethodDescription* pMethodDescription = NULL;
 	ScriptDefModule* pScriptDefModule = pComponentScriptDefModule();
-	
+
 	switch(type_)
 	{
 	case ENTITYCALL_TYPE_CELL:
@@ -95,7 +105,7 @@ PyObject* EntityComponentCall::onScriptGetAttribute(PyObject* attr)
 	default:
 		break;
 	};
-	
+
 	if(pMethodDescription != NULL)
 	{
 		if(g_componentType == CLIENT_TYPE || g_componentType == BOTS_TYPE)
@@ -106,7 +116,21 @@ PyObject* EntityComponentCall::onScriptGetAttribute(PyObject* attr)
 
 		return createRemoteMethod(pMethodDescription);
 	}
-	
+
+	// 仅服务端代理允许换端。同一组件类型可多次挂载，必须沿用原挂载的属性 UID。
+	if ((g_componentType == BASEAPP_TYPE || g_componentType == CELLAPP_TYPE) && !isClient())
+	{
+		if (auto* target = pEntityCall_->switchTarget(ccattr))
+		{
+			const bool available = target->isBase() ? pScriptDefModule->hasBase() :
+				target->isCell() ? pScriptDefModule->hasCell() : pScriptDefModule->hasClient();
+			auto* component = available ? new EntityComponentCall(target, pComponentPropertyDescription_) : nullptr;
+			Py_DECREF(target);
+			if (component)
+				return component;
+		}
+	}
+
 	return ScriptObject::onScriptGetAttribute(attr);
 }
 
@@ -136,12 +160,12 @@ void EntityComponentCall::c_str(char* s, size_t size)
 		(type_ == ENTITYCALL_TYPE_CLIENT_VIA_CELL)		? "ClientViaCell" :
 		(type_ == ENTITYCALL_TYPE_CELL_VIA_BASE)		? "CellViaBase" :
 		(type_ == ENTITYCALL_TYPE_CLIENT_VIA_BASE)		? "ClientViaBase" : "???";
-	
+
 	Network::Channel* pChannel = getChannel();
 
-	kbe_snprintf(s, size, "%s id:%d, utype:%u, component=%s[%" PRIu64 "], addr: %s.", 
+	kbe_snprintf(s, size, "%s id:%d, utype:%u, component=%s[%" PRIu64 "], addr: %s.",
 		entitycallName, id_,  utype_,
-		COMPONENT_NAME_EX(ENTITYCALL_COMPONENT_TYPE_MAPPING[type_]), 
+		COMPONENT_NAME_EX(ENTITYCALL_COMPONENT_TYPE_MAPPING[type_]),
 		componentID_, (pChannel && pChannel->pEndPoint()) ? pChannel->addr().c_str() : "None");
 }
 
@@ -166,11 +190,13 @@ ScriptDefModule* EntityComponentCall::pComponentScriptDefModule()
 //-------------------------------------------------------------------------------------
 void EntityComponentCall::newCall(Network::Bundle& bundle)
 {
+	// 先构造不含父 UID 的寻址头，再追加唯一的组件属性 ID，避免转发路径重复写入。
+	// Build the address header without a parent UID, then append the sole component property ID to prevent duplicates during forwarding.
 	newCall_(bundle);
 
-	ScriptDefModule* pScriptDefModule = pComponentScriptDefModule();
-	if (isClient() && pScriptDefModule->usePropertyDescrAlias())
-		bundle << pComponentPropertyDescription_->aliasIDAsUint8();
+	// 挂载属性属于宿主，组件自己的别名开关只对组件内部的字段有效。
+	if (isClient())
+		ClientProperty::writeID(bundle, *pEntityCall_->pScriptDefModule(), pComponentPropertyDescription_);
 	else
 		bundle << pComponentPropertyDescription_->getUType();
 }
@@ -178,44 +204,9 @@ void EntityComponentCall::newCall(Network::Bundle& bundle)
 //-------------------------------------------------------------------------------------
 std::vector<EntityComponentCall*> EntityComponentCall::getComponents(const std::string& name, EntityCall* pEntityCall, ScriptDefModule* pEntityScriptDescrs)
 {
-	std::vector<EntityComponentCall*> founds;
-
-	ScriptDefModule::COMPONENTDESCRIPTION_MAP& componentDescrs = pEntityScriptDescrs->getComponentDescrs();
-
-	ScriptDefModule::COMPONENTDESCRIPTION_MAP::iterator comps_iter = componentDescrs.begin();
-	for (; comps_iter != componentDescrs.end(); ++comps_iter)
-	{
-		if (name != comps_iter->second->getName())
-			continue;
-
-		if (pEntityCall->isBase())
-		{
-			if (!comps_iter->second->hasBase())
-				continue;
-		}
-		else if (pEntityCall->isCell())
-		{
-			if (!comps_iter->second->hasCell())
-				continue;
-		}
-		else
-		{
-			if (!comps_iter->second->hasClient())
-				continue;
-		}
-
-		PyObject* pyObj = PyObject_GetAttrString(pEntityCall, comps_iter->first.c_str());
-		if (pyObj)
-		{
-			founds.push_back((EntityComponentCall*)pyObj);
-		}
-		else
-		{
-			SCRIPT_ERROR_CHECK();
-		}
-	}
-
-	return founds;
+	const COMPONENT_TYPE side = pEntityCall->isBase() ? BASEAPP_TYPE :
+		pEntityCall->isCell() ? CELLAPP_TYPE : CLIENT_TYPE;
+	return ComponentLookup::find<EntityComponentCall>(name, pEntityCall, pEntityScriptDescrs, side);
 }
 
 //-------------------------------------------------------------------------------------

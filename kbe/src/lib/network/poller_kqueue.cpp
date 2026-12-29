@@ -4,6 +4,7 @@
 #include "poller_kqueue.h"
 #include "helper/profile.h"
 #ifdef HAS_KQUEUE
+#include <fcntl.h>
 #include <sys/event.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -46,19 +47,31 @@ KqueuePoller::~KqueuePoller()
 }
 
 //-------------------------------------------------------------------------------------
-bool KqueuePoller::queueTcpSend(int fd, const void* data, int len)
+bool KqueuePoller::queueTcpSend(KBESOCKET fd, const void* data, int len, size_t maxPendingBytes)
 {
-	// 发送入队后启用 EVFILT_WRITE，真正 send 只在 kqueue 报可写时执行。
-	if (!CompletionPoller::queueTcpSend(fd, data, len))
+	if (len <= 0)
+		return true;
+	auto& state = socketStateForFd(fd);
+	const bool alreadyArmed = state.writeRegistration != 0;
+	if (!alreadyArmed && !doRegister(fd, false, true))
 	{
+		cleanupStateIfUnused(fd);
 		return false;
 	}
-
-	return doRegister(fd, false, true);
+	if (CompletionPoller::queueTcpSend(fd, data, len, maxPendingBytes))
+		return true;
+	const int error = errno;
+	if (!alreadyArmed)
+	{
+		doRegister(fd, false, false);
+		cleanupStateIfUnused(fd);
+	}
+	errno = error;
+	return false;
 }
 
 //-------------------------------------------------------------------------------------
-bool KqueuePoller::queueUdpSend(int fd, const void* data, int len, const Address& dstAddr)
+bool KqueuePoller::queueUdpSend(KBESOCKET fd, const void* data, int len, const Address& dstAddr)
 {
 	// UDP/KCP 发送同样由写唤醒驱动，避免 processPendingEvents 主动全局 flush。
 	if (!CompletionPoller::queueUdpSend(fd, data, len, dstAddr))
@@ -70,7 +83,7 @@ bool KqueuePoller::queueUdpSend(int fd, const void* data, int len, const Address
 }
 
 //-------------------------------------------------------------------------------------
-bool KqueuePoller::takeAcceptedSocket(int fd, KBESOCKET& acceptedSocket)
+bool KqueuePoller::takeAcceptedSocket(KBESOCKET fd, KBESOCKET& acceptedSocket)
 {
 	// listener 消费掉 accepted socket 后，accept 队列可能从高水位回落。
 	// kqueue 的背压是通过 EV_DISABLE 停读实现的，所以消费路径必须负责尝试恢复读事件。
@@ -85,7 +98,7 @@ bool KqueuePoller::takeAcceptedSocket(int fd, KBESOCKET& acceptedSocket)
 }
 
 //-------------------------------------------------------------------------------------
-bool KqueuePoller::takeTcpReceivedData(int fd, std::vector<char>& data, bool& disconnected, int& errorCode)
+bool KqueuePoller::takeTcpReceivedData(KBESOCKET fd, std::vector<char>& data, bool& disconnected, int& errorCode)
 {
 	// TCPPacketReceiver 每次 take 都会释放一段 completion 队列容量。
 	// 如果之前因为队列满暂停了 EVFILT_READ，这里按低水位决定是否重新打开。
@@ -100,7 +113,7 @@ bool KqueuePoller::takeTcpReceivedData(int fd, std::vector<char>& data, bool& di
 }
 
 //-------------------------------------------------------------------------------------
-bool KqueuePoller::takeUdpReceivedData(int fd, std::vector<char>& data, Address& srcAddr, int& errorCode)
+bool KqueuePoller::takeUdpReceivedData(KBESOCKET fd, std::vector<char>& data, Address& srcAddr, int& errorCode)
 {
 	// UDP/KCP 小包 burst 更容易触发 item 上限；消费后也要及时恢复 read filter。
 	bool ret = CompletionPoller::takeUdpReceivedData(fd, data, srcAddr, errorCode);
@@ -114,8 +127,26 @@ bool KqueuePoller::takeUdpReceivedData(int fd, std::vector<char>& data, Address&
 }
 
 //-------------------------------------------------------------------------------------
-bool KqueuePoller::doRegister(int fd, bool isRead, bool isRegister)
+bool KqueuePoller::doRegister(KBESOCKET fd, bool isRead, bool isRegister)
 {
+	auto iter = socketStates_.find(fd);
+	if (isRegister && iter == socketStates_.end())
+	{
+		socketStateForFd(fd);
+		iter = socketStates_.find(fd);
+	}
+	const uintptr_t oldRegistration = iter == socketStates_.end() ? 0 :
+		(isRead ? static_cast<uintptr_t>(iter->second->generation) : iter->second->writeRegistration);
+	if (isRegister && oldRegistration != 0)
+		return true;
+	const uintptr_t registration = isRegister ? ++nextRegistration_ : 0;
+	if (!isRegister && iter != socketStates_.end())
+	{
+		if (isRead)
+			iter->second->generation = 0;
+		else
+			iter->second->writeRegistration = 0;
+	}
 	struct kevent change;
 	EV_SET(&change,
 		static_cast<uintptr_t>(fd),
@@ -123,7 +154,7 @@ bool KqueuePoller::doRegister(int fd, bool isRead, bool isRegister)
 		isRegister ? (EV_ADD | EV_ENABLE) : EV_DELETE,
 		0,
 		0,
-		NULL);
+		reinterpret_cast<void*>(registration));
 
 	if (kevent(kqfd_, &change, 1, NULL, 0, NULL) < 0)
 	{
@@ -155,11 +186,25 @@ bool KqueuePoller::doRegister(int fd, bool isRead, bool isRegister)
 		return false;
 	}
 
+	if (isRegister)
+	{
+		if (isRead)
+			iter->second->generation = registration;
+		else
+			iter->second->writeRegistration = registration;
+	}
 	return true;
 }
 
+bool KqueuePoller::matchesRegistration(KBESOCKET fd, bool read, uintptr_t registration) const
+{
+	auto iter = socketStates_.find(fd);
+	return registration != 0 && iter != socketStates_.end() &&
+		(read ? iter->second->generation : iter->second->writeRegistration) == registration;
+}
+
 //-------------------------------------------------------------------------------------
-bool KqueuePoller::setReadEnabled(int fd, SocketState& state, bool enabled)
+bool KqueuePoller::setReadEnabled(KBESOCKET fd, SocketState& state, bool enabled)
 {
 	// kqueue 是 readiness，不是真正的内核 completion。
 	// 当用户态 completion 队列已满时，如果继续保持 EVFILT_READ enabled，
@@ -178,7 +223,7 @@ bool KqueuePoller::setReadEnabled(int fd, SocketState& state, bool enabled)
 		enabled ? EV_ENABLE : EV_DISABLE,
 		0,
 		0,
-		NULL);
+		reinterpret_cast<void*>(static_cast<uintptr_t>(state.generation)));
 
 	if (kevent(kqfd_, &change, 1, NULL, 0, NULL) < 0)
 	{
@@ -203,7 +248,7 @@ bool KqueuePoller::setReadEnabled(int fd, SocketState& state, bool enabled)
 }
 
 //-------------------------------------------------------------------------------------
-void KqueuePoller::updateReadBackpressure(int fd, SocketState& state)
+void KqueuePoller::updateReadBackpressure(KBESOCKET fd, SocketState& state)
 {
 	// 根据不同 socket 类型选择对应队列水位：
 	// listener 看 accepted socket 数，TCP/UDP 看 recv bytes + item。
@@ -261,7 +306,7 @@ void KqueuePoller::updateReadBackpressure(int fd, SocketState& state)
 }
 
 //-------------------------------------------------------------------------------------
-bool KqueuePoller::refreshSocketKind(int fd, SocketState& state)
+bool KqueuePoller::refreshSocketKind(KBESOCKET fd, SocketState& state)
 {
 	// kqueue event 只给 fd/filter，不告诉我们它是 listener、TCP stream 还是 UDP。
 	// fd 复用或 listen 状态刚建立时，kind 可能还没识别；这里集中刷新，避免各分支
@@ -276,7 +321,7 @@ bool KqueuePoller::refreshSocketKind(int fd, SocketState& state)
 }
 
 //-------------------------------------------------------------------------------------
-bool KqueuePoller::isReadEventCurrent(int fd, SocketState& state)
+bool KqueuePoller::isReadEventCurrent(KBESOCKET fd, SocketState& state)
 {
 	// kevent 返回的是一次快照。处理这一批事件的过程中，上层 handler 可能已经注销 fd、
 	// 销毁 channel，甚至 fd 被系统复用。任何读侧 drain/错误转换前都要确认：
@@ -286,33 +331,44 @@ bool KqueuePoller::isReadEventCurrent(int fd, SocketState& state)
 }
 
 //-------------------------------------------------------------------------------------
-bool KqueuePoller::doRegisterForRead(int fd)
+bool KqueuePoller::doRegisterForRead(KBESOCKET fd)
 {
-	// 读注册挂 EVFILT_READ，唤醒后 adapter 只执行一次 accept/recv completion。
+	SocketKind kind = SOCKET_KIND_UNKNOWN;
+	if (!tryDetermineSocketKind(fd, kind))
+		return false;
+	if (kind == SOCKET_KIND_LISTENER)
+	{
+		// 同一次通知可能处理多个连接，最后一次 accept 不能阻塞主循环。
+		const int flags = fcntl(fd, F_GETFL);
+		if (flags < 0 || (!(flags & O_NONBLOCK) && fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0))
+			return false;
+	}
 	SocketState& state = socketStateForFd(fd);
 	state.registeredRead = true;
+	state.kind = kind;
 	state.readBackpressured = false;
 	state.readArmed = false;
-	++state.generation;
 	clearReceivedData(fd);
 
-	if (!tryDetermineSocketKind(state.socket, state.kind))
+	if (!doRegister(fd, true, true))
 	{
+		state.registeredRead = false;
+		cleanupStateIfUnused(fd);
 		return false;
 	}
 
-	return doRegister(fd, true, true);
+	return true;
 }
 
 //-------------------------------------------------------------------------------------
-bool KqueuePoller::doRegisterForWrite(int fd)
+bool KqueuePoller::doRegisterForWrite(KBESOCKET fd)
 {
 	// 写注册挂 EVFILT_WRITE，等待内核确认 socket 可写后再发送队列数据。
 	return doRegister(fd, false, true);
 }
 
 //-------------------------------------------------------------------------------------
-bool KqueuePoller::doDeregisterForRead(int fd)
+bool KqueuePoller::doDeregisterForRead(KBESOCKET fd, bool)
 {
 	// 删除读事件并丢弃还没消费的接收 completion。
 	auto iter = socketStates_.find(fd);
@@ -321,7 +377,6 @@ bool KqueuePoller::doDeregisterForRead(int fd)
 		iter->second->registeredRead = false;
 		iter->second->readBackpressured = false;
 		iter->second->readArmed = false;
-		++iter->second->generation;
 	}
 
 	clearReceivedData(fd);
@@ -331,7 +386,7 @@ bool KqueuePoller::doDeregisterForRead(int fd)
 }
 
 //-------------------------------------------------------------------------------------
-bool KqueuePoller::doDeregisterForWrite(int fd)
+bool KqueuePoller::doDeregisterForWrite(KBESOCKET fd)
 {
 	// 写注销只清理发送队列，不能清掉接收 completion。
 	auto iter = socketStates_.find(fd);
@@ -349,7 +404,7 @@ bool KqueuePoller::doDeregisterForWrite(int fd)
 }
 
 //-------------------------------------------------------------------------------------
-bool KqueuePoller::ensureReadArmed(int fd, SocketState& state)
+bool KqueuePoller::ensureReadArmed(KBESOCKET fd, SocketState& state)
 {
 	// kqueue adapter 没有真正 outstanding read，armed 表示等待下一次 kqueue 唤醒。
 	if (!state.registeredRead || state.readBackpressured)
@@ -368,7 +423,7 @@ bool KqueuePoller::ensureReadArmed(int fd, SocketState& state)
 }
 
 //-------------------------------------------------------------------------------------
-int KqueuePoller::drainAccept(int fd, SocketState& state)
+int KqueuePoller::drainAccept(KBESOCKET fd, SocketState& state)
 {
 	// 一次唤醒只接受有界数量的连接，避免 readiness burst 在 poller 内堆积大量 completion。
 	// triggerRead 会同步进入 ListenerTcpReceiver，并可能注销 listener 或改变 socketStates_。
@@ -420,15 +475,11 @@ int KqueuePoller::drainAccept(int fd, SocketState& state)
 }
 
 //-------------------------------------------------------------------------------------
-int KqueuePoller::drainTcpRead(int fd, SocketState& state)
+int KqueuePoller::drainTcpRead(KBESOCKET fd, SocketState& state, int terminalError)
 {
-	// TCP 一次唤醒读取有界小批量数据，随后只触发一次上层消费。
-	// 这里是 readiness -> completion 的转换点：recv 出来的数据必须先进入
-	// tcpReceived_，上层 TCPPacketReceiver 只从 completion 队列取，不能再直接 recv。
-	SocketState* originalState = &state;
+	const uintptr_t registration = static_cast<uintptr_t>(state.generation);
 	int count = 0;
 	size_t bytesRead = 0;
-	bool shouldTrigger = false;
 
 	for (; count < KQUEUE_TCP_DRAIN_BUDGET && bytesRead < KQUEUE_TCP_DRAIN_BYTES_BUDGET; ++count)
 	{
@@ -441,7 +492,7 @@ int KqueuePoller::drainTcpRead(int fd, SocketState& state)
 		}
 
 		std::vector<char> data(PACKET_MAX_SIZE_TCP);
-		int ret = static_cast<int>(::recv(state.socket, data.data(), data.size(), 0));
+		int ret = static_cast<int>(::recv(state.socket, data.data(), data.size(), MSG_DONTWAIT));
 		if (ret > 0)
 		{
 			data.resize(static_cast<size_t>(ret));
@@ -451,80 +502,38 @@ int KqueuePoller::drainTcpRead(int fd, SocketState& state)
 			}
 
 			bytesRead += static_cast<size_t>(ret);
-			shouldTrigger = true;
+			triggerRead(fd);
+			if (!matchesRegistration(fd, true, registration))
+				return count + 1;
 			continue;
 		}
 
-		if (ret == 0)
-		{
-			setReadEnabled(fd, state, false);
-			data.clear();
-			if (pushTcpReceivedData(fd, data, true, 0))
-			{
-				shouldTrigger = true;
-				++count;
-			}
+		const int error = ret == 0 ? terminalError : errno;
+		if (ret < 0 && error == EINTR)
+			continue;
+		if (ret < 0 && (error == EAGAIN || error == EWOULDBLOCK) && terminalError == 0)
 			break;
-		}
 
-		if (errno != EAGAIN && errno != EWOULDBLOCK)
+		setReadEnabled(fd, state, false);
+		data.clear();
+		const int finalError = terminalError != 0 ? terminalError : error;
+		if (pushTcpReceivedData(fd, data, finalError == 0, finalError))
 		{
-			int errorCode = errno;
-			if (errorCode == ENOTCONN || errorCode == EINVAL || errorCode == ENOTSOCK)
-			{
-				// macOS 上如果 listener 类型识别失败，recv(listener) 会走到这里。
-				// 改按 accept 尝试一次，避免给 listener fd 堆无人消费的 TCP 错误 completion。
-				int accepted = static_cast<int>(::accept(state.socket, NULL, NULL));
-				if (accepted >= 0)
-				{
-					state.kind = SOCKET_KIND_LISTENER;
-					if (pushAcceptedSocket(fd, accepted))
-					{
-						shouldTrigger = true;
-						++count;
-					}
-					break;
-				}
-
-				if (errno == EAGAIN || errno == EWOULDBLOCK)
-				{
-					state.kind = SOCKET_KIND_LISTENER;
-					break;
-				}
-			}
-
-			data.clear();
-			setReadEnabled(fd, state, false);
-			if (pushTcpReceivedData(fd, data, false, errorCode))
-			{
-				shouldTrigger = true;
-				++count;
-			}
-			break;
+			triggerRead(fd);
+			++count;
 		}
-
 		break;
 	}
 
-	if (shouldTrigger)
-	{
-		this->triggerRead(fd);
-	}
-
-	auto currentIter = socketStates_.find(fd);
-	if (currentIter != socketStates_.end() && currentIter->second.get() == originalState)
-	{
-		updateReadBackpressure(fd, *currentIter->second);
-	}
 	return count;
 }
 
 //-------------------------------------------------------------------------------------
-int KqueuePoller::drainUdpRead(int fd, SocketState& state)
+int KqueuePoller::drainUdpRead(KBESOCKET fd, SocketState& state)
 {
 	// UDP 一次唤醒读取有界数量 datagram，防止内部组件启动 burst 放大内存。
 	// UDP 每个 datagram 都是独立 completion，item 上限通常比 bytes 上限更敏感。
-	SocketState* originalState = &state;
+	const uintptr_t registration = static_cast<uintptr_t>(state.generation);
 	int count = 0;
 	for (; count < KQUEUE_UDP_DRAIN_BUDGET; ++count)
 	{
@@ -538,9 +547,9 @@ int KqueuePoller::drainUdpRead(int fd, SocketState& state)
 		sockaddr_in srcAddr;
 		memset(&srcAddr, 0, sizeof(srcAddr));
 		socklen_t srcAddrLen = sizeof(srcAddr);
-		int ret = static_cast<int>(::recvfrom(state.socket, data.data(), data.size(), 0,
+		int ret = static_cast<int>(::recvfrom(state.socket, data.data(), data.size(), MSG_DONTWAIT,
 			reinterpret_cast<sockaddr*>(&srcAddr), &srcAddrLen));
-		if (ret > 0)
+		if (ret >= 0)
 		{
 			data.resize(static_cast<size_t>(ret));
 			if (!pushUdpReceivedData(fd, data, srcAddr, 0))
@@ -548,6 +557,9 @@ int KqueuePoller::drainUdpRead(int fd, SocketState& state)
 				break;
 			}
 
+			triggerRead(fd);
+			if (!matchesRegistration(fd, true, registration))
+				return count + 1;
 			continue;
 		}
 
@@ -560,21 +572,11 @@ int KqueuePoller::drainUdpRead(int fd, SocketState& state)
 		break;
 	}
 
-	if (count > 0)
-	{
-		this->triggerRead(fd);
-	}
-
-	auto currentIter = socketStates_.find(fd);
-	if (currentIter != socketStates_.end() && currentIter->second.get() == originalState)
-	{
-		updateReadBackpressure(fd, *currentIter->second);
-	}
 	return count;
 }
 
 //-------------------------------------------------------------------------------------
-int KqueuePoller::flushPendingSends(int fd, SocketState& state)
+int KqueuePoller::flushPendingSends(KBESOCKET fd, SocketState& state)
 {
 	// adapter 发送队列完成后再触发写通知，保持 Channel::onSendCompleted 时序。
 	// kqueue 写侧仍然使用 EVFILT_WRITE readiness 驱动真实 send/sendto，
@@ -582,41 +584,34 @@ int KqueuePoller::flushPendingSends(int fd, SocketState& state)
 	int count = 0;
 	while (!state.pendingTcpSends.empty())
 	{
-		std::vector<char>& front = state.pendingTcpSends.front();
-		int ret = static_cast<int>(::send(state.socket, front.data(), front.size(), 0));
+		checkTraffic();
+		int ret = static_cast<int>(::send(state.socket, state.pendingTcpSends.frontData(),
+			state.pendingTcpSends.frontSize(), MSG_DONTWAIT));
 		if (ret > 0)
 		{
 			const size_t sent = static_cast<size_t>(ret);
-			state.pendingTcpSendBytes -= sent;
-			if (sent == front.size())
+			state.lastTcpSendProgressTime = timestamp();
+			recordWriteProgress(fd, sent);
+			const bool completedChunk = sent == state.pendingTcpSends.frontSize();
+			state.pendingTcpSends.consumeFront(sent);
+			if (!completedChunk)
 			{
-				state.pendingTcpSends.pop_front();
-			}
-			else
-			{
-				front.erase(front.begin(), front.begin() + sent);
+				++tcpPartialSendCount_;
 				break;
 			}
 			++count;
 			continue;
 		}
 
-		if (errno != EAGAIN && errno != EWOULDBLOCK)
+		const int error = ret == 0 ? EPIPE : errno;
+		if (error == EINTR)
+			continue;
+		if (error != EAGAIN && error != EWOULDBLOCK)
 		{
-			// TCP 发送失败要回到读侧错误路径处理，让 Channel 关闭逻辑和
-			// 原来的 TCPPacketReceiver::checkSocketErrors 保持一致。
-			std::vector<char> empty;
-			if (!pushTcpReceivedData(fd, empty, false, errno))
-			{
-				break;
-			}
-			this->triggerRead(fd);
-			++count;
-			auto currentIter = socketStates_.find(fd);
-			if (currentIter == socketStates_.end() || currentIter->second.get() != &state)
-			{
-				return count;
-			}
+			setReadEnabled(fd, state, false);
+			doDeregisterForWrite(fd);
+			reportTcpSendError(fd, error);
+			return count + 1;
 		}
 		break;
 	}
@@ -624,7 +619,7 @@ int KqueuePoller::flushPendingSends(int fd, SocketState& state)
 	while (!state.pendingUdpSends.empty())
 	{
 		PendingUdpSend& pending = state.pendingUdpSends.front();
-		int ret = static_cast<int>(::sendto(state.socket, pending.data.data(), pending.data.size(), 0,
+		int ret = static_cast<int>(::sendto(state.socket, pending.data.data(), pending.data.size(), MSG_DONTWAIT,
 			reinterpret_cast<sockaddr*>(&pending.dstAddr), sizeof(pending.dstAddr)));
 		if (ret < 0)
 		{
@@ -632,20 +627,25 @@ int KqueuePoller::flushPendingSends(int fd, SocketState& state)
 			{
 				WARNING_MSG(fmt::format("KqueuePoller::flushPendingSends: udp sendto failed on fd {}: {}\n",
 					fd, kbe_strerror()));
-				state.pendingUdpSendBytes -= pending.data.size();
-				state.pendingUdpSends.pop_front();
+				PendingUdpSend failed;
+				dequeueUdpSend(state, failed);
 				++count;
 			}
 			break;
 		}
 
-		state.pendingUdpSendBytes -= pending.data.size();
-		state.pendingUdpSends.pop_front();
+		PendingUdpSend sent;
+		dequeueUdpSend(state, sent);
 		++count;
 	}
 
 	if (state.pendingTcpSends.empty() && state.pendingUdpSends.empty())
 	{
+		// kqueue 的 EVFILT_WRITE 是 level-triggered readiness。
+		// kqueue EVFILT_WRITE is level-triggered readiness.
+		// 队列清空后如果继续保留写 filter，可写 socket 会持续唤醒主循环造成空转。
+		// Once the send queues are empty, keeping the write filter armed spins the loop.
+		doRegister(fd, false, false);
 		state.writeArmed = false;
 		if (this->findForWrite(fd) != NULL)
 		{
@@ -697,51 +697,32 @@ int KqueuePoller::processPendingEvents(double maxWait)
 	int readyCount = 0;
 	for (int i = 0; i < nfds; ++i)
 	{
-		int fd = static_cast<int>(events[i].ident);
-		if ((events[i].flags & EV_ERROR) || (events[i].flags & EV_EOF))
-		{
-			// EV_ERROR/EV_EOF 不能无条件转成 TCP completion。
-			// listener/UDP 没有消费者会取 tcpReceived_；stale fd 也可能已经没有 handler。
-			// 只有确认当前 fd 仍是有效 TCP read 事件时，才把 EOF/error 放进 TCP 队列。
-			auto iter = socketStates_.find(fd);
-			if (iter != socketStates_.end())
-			{
-				SocketState& state = *iter->second;
-				if (events[i].filter == EVFILT_READ && isReadEventCurrent(fd, state) &&
-					state.kind == SOCKET_KIND_TCP)
-				{
-					// kqueue 的 EV_EOF/EV_ERROR 也要转换成 TCP completion，
-					// 否则 completion receiver 只收到一次空 triggerRead，拿不到断开原因。
-					std::vector<char> empty;
-					const int errorCode = (events[i].flags & EV_ERROR) ? static_cast<int>(events[i].data) : 0;
-					setReadEnabled(fd, state, false);
-					if (pushTcpReceivedData(fd, empty, true, errorCode))
-					{
-						this->triggerRead(fd);
-					}
-				}
-				else
-				{
-					this->triggerError(fd);
-				}
-			}
-			else
-			{
-				this->triggerError(fd);
-			}
-			++readyCount;
-		}
-		else if (events[i].filter == EVFILT_READ)
-		{
-			auto iter = socketStates_.find(fd);
-			if (iter == socketStates_.end())
-			{
-				continue;
-			}
+		const auto& event = events[i];
+		const auto fd = static_cast<KBESOCKET>(event.ident);
+		const bool read = event.filter == EVFILT_READ;
+		const auto registration = reinterpret_cast<uintptr_t>(event.udata);
+		if (!matchesRegistration(fd, read, registration))
+			continue;
 
-			SocketState& state = *iter->second;
+		auto& state = *socketStates_.find(fd)->second;
+		const bool eof = (event.flags & EV_EOF) != 0;
+		const bool eventError = (event.flags & EV_ERROR) != 0;
+		const int error = eventError ? static_cast<int>(event.data) :
+			(eof ? static_cast<int>(event.fflags) : 0);
+		if (read)
+		{
 			if (!isReadEventCurrent(fd, state))
+				continue;
+			if (eventError)
 			{
+				if (state.kind == SOCKET_KIND_TCP && error != 0)
+				{
+					setReadEnabled(fd, state, false);
+					std::vector<char> empty;
+					if (pushTcpReceivedData(fd, empty, false, error))
+						triggerRead(fd);
+					++readyCount;
+				}
 				continue;
 			}
 
@@ -755,22 +736,25 @@ int KqueuePoller::processPendingEvents(double maxWait)
 			}
 			else
 			{
-				readyCount += drainTcpRead(fd, state);
+				// EV_EOF 可以和最后一段数据一起出现，先把 socket 里的数据交付完。
+				readyCount += drainTcpRead(fd, state, error);
 			}
 
-			auto currentIter = socketStates_.find(fd);
-			if (currentIter != socketStates_.end())
-			{
-				ensureReadArmed(fd, *currentIter->second);
-			}
+			if (matchesRegistration(fd, true, registration))
+				ensureReadArmed(fd, state);
 		}
-		else if (events[i].filter == EVFILT_WRITE)
+		else if (event.filter == EVFILT_WRITE)
 		{
-			auto iter = socketStates_.find(fd);
-			if (iter != socketStates_.end())
+			if (eventError || eof)
 			{
-				readyCount += flushPendingSends(fd, *iter->second);
+				const bool tcp = !state.pendingTcpSends.empty();
+				doDeregisterForWrite(fd);
+				if (tcp)
+					reportTcpSendError(fd, error != 0 ? error : EPIPE);
+				++readyCount;
 			}
+			else
+				readyCount += flushPendingSends(fd, state);
 		}
 	}
 

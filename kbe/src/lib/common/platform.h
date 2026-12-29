@@ -1,20 +1,38 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_PLATFORM_H
 #define KBE_PLATFORM_H
 
-// common include
+// common include	
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdarg.h>
+#include <stdarg.h> 
 #include <math.h>
-#include <assert.h>
+#include <assert.h> 
 #include <iostream>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
-#include <string>
-#include <cstring>
+#include <string>  
+#include <cstring>  
 #include <vector>
 #include <map>
 #include <list>
@@ -27,32 +45,31 @@
 #include <cctype>
 #include <iterator>
 #include <memory>
-#include <regex>
 #include <unordered_map>
-#include <unordered_set>
 #include "common/strutil.h"
-// windows include
+// windows include	
 #if defined( __WIN32__ ) || defined( WIN32 ) || defined( _WIN32 )
 #pragma warning(disable:4996)
 #pragma warning(disable:4819)
 #pragma warning(disable:4049)
 #pragma warning(disable:4217)
 #include <io.h>
-#include <time.h>
+#include <time.h> 
 #include <chrono>
 //#define FD_SETSIZE 1024
-#ifndef WIN32_LEAN_AND_MEAN
+#ifndef WIN32_LEAN_AND_MEAN 
 #include <winsock2.h>		// 必须在windows.h之前包含， 否则网络模块编译会出错
-#include <mswsock.h>
+#include <ws2tcpip.h>		// IP multicast options and ip_mreq are declared here on MSVC.
+#include <mswsock.h> 
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <windows.h>
+#include <windows.h> 
 #define _SCL_SECURE_NO_WARNINGS
 #else
 // linux include
 #include <errno.h>
 #include <float.h>
-#include <pthread.h>
+#include <pthread.h>	
 #include <fcntl.h>
 #include <unistd.h>
 #include <signal.h>
@@ -63,7 +80,7 @@
 #include <signal.h>
 #include <net/if.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
+#include <netinet/tcp.h> 
 #include <netinet/ip.h>
 #include <arpa/inet.h>
 #include <sys/time.h>
@@ -71,7 +88,9 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
-#include <sys/resource.h>
+#include <sys/resource.h> 
+// linux 专有头文件在 macOS/BSD 上不存在，必须按平台隔离。
+// Linux-only headers do not exist on macOS/BSD and must stay platform-gated.
 #if defined(__linux__)
 #include <linux/types.h>
 #include <linux/errqueue.h>
@@ -94,7 +113,7 @@
 
 /** 定义引擎名字空间 */
 namespace KBEngine
-{
+{ 
 
 /** 定义引擎字节序 */
 #define KBENGINE_LITTLE_ENDIAN							0
@@ -102,9 +121,9 @@ namespace KBEngine
 #if !defined(KBENGINE_ENDIAN)
 #  if defined (USE_BIG_ENDIAN)
 #    define KBENGINE_ENDIAN KBENGINE_BIG_ENDIAN
-#  else
+#  else 
 #    define KBENGINE_ENDIAN KBENGINE_LITTLE_ENDIAN
-#  endif
+#  endif 
 #endif
 
 
@@ -122,16 +141,10 @@ namespace KBEngine
 #  define KBE_PLATFORM PLATFORM_WIN32
 #elif defined( __INTEL_COMPILER )
 #  define KBE_PLATFORM PLATFORM_INTEL
-#elif defined( __APPLE__ ) || defined( __APPLE_CC__ )
+#elif defined( __APPLE_CC__ )
 #  define KBE_PLATFORM PLATFORM_APPLE
 #else
 #  define KBE_PLATFORM PLATFORM_UNIX
-#endif
-
-#if KBE_PLATFORM == PLATFORM_WIN32
-#define KBE_PLATFORM_UNIX_FAMILY 0
-#else
-#define KBE_PLATFORM_UNIX_FAMILY 1
 #endif
 
 #define COMPILER_MICROSOFT 0
@@ -150,12 +163,24 @@ namespace KBEngine
 #  define KBE_COMPILER COMPILER_GNU
 #elif defined( __clang__ )
 #  define KBE_COMPILER COMPILER_CLANG
-
+	
 #else
 #  pragma error "FATAL ERROR: Unknown compiler."
 #endif
 
+// UNIX 家族（Linux/BSD/macOS）统称：网络错误处理等共用 errno 路径。
+// UNIX family (Linux/BSD/macOS): network error handling shares the errno path.
 #if KBE_PLATFORM == PLATFORM_UNIX || KBE_PLATFORM == PLATFORM_APPLE
+#define KBE_PLATFORM_UNIX_FAMILY 1
+#else
+// 非 UNIX 平台（含 Windows）显式定义 0，避免未来 #ifdef 用法产生歧义。
+// Non-UNIX platforms (including Windows) define 0 explicitly so future #ifdef usage cannot misbehave.
+#define KBE_PLATFORM_UNIX_FAMILY 0
+#endif
+
+#if KBE_PLATFORM == PLATFORM_UNIX || KBE_PLATFORM == PLATFORM_APPLE
+// __APPLE__ 兜底：即使 CMake 未传递 HAVE_DARWIN，AppleClang 也会定义 __APPLE__。
+// __APPLE__ is a fallback: AppleClang always defines it even if HAVE_DARWIN is not passed.
 #if defined(HAVE_DARWIN) || defined(__APPLE__)
 #define KBE_PLATFORM_TEXT "MacOSX"
 #define UNIX_FLAVOUR UNIX_FLAVOUR_OSX
@@ -258,19 +283,35 @@ typedef int64													intptr;
 typedef uint64													uintptr;
 
 #ifndef PRI64
+#if KBE_PLATFORM == PLATFORM_APPLE
+#define PRI64													"lld"
+#else
 #define PRI64													"ld"
+#endif
 #endif
 
 #ifndef PRIu64
+#if KBE_PLATFORM == PLATFORM_APPLE
+#define PRIu64													"llu"
+#else
 #define PRIu64													"lu"
+#endif
 #endif
 
 #ifndef PRIx64
+#if KBE_PLATFORM == PLATFORM_APPLE
+#define PRIx64													"llx"
+#else
 #define PRIx64													"lx"
+#endif
 #endif
 
 #ifndef PRIX64
+#if KBE_PLATFORM == PLATFORM_APPLE
+#define PRIX64													"llX"
+#else
 #define PRIX64													"lX"
+#endif
 #endif
 
 #ifndef PRTime
@@ -341,7 +382,7 @@ typedef KBEUnordered_map< std::string, std::string >			SPACE_DATA;												//
 #endif
 	typedef unsigned short										u_int16_t;
 	typedef unsigned long										u_int32_t;
-
+	
 #ifndef IFF_UP
 	enum
 	{
@@ -374,7 +415,7 @@ typedef KBEUnordered_map< std::string, std::string >			SPACE_DATA;												//
 	#define THREAD_MUTEX_INIT(x)								InitializeCriticalSection(&x)
 	#define THREAD_MUTEX_DELETE(x)								DeleteCriticalSection(&x)
 	#define THREAD_MUTEX_LOCK(x)								EnterCriticalSection(&x)
-	#define THREAD_MUTEX_UNLOCK(x)								LeaveCriticalSection(&x)
+	#define THREAD_MUTEX_UNLOCK(x)								LeaveCriticalSection(&x)	
 #else
 	#define THREAD_ID											pthread_t
 	#define THREAD_SINGNAL										pthread_cond_t
@@ -385,7 +426,7 @@ typedef KBEUnordered_map< std::string, std::string >			SPACE_DATA;												//
 	#define THREAD_MUTEX_INIT(x)								pthread_mutex_init (&x, NULL)
 	#define THREAD_MUTEX_DELETE(x)								pthread_mutex_destroy(&x)
 	#define THREAD_MUTEX_LOCK(x)								pthread_mutex_lock(&x)
-	#define THREAD_MUTEX_UNLOCK(x)								pthread_mutex_unlock(&x)
+	#define THREAD_MUTEX_UNLOCK(x)								pthread_mutex_unlock(&x)		
 #endif
 
 /*---------------------------------------------------------------------------------
@@ -486,7 +527,7 @@ inline const T & max( const T & a, const T & b )
 #endif
 
 // 所有名称字符串的最大长度
-#define MAX_NAME 256
+#define MAX_NAME 256	
 
 // ip字符串的最大长度
 #define MAX_IP 256
@@ -509,7 +550,7 @@ inline char* kbe_strerror(int ierrorno = 0)
 		ierrorno = GetLastError();
 
 	static char lpMsgBuf[256] = {0};
-
+	
 	/*
 	FormatMessage(
 		FORMAT_MESSAGE_FROM_SYSTEM |
@@ -520,7 +561,7 @@ inline char* kbe_strerror(int ierrorno = 0)
 		(LPTSTR) &lpMsgBuf,
 		1024,
 		NULL
-	);
+	); 
 	*/
 	kbe_snprintf(lpMsgBuf, 256, "errorno=%d",  ierrorno);
 	return lpMsgBuf;
@@ -605,9 +646,14 @@ inline const char * getUsername()
 	}
 
 	return username;
+#elif defined(__APPLE__)
+	// macOS 的 libc 不提供 cuserid()，改用 getpwuid 读取登录名。
+	// macOS libc does not provide cuserid(); read the login name via getpwuid instead.
+	struct passwd * pw = getpwuid(getuid());
+	return (pw && pw->pw_name) ? pw->pw_name : "";
 #else
-	struct passwd* pwd = getpwuid(getuid());
-	return (pwd && pwd->pw_name) ? pwd->pw_name : "";
+	char * pUsername = cuserid(NULL);
+	return pUsername ? pUsername : "";
 #endif
 }
 
@@ -623,10 +669,10 @@ inline int32 getProcessPID()
 
 /** 获取系统时间(精确到毫秒) */
 #if KBE_PLATFORM == PLATFORM_WIN32
-	inline uint32 getSystemTime()
-	{
+	inline uint32 getSystemTime() 
+	{ 
 		// 注意这个函数windows上只能正确维持49天。
-		return ::GetTickCount();
+		return ::GetTickCount(); 
 	};
 #else
 	inline uint32 getSystemTime()
@@ -651,9 +697,11 @@ inline uint32 getSystemTimeDiff(uint32 oldTime, uint32 newTime)
 }
 
 /* get system time */
-inline void kbe_timeofday(long *sec, long *usec)
+inline void kbe_timeofday(long* sec, long* usec)
 {
-#if KBE_PLATFORM != PLATFORM_WIN32
+// AppleClang 不预定义 __unix，必须显式包含 __APPLE__ 才能走 POSIX 分支。
+// AppleClang does not predefine __unix, so __APPLE__ must be included explicitly to take the POSIX path.
+#if defined(__unix) || defined(__APPLE__)
 	struct timeval time;
 	gettimeofday(&time, NULL);
 	if (sec) *sec = time.tv_sec;
@@ -706,7 +754,7 @@ inline uint64 getTimeMs()
 #endif
 }
 
-/* 产生一个64位的uuid
+/* 产生一个64位的uuid 
 */
 extern COMPONENT_ORDER g_componentGlobalOrder;
 extern COMPONENT_ORDER g_componentGroupOrder;
@@ -725,7 +773,7 @@ inline uint64 genUUID64()
 		tv = now;
 		lastNum = 0;
 	}
-
+	
 	if(g_genuuid_sections <= 0)
 	{
 		// 时间戳32位，随机数16位，16位迭代数（最大为65535-1）
@@ -735,18 +783,18 @@ inline uint64 genUUID64()
 			srand(getSystemTime());
 			rnd = (uint32)(rand() << 16);
 		}
-
+		
 		assert(lastNum < 65535 && "genUUID64(): overflow!");
-
+		
 		return (tv << 32) | rnd | lastNum++;
 	}
 	else
 	{
 		// 时间戳32位，app组ID16位，16位迭代数（最大为65535-1）
 		static uint32 sections = g_genuuid_sections << 16;
-
+		
 		assert(lastNum < 65535 && "genUUID64(): overflow!");
-
+		
 		return (tv << 32) | sections | lastNum++;
 	}
 }
@@ -754,17 +802,17 @@ inline uint64 genUUID64()
 /** sleep 跨平台 */
 #if KBE_PLATFORM == PLATFORM_WIN32
 	inline void sleep(uint32 ms)
-	{
-		::Sleep(ms);
+	{ 
+		::Sleep(ms); 
 	}
 #else
 	inline void sleep(uint32 ms)
-	{
+	{ 
 	  struct timeval tval;
 	  tval.tv_sec	= ms / 1000;
 	  tval.tv_usec	= ( ms * 1000) % 1000000;
 	  select(0, NULL, NULL, NULL, &tval);
-	}
+	}	
 #endif
 
 /** 判断平台是否为小端字节序 */

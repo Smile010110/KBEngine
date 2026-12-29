@@ -1,9 +1,31 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "dbmgr.h"
+#include "db_interface/db_query_result.h"
 #include "dbmgr_interface.h"
+#include "raw_database_command.h"
 #include "dbtasks.h"
+#include "account_request_guard.h"
+#include "server/interfaces_payload_guard.h"
 #include "profile.h"
 #include "interfaces_handler.h"
 #include "sync_app_datas_handler.h"
@@ -14,21 +36,165 @@
 #include "network/udp_packet.h"
 #include "network/message_handler.h"
 #include "thread/threadpool.h"
+#include "server/component_routing_guard.h"
 #include "server/components.h"
+#include "server/asyncio_helper.h"
+#include "server/plugin_runtime.h"
 #include "server/telnet_server.h"
 #include "db_interface/db_interface.h"
 #include "db_mysql/db_interface_mysql.h"
 #include "entitydef/scriptdef_module.h"
-#include "entitydef/py_entitydef.h"
 
 #include "baseapp/baseapp_interface.h"
 #include "cellapp/cellapp_interface.h"
 #include "baseappmgr/baseappmgr_interface.h"
 #include "cellappmgr/cellappmgr_interface.h"
 #include "loginapp/loginapp_interface.h"
-#include <limits>
 
 namespace KBEngine{
+
+namespace
+{
+Components::ComponentInfos* findBoundComponentSource(Network::Channel* pChannel,
+	COMPONENT_TYPE componentType, COMPONENT_ID componentID)
+{
+	if (pChannel == NULL || pChannel->isExternal() || pChannel->isDestroyed() ||
+		componentID == 0)
+	{
+		return NULL;
+	}
+
+	Components::ComponentInfos* sourceInfos =
+		Components::getSingleton().findComponent(componentType, componentID);
+	return Security::isBoundComponentSource(componentID, sourceInfos, pChannel) ?
+		sourceInfos : NULL;
+}
+
+Components::ComponentInfos* findBoundBaseappSource(Network::Channel* pChannel,
+	COMPONENT_ID componentID)
+{
+	return findBoundComponentSource(pChannel, BASEAPP_TYPE, componentID);
+}
+
+bool isExpectedIngressSource(COMPONENT_TYPE expectedType, Network::Channel* pChannel,
+	const char* operation)
+{
+	if (Components::getSingleton().isExpectedComponentChannel(expectedType, pChannel))
+		return true;
+
+	WARNING_MSG(fmt::format("{}: rejected sourceType={}, addr={}.\n",
+		operation, COMPONENT_NAME_EX(expectedType),
+		pChannel != NULL ? pChannel->c_str() : "none"));
+	return false;
+}
+
+InterfacesHandler* findInterfacesHandlerOrWarn(const char* operation)
+{
+	InterfacesHandler* pHandler = Dbmgr::getSingleton().findBestInterfacesHandler();
+	if (pHandler == NULL)
+	{
+		ERROR_MSG(fmt::format("{}: no initialized Interfaces handler is available.\n",
+			operation));
+	}
+
+	return pHandler;
+}
+
+bool validateRawDatabaseCommandStream(MemoryStream& s)
+{
+	const size_t payloadPosition = s.rpos();
+	if (s.length() < RawDatabaseCommand::headerSize)
+		return false;
+
+	ENTITY_ID entityID = 0;
+	uint16 dbInterfaceIndex = 0;
+	COMPONENT_ID componentID = 0;
+	COMPONENT_TYPE componentType = UNKNOWN_COMPONENT_TYPE;
+	CALLBACK_ID callbackID = 0;
+	ArraySize commandSize = 0;
+	s >> entityID >> dbInterfaceIndex >> componentID >> componentType >> callbackID >> commandSize;
+	const bool valid = static_cast<size_t>(commandSize) <= s.length();
+	s.rpos(payloadPosition);
+	return valid;
+}
+
+bool hasRemainingBytes(MemoryStream& s, size_t required)
+{
+	return s.length() >= required;
+}
+
+bool isAllowedRawDatabaseSource(Network::Channel* pChannel,
+	COMPONENT_TYPE componentType, COMPONENT_ID componentID)
+{
+	if (pChannel == NULL)
+		return componentType == DBMGR_TYPE && componentID == g_componentID;
+
+	if (componentType != BASEAPP_TYPE && componentType != CELLAPP_TYPE &&
+		componentType != INTERFACES_TYPE)
+	{
+		return false;
+	}
+
+	return findBoundComponentSource(pChannel, componentType, componentID) != NULL;
+}
+
+bool validateEntityScriptType(const char* operation, ENTITY_SCRIPT_UID scriptType)
+{
+	// 网络入口使用无日志范围检查，避免无效 UID 先触发 EntityDef 的错误日志。
+	// Network ingress uses a silent range check so invalid UIDs do not first trigger EntityDef error logging.
+	const EntityDef::SCRIPT_MODULES& modules = EntityDef::getScriptModules();
+	if (scriptType > 0 && scriptType <= modules.size() && modules[scriptType - 1] != NULL)
+		return true;
+
+	WARNING_MSG(fmt::format("{}: rejected entity script type ID={}.\n",
+		operation, scriptType));
+	return false;
+}
+
+bool validateEntityScriptType(const char* operation, const std::string& scriptType)
+{
+	const EntityDef::SCRIPT_MODULES& modules = EntityDef::getScriptModules();
+	for (EntityDef::SCRIPT_MODULES::const_iterator iter = modules.begin();
+		iter != modules.end(); ++iter)
+	{
+		if (*iter != NULL && scriptType == (*iter)->getName())
+			return true;
+	}
+
+	// 名称来自网络载荷，仅记录长度以防止控制字符或超长值污染日志。
+	// The name comes from the network payload; log only its size to prevent control-character or oversized log injection.
+	WARNING_MSG(fmt::format("{}: rejected entity script type, nameSize={}.\n",
+		operation, scriptType.size()));
+	return false;
+}
+
+bool validateEntityAutoLoadRange(const char* operation, ENTITY_ID start, ENTITY_ID end)
+{
+	// BaseApp 按固定 32 条分页；限制范围可避免负数转换、错误 LIMIT 和超大数据库扫描。
+	// BaseApp pages in fixed batches of 32; bound the range to prevent signed conversion, invalid LIMIT, and huge scans.
+	const ENTITY_ID maxBatchSize = 32;
+	if (start >= 0 && end > start && end - start <= maxBatchSize)
+		return true;
+
+	WARNING_MSG(fmt::format("{}: rejected entity auto-load range, start={}, end={}.\n",
+		operation, start, end));
+	return false;
+}
+
+bool resolveDbInterfaceName(const char* operation, uint16 dbInterfaceIndex, std::string& dbInterfaceName)
+{
+	const char* configuredName = g_kbeSrvConfig.dbInterfaceIndex2dbInterfaceName(dbInterfaceIndex);
+	if (configuredName == NULL || configuredName[0] == '\0')
+	{
+		WARNING_MSG(fmt::format("{}: rejected dbInterfaceIndex={}.\n",
+			operation, dbInterfaceIndex));
+		return false;
+	}
+
+	dbInterfaceName.assign(configuredName);
+	return true;
+}
+}
 
 ServerConfig g_serverConfig;
 KBE_SINGLETON_INIT(Dbmgr);
@@ -101,13 +267,15 @@ ShutdownHandler::CAN_SHUTDOWN_STATE Dbmgr::canShutdown()
 	KBEUnordered_map<std::string, Buffered_DBTasks>::iterator bditer = bufferedDBTasksMaps_.begin();
 	for (; bditer != bufferedDBTasksMaps_.end(); ++bditer)
 	{
-		if (bditer->second.size() > 0)
+		size_t taskCount = 0;
+		const std::string taskNames = bditer->second.getTasksinfos(&taskCount);
+		if (taskCount > 0)
 		{
 			thread::ThreadPool* pThreadPool = DBUtil::pThreadPool(bditer->first);
 			KBE_ASSERT(pThreadPool);
 
 			INFO_MSG(fmt::format("Dbmgr::canShutdown(): Wait for the task to complete, dbInterface={}, tasks{}=[{}], threads={}/{}, threadpoolDestroyed={}!\n",
-				bditer->first, bditer->second.size(), bditer->second.getTasksinfos(), (pThreadPool->currentThreadCount() - pThreadPool->currentFreeThreadCount()),
+				bditer->first, taskCount, taskNames, (pThreadPool->currentThreadCount() - pThreadPool->currentFreeThreadCount()),
 				pThreadPool->currentThreadCount(), pThreadPool->isDestroyed()));
 
 			return ShutdownHandler::CAN_SHUTDOWN_STATE_FALSE;
@@ -213,18 +381,33 @@ void Dbmgr::handleMainTick()
 {
 	AUTO_SCOPED_PROFILE("mainTick");
 	
-	 // time_t t = ::time(NULL);
-	 // static int kbeTime = 0;
-	 // DEBUG_MSG(fmt::format("Dbmgr::handleGameTick[{}]:{}\n", t, ++kbeTime));
+	// time_t t = ::time(NULL);
+	// static int kbeTime = 0;
+	// DEBUG_MSG(fmt::format("Dbmgr::handleGameTick[{}]:{}\n", t, ++kbeTime));
 	
 	threadPool_.onMainThreadTick();
+	// DBMgr 本地 Python 数据库回调在组件空闲时也必须按时释放。
+	// Local Python database callbacks must expire even while no new callback traffic arrives.
+	pyCallbackMgr_.tick();
 	DBUtil::handleMainTick();
 	networkInterface().processChannels(&DbmgrInterface::messageHandlers);
+
+	if (pSyncAppDatasHandler_ != NULL)
+	{
+		// 组件注册消息在 processChannels 中进入，随后立即推进 ready gate，可避免依赖独立 Task 调度造成启动链无声卡住。
+		// Registration messages enter through processChannels; advancing the ready gate here keeps startup ordering explicit.
+		SyncAppDatasHandler* pHandler = pSyncAppDatasHandler_;
+		pHandler->process();
+	}
 }
 
 //-------------------------------------------------------------------------------------
 void Dbmgr::handleCheckStatusTick()
 {
+	const auto expired = pendingDBIDCreations_.expire(timestamp());
+	if (expired)
+		WARNING_MSG(fmt::format("Dbmgr: {} DBID creation receipts timed out.\n", expired));
+
 	// 检查丢失的组件进程，如果在一段时间之内仍然无法发现，需要清理数据库中entitylog
 	if (loseBaseappts_.size() > 0)
 	{
@@ -272,6 +455,13 @@ bool Dbmgr::inInitialize()
 	if (!PythonApp::inInitialize())
 		return false;
 
+	// DBMgr publishes the client protocol digest used by LoginApp. It must build the
+	// same alias table as BaseApp and Bots or identical EntityDefs produce different digests.
+	// DBMgr 负责发布 LoginApp 使用的客户端协议摘要，因此必须与 BaseApp、Bots 使用同一套
+	// 别名表配置，否则相同 EntityDef 会被计算为不同摘要。
+	EntityDef::entityAliasID(ServerConfig::getSingleton().getCellApp().aliasEntityID);
+	EntityDef::entitydefAliasID(ServerConfig::getSingleton().getCellApp().entitydefAliasID);
+
 	std::vector<PyTypeObject*>	scriptBaseTypes;
 	if(!EntityDef::initialize(scriptBaseTypes, componentType_)){
 		return false;
@@ -283,7 +473,8 @@ bool Dbmgr::inInitialize()
 //-------------------------------------------------------------------------------------
 bool Dbmgr::initializeEnd()
 {
-	PythonApp::initializeEnd();
+	if (!PythonApp::initializeEnd())
+		return false;
 
 	// 添加一个timer， 每秒检查一些状态
 	loopCheckTimerHandle_ = this->dispatcher().addTimer(1000000, this,
@@ -304,18 +495,6 @@ bool Dbmgr::initializeEnd()
 	INFO_MSG(fmt::format("Dbmgr::initializeEnd: digest({})\n", 
 		EntityDef::md5().getDigestStr()));
 	
-	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-	//
-	// // 所有脚本都加载完毕
-	// PyObject* pyResult = PyObject_CallMethod(getEntryScript().get(), 
-	// 									const_cast<char*>("onDBMgrReady"), 
-	// 									const_cast<char*>(""));
-	//
-	// if(pyResult != NULL)
-	// 	Py_DECREF(pyResult);
-	// else
-	// 	SCRIPT_ERROR_CHECK();
-
 	pTelnetServer_ = new TelnetServer(&this->dispatcher(), &this->networkInterface());
 	pTelnetServer_->pScript(&this->getScript());
 
@@ -325,36 +504,60 @@ bool Dbmgr::initializeEnd()
 
 	Components::getSingleton().extraData4(pTelnetServer_->port());
 	
-	// return ret && initInterfacesHandler() && initDB();
-	// 先初始化接口和数据库
-	if (ret && initInterfacesHandler() && initDB())
+	if (!ret)
 	{
-		// 所有脚本都加载完毕，在数据库和接口初始化后调用
-		PyObject* pyResult = PyObject_CallMethod(getEntryScript().get(),
-			const_cast<char*>("onDBMgrReady"),
-			const_cast<char*>(""));
-
-		if (pyResult != NULL)
-			Py_DECREF(pyResult);
-		else
-			SCRIPT_ERROR_CHECK();
-
-		return true;
+		ERROR_MSG("Dbmgr::initializeEnd: TelnetServer::start failed.\n");
+		return false;
 	}
 
-	return false;
+	if (!initInterfacesHandler())
+	{
+		ERROR_MSG("Dbmgr::initializeEnd: initInterfacesHandler failed.\n");
+		return false;
+	}
+
+	if (!initDB())
+	{
+		ERROR_MSG("Dbmgr::initializeEnd: initDB failed.\n");
+		return false;
+	}
+
+	// ready 回调可能立即执行数据库操作，因此只能在所有数据库接口成功初始化后公开服务状态。
+	// The ready callback may issue database operations immediately, so service readiness is exposed only after every database interface initializes successfully.
+	{
+		SCOPED_PROFILE(SCRIPTCALL_PROFILE);
+
+		PyObject* pyResult = PyObject_CallMethod(getEntryScript().get(),
+			const_cast<char*>("onDBMgrReady"), const_cast<char*>(""));
+
+		if (pyResult)
+		{
+			// 与其他应用 ready 回调一致，允许脚本返回 coroutine 交给主循环调度。
+			// Match the other application-ready callbacks by submitting a returned coroutine to the main-loop scheduler.
+			AsyncioHelper::submitCoroutine(pyResult);
+			Py_DECREF(pyResult);
+		}
+		else
+		{
+			SCRIPT_ERROR_CHECK();
+		}
+	}
+
+	return PluginRuntime::instance().onComponentReady(true);
 }
 
 //-------------------------------------------------------------------------------------
 bool Dbmgr::installPyModules()
 {
-	return PythonApp::installPyModules() && script::entitydef::installModule("EntityDef");
+	return PythonApp::installPyModules();
 }
 
 //-------------------------------------------------------------------------------------
 bool Dbmgr::uninstallPyModules()
 {
-	return script::entitydef::uninstallModule() && PythonApp::uninstallPyModules();
+	// 实体定义持有 VolatileInfo 等 Python 对象，不能等到解释器关闭后的静态析构才释放。
+	EntityDef::finalise();
+	return PythonApp::uninstallPyModules();
 }
 
 //-------------------------------------------------------------------------------------		
@@ -370,7 +573,7 @@ void Dbmgr::onInstallPyModules()
 		}
 	}
 
-	APPEND_SCRIPT_MODULE_METHOD(module,		executeRawDatabaseCommand,		__py_executeRawDatabaseCommand,		METH_VARARGS,	0);
+	APPEND_SCRIPT_FAST_METHOD(module, executeRawDatabaseCommand, __py_executeRawDatabaseCommand);
 }
 
 //-------------------------------------------------------------------------------------		
@@ -513,7 +716,7 @@ InterfacesHandler* Dbmgr::findBestInterfacesHandler()
 		return NULL;
 
 	static size_t i = 0;
-
+	
 	return pInterfacesHandlers_[i++ % pInterfacesHandlers_.size()];
 }
 
@@ -521,6 +724,13 @@ InterfacesHandler* Dbmgr::findBestInterfacesHandler()
 void Dbmgr::onReqAllocEntityID(Network::Channel* pChannel, COMPONENT_ORDER componentType, COMPONENT_ID componentID)
 {
 	KBEngine::COMPONENT_TYPE ct = static_cast<KBEngine::COMPONENT_TYPE>(componentType);
+	if ((ct != BASEAPP_TYPE && ct != CELLAPP_TYPE) ||
+		findBoundComponentSource(pChannel, ct, componentID) == NULL)
+	{
+		WARNING_MSG(fmt::format("Dbmgr::onReqAllocEntityID: rejected componentType={}, componentID={}, addr={}.\n",
+			componentType, componentID, pChannel != NULL ? pChannel->c_str() : "none"));
+		return;
+	}
 
 	// 获取一个id段 并传输给IDClient
 	std::pair<ENTITY_ID, ENTITY_ID> idRange = idServer_.allocRange();
@@ -544,8 +754,14 @@ void Dbmgr::onRegisterNewApp(Network::Channel* pChannel, int32 uid, std::string&
 	if(pChannel->isExternal())
 		return;
 
-	ServerApp::onRegisterNewApp(pChannel, uid, username, componentType, componentID, globalorderID, grouporderID,
-						intaddr, intport, extaddr, extport, extaddrEx);
+	if (!isGameServerComponentType(componentType) ||
+		!ServerApp::registerNewApp(pChannel, uid, username, componentType, componentID,
+			globalorderID, grouporderID, intaddr, intport, extaddr, extport, extaddrEx))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::onRegisterNewApp: rejected registration componentType={}, componentID={}, uid={}, addr={}.\n",
+			componentType, componentID, uid, pChannel != NULL ? pChannel->c_str() : "none"));
+		return;
+	}
 
 	KBEngine::COMPONENT_TYPE tcomponentType = (KBEngine::COMPONENT_TYPE)componentType;
 	
@@ -559,7 +775,7 @@ void Dbmgr::onRegisterNewApp(Network::Channel* pChannel, int32 uid, std::string&
 		startGlobalOrder = globalorderID;
 
 	if(pSyncAppDatasHandler_ == NULL)
-		pSyncAppDatasHandler_ = new SyncAppDatasHandler(this->networkInterface());
+		pSyncAppDatasHandler_ = new SyncAppDatasHandler();
 
 	// 下一步:
 	// 如果是连接到dbmgr则需要等待接收app初始信息
@@ -608,6 +824,16 @@ void Dbmgr::onRegisterNewApp(Network::Channel* pChannel, int32 uid, std::string&
 				if((*fiter).cid == componentID)
 					continue;
 
+				// 组件记录可能处于连接建立或断连清理窗口，注册广播不能因此终止 DBMgr。
+				// Component records can outlive a usable channel during connect or cleanup; registration broadcast must remain available.
+				if ((*fiter).pChannel == NULL || (*fiter).pChannel->isDestroyed())
+				{
+					WARNING_MSG(fmt::format(
+						"Dbmgr::onRegisterNewApp: skipped unavailable broadcast target, componentType={}, componentID={}.\n",
+						broadcastCpTypes[idx], (*fiter).cid));
+					continue;
+				}
+
 				Network::Bundle* pBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
 				ENTITTAPP_COMMON_NETWORK_MESSAGE(broadcastCpTypes[idx], (*pBundle), onGetEntityAppFromDbmgr);
 				
@@ -624,7 +850,6 @@ void Dbmgr::onRegisterNewApp(Network::Channel* pChannel, int32 uid, std::string&
 							intaddr, intport, extaddr, extport, g_kbeSrvConfig.getConfig().externalAddress);
 				}
 				
-				KBE_ASSERT((*fiter).pChannel != NULL);
 				(*fiter).pChannel->send(pBundle);
 			}
 		}
@@ -634,6 +859,14 @@ void Dbmgr::onRegisterNewApp(Network::Channel* pChannel, int32 uid, std::string&
 //-------------------------------------------------------------------------------------
 void Dbmgr::onGlobalDataClientLogon(Network::Channel* pChannel, COMPONENT_TYPE componentType)
 {
+	if ((componentType != BASEAPP_TYPE && componentType != CELLAPP_TYPE) ||
+		!Components::getSingleton().isExpectedComponentChannel(componentType, pChannel))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::onGlobalDataClientLogon: rejected componentType={}, addr={}.\n",
+			componentType, pChannel->c_str()));
+		return;
+	}
+
 	if(BASEAPP_TYPE == componentType)
 	{
 		pBaseAppData_->onGlobalDataClientLogon(pChannel, componentType);
@@ -671,6 +904,14 @@ void Dbmgr::onBroadcastGlobalDataChanged(Network::Channel* pChannel, KBEngine::M
 
 	s >> componentType;
 
+	if ((componentType != BASEAPP_TYPE && componentType != CELLAPP_TYPE) ||
+		!Components::getSingleton().isExpectedComponentChannel(componentType, pChannel))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::onBroadcastGlobalDataChanged: rejected componentType={}, dataType={}, addr={}.\n",
+			componentType, dataType, pChannel->c_str()));
+		return;
+	}
+
 	switch(dataType)
 	{
 	case GlobalDataServer::GLOBAL_DATA:
@@ -692,7 +933,8 @@ void Dbmgr::onBroadcastGlobalDataChanged(Network::Channel* pChannel, KBEngine::M
 			pCellAppData_->write(pChannel, componentType, key, value);
 		break;
 	default:
-		KBE_ASSERT(false && "dataType error!\n");
+		WARNING_MSG(fmt::format("Dbmgr::onBroadcastGlobalDataChanged: rejected dataType={}, addr={}.\n",
+			dataType, pChannel->c_str()));
 		break;
 	};
 }
@@ -700,52 +942,131 @@ void Dbmgr::onBroadcastGlobalDataChanged(Network::Channel* pChannel, KBEngine::M
 //-------------------------------------------------------------------------------------
 void Dbmgr::reqCreateAccount(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 {
+	if (!isExpectedIngressSource(LOGINAPP_TYPE, pChannel, "Dbmgr::reqCreateAccount"))
+	{
+		s.done();
+		return;
+	}
+
+	if (!AccountRequestGuard::validateCreateAccountStream(s))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::reqCreateAccount: rejected malformed or oversized payload, remaining={}.\n",
+			s.length()));
+		s.done();
+		return;
+	}
+
 	std::string registerName, password, datas;
 	uint8 uatype = 0;
 
 	s >> registerName >> password >> uatype;
 	s.readBlob(datas);
 
-	if(registerName.size() == 0)
+	if (!AccountRequestGuard::isValidAccountName(registerName) ||
+		!AccountRequestGuard::isValidPassword(password) ||
+		!AccountRequestGuard::isValidAccountData(datas) ||
+		!AccountRequestGuard::isValidAccountType(uatype))
 	{
-		ERROR_MSG("Dbmgr::reqCreateAccount: registerName is empty.\n");
+		WARNING_MSG(fmt::format("Dbmgr::reqCreateAccount: rejected fields, registerNameSize={}, passwordSize={}, datasSize={}, accountType={}.\n",
+			registerName.size(), password.size(), datas.size(), uatype));
 		return;
 	}
 
-	findBestInterfacesHandler()->createAccount(pChannel, registerName, password, datas, ACCOUNT_TYPE(uatype));
-	numCreatedAccount_++;
+	InterfacesHandler* pHandler = findInterfacesHandlerOrWarn("Dbmgr::reqCreateAccount");
+	if (pHandler != NULL &&
+		pHandler->createAccount(pChannel, registerName, password, datas, ACCOUNT_TYPE(uatype)))
+	{
+		numCreatedAccount_++;
+	}
 }
 
 //-------------------------------------------------------------------------------------
 void Dbmgr::onCreateAccountCBFromInterfaces(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 {
-	findBestInterfacesHandler()->onCreateAccountCB(s);
+	if (!isExpectedIngressSource(INTERFACES_TYPE, pChannel,
+		"Dbmgr::onCreateAccountCBFromInterfaces"))
+	{
+		s.done();
+		return;
+	}
+	if (!AccountRequestGuard::validateInterfacesCallbackStream(s))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::onCreateAccountCBFromInterfaces: rejected malformed or oversized payload, remaining={}.\n",
+			s.length()));
+		s.done();
+		return;
+	}
+
+	InterfacesHandler* pHandler =
+		findInterfacesHandlerOrWarn("Dbmgr::onCreateAccountCBFromInterfaces");
+	if (pHandler != NULL)
+		pHandler->onCreateAccountCB(pChannel, s);
+	else
+		s.done();
 }
 
 //-------------------------------------------------------------------------------------
-void Dbmgr::onAccountLogin(Network::Channel* pChannel, KBEngine::MemoryStream& s) 
+void Dbmgr::onAccountLogin(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 {
+	if (!isExpectedIngressSource(LOGINAPP_TYPE, pChannel, "Dbmgr::onAccountLogin"))
+	{
+		s.done();
+		return;
+	}
+
+	if (!AccountRequestGuard::validateLoginStream(s))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::onAccountLogin: rejected malformed or oversized payload, remaining={}.\n",
+			s.length()));
+		s.done();
+		return;
+	}
+
 	std::string loginName, password, datas;
 	s >> loginName >> password;
 	s.readBlob(datas);
 
-	if(loginName.size() == 0)
+	if (!AccountRequestGuard::isValidAccountName(loginName) ||
+		!AccountRequestGuard::isValidPassword(password) ||
+		!AccountRequestGuard::isValidAccountData(datas))
 	{
-		ERROR_MSG("Dbmgr::onAccountLogin: loginName is empty.\n");
+		WARNING_MSG(fmt::format("Dbmgr::onAccountLogin: rejected fields, loginNameSize={}, passwordSize={}, datasSize={}.\n",
+			loginName.size(), password.size(), datas.size()));
 		return;
 	}
 
-	findBestInterfacesHandler()->loginAccount(pChannel, loginName, password, datas);
+	InterfacesHandler* pHandler = findInterfacesHandlerOrWarn("Dbmgr::onAccountLogin");
+	if (pHandler != NULL)
+		pHandler->loginAccount(pChannel, loginName, password, datas);
 }
 
 //-------------------------------------------------------------------------------------
-void Dbmgr::onLoginAccountCBBFromInterfaces(Network::Channel* pChannel, KBEngine::MemoryStream& s) 
+void Dbmgr::onLoginAccountCBBFromInterfaces(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 {
-	findBestInterfacesHandler()->onLoginAccountCB(s);
+	if (!isExpectedIngressSource(INTERFACES_TYPE, pChannel,
+		"Dbmgr::onLoginAccountCBBFromInterfaces"))
+	{
+		s.done();
+		return;
+	}
+	if (!AccountRequestGuard::validateInterfacesCallbackStream(s))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::onLoginAccountCBBFromInterfaces: rejected malformed or oversized payload, remaining={}.\n",
+			s.length()));
+		s.done();
+		return;
+	}
+
+	InterfacesHandler* pHandler =
+		findInterfacesHandlerOrWarn("Dbmgr::onLoginAccountCBBFromInterfaces");
+	if (pHandler != NULL)
+		pHandler->onLoginAccountCB(pChannel, s);
+	else
+		s.done();
 }
 
 //-------------------------------------------------------------------------------------
-void Dbmgr::queryAccount(Network::Channel* pChannel, 
+void Dbmgr::queryAccount(Network::Channel* pChannel,
 						 std::string& accountName, 
 						 std::string& password,
 						 bool needCheckPassword,
@@ -755,9 +1076,18 @@ void Dbmgr::queryAccount(Network::Channel* pChannel,
 						 uint32 ip, 
 						 uint16 port)
 {
-	if(accountName.size() == 0)
+	if (findBoundBaseappSource(pChannel, componentID) == NULL || entityID <= 0)
 	{
-		ERROR_MSG("Dbmgr::queryAccount: accountName is empty.\n");
+		WARNING_MSG(fmt::format("Dbmgr::queryAccount: rejected componentID={}, entityID={}, addr={}.\n",
+			componentID, entityID, pChannel != NULL ? pChannel->c_str() : "none"));
+		return;
+	}
+
+	if (!AccountRequestGuard::isValidAccountName(accountName) ||
+		!AccountRequestGuard::isValidPassword(password))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::queryAccount: rejected account fields, accountNameSize={}, passwordSize={}.\n",
+			accountName.size(), password.size()));
 		return;
 	}
 
@@ -788,9 +1118,31 @@ void Dbmgr::onAccountOnline(Network::Channel* pChannel,
 }
 
 //-------------------------------------------------------------------------------------
-void Dbmgr::onEntityOffline(Network::Channel* pChannel, DBID dbid, ENTITY_SCRIPT_UID sid, uint16 dbInterfaceIndex)
+void Dbmgr::onEntityOffline(Network::Channel* pChannel, DBID dbid, ENTITY_SCRIPT_UID sid,
+	COMPONENT_ID componentID, uint16 dbInterfaceIndex)
 {
-	Buffered_DBTasks* pBuffered_DBTasks = findBufferedDBTask(g_kbeSrvConfig.dbInterfaceIndex2dbInterfaceName(dbInterfaceIndex));
+	if (findBoundBaseappSource(pChannel, componentID) == NULL)
+	{
+		WARNING_MSG(fmt::format("Dbmgr::onEntityOffline: rejected componentID={}, dbid={}, addr={}.\n",
+			componentID, dbid, pChannel != NULL ? pChannel->c_str() : "none"));
+		return;
+	}
+
+	if (!Security::isValidPersistentEntityID(dbid))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::onEntityOffline: rejected dbid={}, addr={}.\n",
+			dbid, pChannel != NULL ? pChannel->c_str() : "none"));
+		return;
+	}
+
+	if (!validateEntityScriptType("Dbmgr::onEntityOffline", sid))
+		return;
+
+	std::string dbInterfaceName;
+	if (!resolveDbInterfaceName("Dbmgr::onEntityOffline", dbInterfaceIndex, dbInterfaceName))
+		return;
+
+	Buffered_DBTasks* pBuffered_DBTasks = findBufferedDBTask(dbInterfaceName);
 	if (!pBuffered_DBTasks)
 	{
 		ERROR_MSG(fmt::format("Dbmgr::onEntityOffline: not found dbInterfaceIndex({})!\n", dbInterfaceIndex));
@@ -800,22 +1152,86 @@ void Dbmgr::onEntityOffline(Network::Channel* pChannel, DBID dbid, ENTITY_SCRIPT
 	pBuffered_DBTasks->addTask(new DBTaskEntityOffline(pChannel->addr(), dbid, sid));
 }
 
+bool Dbmgr::trackDBIDCreation(const DBIDCreation& creation)
+{
+	auto* owner = Components::getSingleton().findComponent(BASEAPP_TYPE, creation.owner);
+	auto* channel = owner ? owner->pChannel : nullptr;
+	return channel && !channel->isDestroyed() && !channel->condemn() &&
+		channel->componentID() == creation.owner && channel->sessionEpoch() == creation.ownerSession &&
+		pendingDBIDCreations_.add(creation);
+}
+
+void Dbmgr::rollbackDBIDCreation(const DBIDCreation& creation)
+{
+	std::string name;
+	if (!resolveDbInterfaceName("Dbmgr::rollbackDBIDCreation", creation.dbInterfaceIndex, name))
+		return;
+	auto* tasks = findBufferedDBTask(name);
+	if (!tasks)
+	{
+		ERROR_MSG(fmt::format("Dbmgr::rollbackDBIDCreation: missing task queue for {}.\n", name));
+		return;
+	}
+
+	// 与同一数据库的下一次 DBID 查询串行执行，主线程不直接访问数据库。
+	tasks->addTask(new DBTaskEntityOffline(Network::Address(), creation.dbid, creation.scriptID,
+		creation.owner, creation.entityID));
+}
+
+void Dbmgr::onDBIDCreationResult(Network::Channel* pChannel, ENTITY_ID entityID, DBID dbid, bool created)
+{
+	auto* source = pChannel ? findBoundBaseappSource(pChannel, pChannel->componentID()) : nullptr;
+	if (!source || entityID <= 0 || !dbid)
+		return;
+	auto creation = pendingDBIDCreations_.take(entityID, dbid, source->cid, pChannel->sessionEpoch(), created);
+	if (!creation)
+	{
+		WARNING_MSG(fmt::format("Dbmgr::onDBIDCreationResult: unmatched receipt from {} for entityID={}, dbid={}.\n",
+			source->cid, entityID, dbid));
+		return;
+	}
+	if (!created)
+		rollbackDBIDCreation(*creation);
+}
+
 //-------------------------------------------------------------------------------------
-void Dbmgr::executeRawDatabaseCommand(Network::Channel* pChannel, 
+bool Dbmgr::executeRawDatabaseCommand(Network::Channel* pChannel,
 									  KBEngine::MemoryStream& s)
 {
+	if (!validateRawDatabaseCommandStream(s))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::executeRawDatabaseCommand: rejected truncated payload, remaining={}.\n",
+			s.length()));
+		s.done();
+		return false;
+	}
+
 	ENTITY_ID entityID = -1;
 	s >> entityID;
 
 	uint16 dbInterfaceIndex = 0;
 	s >> dbInterfaceIndex;
 
-	std::string dbInterfaceName = g_kbeSrvConfig.dbInterfaceIndex2dbInterfaceName(dbInterfaceIndex);
-	if (dbInterfaceName.size() == 0)
+	size_t sourcePayloadPosition = s.rpos();
+	COMPONENT_ID sourceComponentID = 0;
+	COMPONENT_TYPE sourceComponentType = UNKNOWN_COMPONENT_TYPE;
+	s >> sourceComponentID >> sourceComponentType;
+	s.rpos(sourcePayloadPosition);
+	if (!isAllowedRawDatabaseSource(
+		pChannel, sourceComponentType, sourceComponentID))
 	{
-		ERROR_MSG(fmt::format("Dbmgr::executeRawDatabaseCommand: not found dbInterface({})!\n", dbInterfaceName));
+		WARNING_MSG(fmt::format("Dbmgr::executeRawDatabaseCommand: rejected componentType={}, componentID={}, addr={}.\n",
+			sourceComponentType, sourceComponentID,
+			pChannel != NULL ? pChannel->c_str() : "local"));
 		s.done();
-		return;
+		return false;
+	}
+
+	std::string dbInterfaceName;
+	if (!resolveDbInterfaceName("Dbmgr::executeRawDatabaseCommand", dbInterfaceIndex, dbInterfaceName))
+	{
+		s.done();
+		return false;
 	}
 
 	if (entityID == -1)
@@ -825,7 +1241,7 @@ void Dbmgr::executeRawDatabaseCommand(Network::Channel* pChannel,
 		{
 			ERROR_MSG(fmt::format("Dbmgr::executeRawDatabaseCommand: not found pThreadPool(dbInterface={})!\n", dbInterfaceName));
 			s.done();
-			return;
+			return false;
 		}
 
 		pThreadPool->addTask(new DBTaskExecuteRawDatabaseCommand(pChannel ? pChannel->addr() : Network::Address::NONE, s));
@@ -837,7 +1253,7 @@ void Dbmgr::executeRawDatabaseCommand(Network::Channel* pChannel,
 		{
 			ERROR_MSG(fmt::format("Dbmgr::executeRawDatabaseCommand: not found pBuffered_DBTasks(dbInterface={})!\n", dbInterfaceName));
 			s.done();
-			return;
+			return false;
 		}
 
 		pBuffered_DBTasks->addTask(new DBTaskExecuteRawDatabaseCommandByEntity(pChannel ? pChannel->addr() : Network::Address::NONE, s, entityID));
@@ -846,90 +1262,27 @@ void Dbmgr::executeRawDatabaseCommand(Network::Channel* pChannel,
 	s.done();
 
 	++numExecuteRawDatabaseCommand_;
+	return true;
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* Dbmgr::__py_executeRawDatabaseCommand(PyObject* self, PyObject* args)
+PyObject* Dbmgr::__py_executeRawDatabaseCommand(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t argCount = PyTuple_Size(args);
-	PyObject* pycallback = NULL;
-	PyObject* pyDBInterfaceName = NULL;
-	int ret = 0;
-	ENTITY_ID eid = -1;
-
-	char* data = NULL;
-	Py_ssize_t size;
-
-	if (argCount == 4)
-		ret = PyArg_ParseTuple(args, "s#|O|i|O", &data, &size, &pycallback, &eid, &pyDBInterfaceName);
-	else if (argCount == 3)
-		ret = PyArg_ParseTuple(args, "s#|O|i", &data, &size, &pycallback, &eid);
-	else if (argCount == 2)
-		ret = PyArg_ParseTuple(args, "s#|O", &data, &size, &pycallback);
-	else if (argCount == 1)
-		ret = PyArg_ParseTuple(args, "s#", &data, &size);
-
-	if (!ret)
+	RawDatabaseCommand command;
+	if (!command.parse(args))
+		return nullptr;
+	auto& app = getSingleton();
+	auto data = MemoryStream::createSmartPoolObj(OBJECTPOOL_POINT);
+	const CALLBACK_ID id = command.callback ? app.callbackMgr().save(command.callback) : 0;
+	command.write(*data->get(), id);
+	if (!app.executeRawDatabaseCommand(nullptr, *data->get()))
 	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::executeRawDatabaseCommand: args error!");
-		PyErr_PrintEx(0);
-		S_Return;
+		if (id)
+			app.callbackMgr().take(id);
+		PyErr_SetString(PyExc_RuntimeError, "executeRawDatabaseCommand: unable to queue command");
+		return nullptr;
 	}
-
-	std::string dbInterfaceName = "default";
-	if (pyDBInterfaceName)
-	{
-		dbInterfaceName = PyUnicode_AsUTF8AndSize(pyDBInterfaceName, NULL);
-
-		if (!g_kbeSrvConfig.dbInterface(dbInterfaceName))
-		{
-			PyErr_Format(PyExc_TypeError, "KBEngine::executeRawDatabaseCommand: args4, incorrect dbInterfaceName(%s)!",
-				dbInterfaceName.c_str());
-
-			PyErr_PrintEx(0);
-			S_Return;
-		}
-	}
-
-	Dbmgr::getSingleton().executeRawDatabaseCommand(data, (uint32)size, pycallback, eid, dbInterfaceName);
 	S_Return;
-}
-
-//-------------------------------------------------------------------------------------
-void Dbmgr::executeRawDatabaseCommand(const char* datas, uint32 size, PyObject* pycallback, ENTITY_ID eid, const std::string& dbInterfaceName)
-{
-	if (datas == NULL)
-	{
-		ERROR_MSG("KBEngine::executeRawDatabaseCommand: execute error!\n");
-		return;
-	}
-
-	int dbInterfaceIndex = g_kbeSrvConfig.dbInterfaceName2dbInterfaceIndex(dbInterfaceName);
-	if (dbInterfaceIndex < 0)
-	{
-		ERROR_MSG(fmt::format("KBEngine::executeRawDatabaseCommand: not found dbInterface({})!\n",
-			dbInterfaceName));
-
-		return;
-	}
-
-	//INFO_MSG(fmt::format("KBEngine::executeRawDatabaseCommand{}:{}.\n", (eid > 0 ? fmt::format("(entityID={})", eid) : ""), datas));
-
-	MemoryStream* pMemoryStream = MemoryStream::createPoolObject(OBJECTPOOL_POINT);
-	(*pMemoryStream) << eid;
-	(*pMemoryStream) << (uint16)dbInterfaceIndex;
-	(*pMemoryStream) << componentID_ << componentType_;
-
-	CALLBACK_ID callbackID = 0;
-
-	if (pycallback && PyCallable_Check(pycallback))
-		callbackID = callbackMgr().save(pycallback);
-
-	(*pMemoryStream) << callbackID;
-	(*pMemoryStream) << size;
-	(*pMemoryStream).append(datas, size);
-	executeRawDatabaseCommand(NULL, *pMemoryStream);
-	MemoryStream::reclaimPoolObject(pMemoryStream);
 }
 
 //-------------------------------------------------------------------------------------
@@ -973,20 +1326,8 @@ void Dbmgr::onExecuteRawDatabaseCommandCB(KBEngine::MemoryStream& s)
 				PyObject* pRow = PyList_New(nfields);
 				for (uint32 j = 0; j < nfields; ++j)
 				{
-					std::string cell;
-					s.readBlob(cell);
-
-					PyObject* pCell = NULL;
-
-					if (cell == "KBE_QUERY_DB_NULL")
-					{
-						Py_INCREF(Py_None);
-						pCell = Py_None;
-					}
-					else
-					{
-						pCell = PyBytes_FromStringAndSize(cell.data(), cell.length());
-					}
+					const auto cell = DBQueryResult::readCell(s);
+					PyObject* pCell = cell ? PyBytes_FromStringAndSize(cell->data(), cell->size()) : Py_NewRef(Py_None);
 
 					PyList_SET_ITEM(pRow, j, pCell);
 				}
@@ -1059,9 +1400,16 @@ void Dbmgr::onExecuteRawDatabaseCommandCB(KBEngine::MemoryStream& s)
 }
 
 //-------------------------------------------------------------------------------------
-void Dbmgr::writeEntity(Network::Channel* pChannel, 
+void Dbmgr::writeEntity(Network::Channel* pChannel,
 						KBEngine::MemoryStream& s)
 {
+	if (!hasRemainingBytes(s, sizeof(COMPONENT_ID) + sizeof(ENTITY_ID) + sizeof(DBID) + sizeof(uint16)))
+	{
+		WARNING_MSG("Dbmgr::writeEntity: rejected incomplete fixed header.\n");
+		s.done();
+		return;
+	}
+
 	ENTITY_ID eid;
 	DBID entityDBID;
 	COMPONENT_ID componentID;
@@ -1069,7 +1417,50 @@ void Dbmgr::writeEntity(Network::Channel* pChannel,
 
 	s >> componentID >> eid >> entityDBID >> dbInterfaceIndex;
 
-	Buffered_DBTasks* pBuffered_DBTasks = findBufferedDBTask(g_kbeSrvConfig.dbInterfaceIndex2dbInterfaceName(dbInterfaceIndex));
+	if (findBoundBaseappSource(pChannel, componentID) == NULL || eid <= 0 ||
+		(entityDBID != 0 && !Security::isValidPersistentEntityID(entityDBID)))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::writeEntity: rejected componentID={}, entityID={}, entityDBID={}, addr={}.\n",
+			componentID, eid, entityDBID, pChannel->c_str()));
+		s.done();
+		return;
+	}
+
+	const size_t entityPayloadPosition = s.rpos();
+	ENTITY_SCRIPT_UID sid = 0;
+	CALLBACK_ID callbackID = 0;
+	int8 shouldAutoLoad = -1;
+	if (s.length() < sizeof(sid) + sizeof(callbackID) + sizeof(shouldAutoLoad))
+	{
+		WARNING_MSG("Dbmgr::writeEntity: rejected incomplete entity write header.\n");
+		s.done();
+		return;
+	}
+
+	s >> sid >> callbackID >> shouldAutoLoad;
+	s.rpos(entityPayloadPosition);
+	if (!validateEntityScriptType("Dbmgr::writeEntity", sid))
+	{
+		s.done();
+		return;
+	}
+
+	if (shouldAutoLoad != -1 && shouldAutoLoad != 0 && shouldAutoLoad != 1)
+	{
+		WARNING_MSG(fmt::format("Dbmgr::writeEntity: rejected shouldAutoLoad={}.\n",
+			shouldAutoLoad));
+		s.done();
+		return;
+	}
+
+	std::string dbInterfaceName;
+	if (!resolveDbInterfaceName("Dbmgr::writeEntity", dbInterfaceIndex, dbInterfaceName))
+	{
+		s.done();
+		return;
+	}
+
+	Buffered_DBTasks* pBuffered_DBTasks = findBufferedDBTask(dbInterfaceName);
 	if (!pBuffered_DBTasks)
 	{
 		ERROR_MSG(fmt::format("Dbmgr::writeEntity: not found dbInterfaceIndex({})!\n", dbInterfaceIndex));
@@ -1086,15 +1477,53 @@ void Dbmgr::writeEntity(Network::Channel* pChannel,
 //-------------------------------------------------------------------------------------
 void Dbmgr::removeEntity(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 {
+	if (!hasRemainingBytes(s, sizeof(uint16) + sizeof(COMPONENT_ID) + sizeof(ENTITY_ID) + sizeof(DBID)))
+	{
+		WARNING_MSG("Dbmgr::removeEntity: rejected incomplete fixed header.\n");
+		s.done();
+		return;
+	}
+
 	ENTITY_ID eid;
 	DBID entityDBID;
 	COMPONENT_ID componentID;
 	uint16 dbInterfaceIndex;
 
 	s >> dbInterfaceIndex >> componentID >> eid >> entityDBID;
-	KBE_ASSERT(entityDBID > 0);
+	if (findBoundBaseappSource(pChannel, componentID) == NULL ||
+		!Security::isValidPersistentEntityID(entityDBID) || eid <= 0)
+	{
+		WARNING_MSG(fmt::format("Dbmgr::removeEntity: rejected componentID={}, entityDBID={}, addr={}.\n",
+			componentID, entityDBID, pChannel->c_str()));
+		s.done();
+		return;
+	}
 
-	Buffered_DBTasks* pBuffered_DBTasks = findBufferedDBTask(g_kbeSrvConfig.dbInterfaceIndex2dbInterfaceName(dbInterfaceIndex));
+	const size_t entityPayloadPosition = s.rpos();
+	ENTITY_SCRIPT_UID sid = 0;
+	if (s.length() < sizeof(sid))
+	{
+		WARNING_MSG("Dbmgr::removeEntity: rejected missing entity script type.\n");
+		s.done();
+		return;
+	}
+
+	s >> sid;
+	s.rpos(entityPayloadPosition);
+	if (!validateEntityScriptType("Dbmgr::removeEntity", sid))
+	{
+		s.done();
+		return;
+	}
+
+	std::string dbInterfaceName;
+	if (!resolveDbInterfaceName("Dbmgr::removeEntity", dbInterfaceIndex, dbInterfaceName))
+	{
+		s.done();
+		return;
+	}
+
+	Buffered_DBTasks* pBuffered_DBTasks = findBufferedDBTask(dbInterfaceName);
 	if (!pBuffered_DBTasks)
 	{
 		ERROR_MSG(fmt::format("Dbmgr::removeEntity: not found dbInterfaceIndex({})!\n", dbInterfaceIndex));
@@ -1120,14 +1549,57 @@ void Dbmgr::entityAutoLoad(Network::Channel* pChannel, KBEngine::MemoryStream& s
 	uint16 dbInterfaceIndex = 0;
 
 	s >> dbInterfaceIndex >> componentID >> entityType >> start >> end;
+	if (findBoundBaseappSource(pChannel, componentID) == NULL)
+	{
+		WARNING_MSG(fmt::format("Dbmgr::entityAutoLoad: rejected unbound componentID={}, addr={}.\n",
+			componentID, pChannel->c_str()));
+		s.done();
+		return;
+	}
 
-	DBUtil::pThreadPool(g_kbeSrvConfig.dbInterfaceIndex2dbInterfaceName(dbInterfaceIndex))->
-		addTask(new DBTaskEntityAutoLoad(pChannel->addr(), componentID, entityType, start, end));
+	if (!validateEntityScriptType("Dbmgr::entityAutoLoad", entityType))
+	{
+		s.done();
+		return;
+	}
+
+	if (!validateEntityAutoLoadRange("Dbmgr::entityAutoLoad", start, end))
+	{
+		s.done();
+		return;
+	}
+
+	std::string dbInterfaceName;
+	if (!resolveDbInterfaceName("Dbmgr::entityAutoLoad", dbInterfaceIndex, dbInterfaceName))
+	{
+		s.done();
+		return;
+	}
+
+	thread::ThreadPool* pThreadPool = DBUtil::pThreadPool(dbInterfaceName);
+	if (pThreadPool == NULL)
+	{
+		WARNING_MSG(fmt::format("Dbmgr::entityAutoLoad: rejected dbInterfaceIndex={}.\n",
+			dbInterfaceIndex));
+		s.done();
+		return;
+	}
+
+	pThreadPool->addTask(new DBTaskEntityAutoLoad(pChannel->addr(), componentID, entityType, start, end));
+	s.done();
 }
 
 //-------------------------------------------------------------------------------------
 void Dbmgr::deleteEntityByDBID(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 {
+	if (!hasRemainingBytes(s, sizeof(uint16) + sizeof(COMPONENT_ID) + sizeof(DBID) +
+		sizeof(CALLBACK_ID) + sizeof(ENTITY_SCRIPT_UID)))
+	{
+		WARNING_MSG("Dbmgr::deleteEntityByDBID: rejected incomplete fixed header.\n");
+		s.done();
+		return;
+	}
+
 	COMPONENT_ID componentID;
 	ENTITY_SCRIPT_UID sid;
 	CALLBACK_ID callbackID = 0;
@@ -1135,15 +1607,48 @@ void Dbmgr::deleteEntityByDBID(Network::Channel* pChannel, KBEngine::MemoryStrea
 	uint16 dbInterfaceIndex = 0;
 
 	s >> dbInterfaceIndex >> componentID >> entityDBID >> callbackID >> sid;
-	KBE_ASSERT(entityDBID > 0);
+	if (findBoundBaseappSource(pChannel, componentID) == NULL ||
+		!Security::isValidPersistentEntityID(entityDBID) ||
+		!validateEntityScriptType("Dbmgr::deleteEntityByDBID", sid))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::deleteEntityByDBID: rejected componentID={}, entityDBID={}, addr={}.\n",
+			componentID, entityDBID, pChannel->c_str()));
+		s.done();
+		return;
+	}
 
-	DBUtil::pThreadPool(g_kbeSrvConfig.dbInterfaceIndex2dbInterfaceName(dbInterfaceIndex))->
-		addTask(new DBTaskDeleteEntityByDBID(pChannel->addr(), componentID, entityDBID, callbackID, sid));
+	std::string dbInterfaceName;
+	if (!resolveDbInterfaceName("Dbmgr::deleteEntityByDBID", dbInterfaceIndex, dbInterfaceName))
+	{
+		s.done();
+		return;
+	}
+
+	thread::ThreadPool* pThreadPool = DBUtil::pThreadPool(dbInterfaceName);
+	if (pThreadPool == NULL)
+	{
+		WARNING_MSG(fmt::format("Dbmgr::deleteEntityByDBID: rejected dbInterfaceIndex={}.\n",
+			dbInterfaceIndex));
+		s.done();
+		return;
+	}
+
+	pThreadPool->addTask(new DBTaskDeleteEntityByDBID(
+		pChannel->addr(), componentID, entityDBID, callbackID, sid));
+	s.done();
 }
 
 //-------------------------------------------------------------------------------------
 void Dbmgr::lookUpEntityByDBID(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 {
+	if (!hasRemainingBytes(s, sizeof(uint16) + sizeof(COMPONENT_ID) + sizeof(DBID) +
+		sizeof(CALLBACK_ID) + sizeof(ENTITY_SCRIPT_UID)))
+	{
+		WARNING_MSG("Dbmgr::lookUpEntityByDBID: rejected incomplete fixed header.\n");
+		s.done();
+		return;
+	}
+
 	COMPONENT_ID componentID;
 	ENTITY_SCRIPT_UID sid;
 	CALLBACK_ID callbackID = 0;
@@ -1151,18 +1656,89 @@ void Dbmgr::lookUpEntityByDBID(Network::Channel* pChannel, KBEngine::MemoryStrea
 	uint16 dbInterfaceIndex = 0;
 
 	s >> dbInterfaceIndex >> componentID >> entityDBID >> callbackID >> sid;
-	KBE_ASSERT(entityDBID > 0);
+	if (findBoundBaseappSource(pChannel, componentID) == NULL ||
+		!Security::isValidPersistentEntityID(entityDBID) ||
+		!validateEntityScriptType("Dbmgr::lookUpEntityByDBID", sid))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::lookUpEntityByDBID: rejected componentID={}, entityDBID={}, addr={}.\n",
+			componentID, entityDBID, pChannel->c_str()));
+		s.done();
+		return;
+	}
 
-	DBUtil::pThreadPool(g_kbeSrvConfig.dbInterfaceIndex2dbInterfaceName(dbInterfaceIndex))->
-		addTask(new DBTaskLookUpEntityByDBID(pChannel->addr(), componentID, entityDBID, callbackID, sid));
+	std::string dbInterfaceName;
+	if (!resolveDbInterfaceName("Dbmgr::lookUpEntityByDBID", dbInterfaceIndex, dbInterfaceName))
+	{
+		s.done();
+		return;
+	}
+
+	thread::ThreadPool* pThreadPool = DBUtil::pThreadPool(dbInterfaceName);
+	if (pThreadPool == NULL)
+	{
+		WARNING_MSG(fmt::format("Dbmgr::lookUpEntityByDBID: rejected dbInterfaceIndex={}.\n",
+			dbInterfaceIndex));
+		s.done();
+		return;
+	}
+
+	pThreadPool->addTask(new DBTaskLookUpEntityByDBID(
+		pChannel->addr(), componentID, entityDBID, callbackID, sid));
+	s.done();
 }
 
 //-------------------------------------------------------------------------------------
 void Dbmgr::queryEntity(Network::Channel* pChannel, uint16 dbInterfaceIndex, COMPONENT_ID componentID, int8 queryMode, DBID dbid,
 	std::string& entityType, CALLBACK_ID callbackID, ENTITY_ID entityID)
 {
-	bufferedDBTasksMaps_[g_kbeSrvConfig.dbInterfaceIndex2dbInterfaceName(dbInterfaceIndex)].
-		addTask(new DBTaskQueryEntity(pChannel->addr(), queryMode, entityType, dbid, componentID, callbackID, entityID));
+	// 消息中的 componentID 是实体的目标进程，不是回调地址。请求方只从已注册的连接获取。
+	auto* requester = pChannel ? findBoundBaseappSource(pChannel, pChannel->componentID()) : nullptr;
+	if (!requester || pChannel->condemn() ||
+		!Security::isValidDatabaseQueryRoute(queryMode, requester->cid, componentID) ||
+		!Security::isValidPersistentEntityID(dbid) ||
+		entityID <= 0 ||
+		!validateEntityScriptType("Dbmgr::queryEntity", entityType))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::queryEntity: rejected componentID={}, queryMode={}, dbid={}, entityID={}, addr={}.\n",
+			componentID, queryMode, dbid, entityID, pChannel ? pChannel->c_str() : "none"));
+		return;
+	}
+
+	const auto fail = [&]()
+	{
+		if (!callbackID)
+			return;
+		auto* reply = DBTaskQueryEntity::newReply(queryMode);
+		(*reply) << componentID << dbInterfaceIndex << entityType << dbid << callbackID << false << entityID << false;
+		pChannel->send(reply);
+	};
+	auto* owner = Components::getSingleton().findComponent(BASEAPP_TYPE, requester->uid, componentID);
+	if (!owner || !owner->pChannel || owner->pChannel->componentID() != componentID ||
+		owner->pChannel->isExternal() || owner->pChannel->isDestroyed() || owner->pChannel->condemn())
+	{
+		WARNING_MSG(fmt::format("Dbmgr::queryEntity: target BaseApp {} unavailable.\n", componentID));
+		fail();
+		return;
+	}
+
+	std::string dbInterfaceName;
+	if (!resolveDbInterfaceName("Dbmgr::queryEntity", dbInterfaceIndex, dbInterfaceName))
+	{
+		fail();
+		return;
+	}
+
+	Buffered_DBTasks* pBufferedDBTasks = findBufferedDBTask(dbInterfaceName);
+	if (pBufferedDBTasks == NULL)
+	{
+		WARNING_MSG(fmt::format("Dbmgr::queryEntity: rejected dbInterfaceIndex={}.\n",
+			dbInterfaceIndex));
+		fail();
+		return;
+	}
+
+	pBufferedDBTasks->addTask(new DBTaskQueryEntity(
+		*pChannel, *owner->pChannel, queryMode, entityType, dbid, callbackID, entityID));
 
 	numQueryEntity_++;
 }
@@ -1170,6 +1746,13 @@ void Dbmgr::queryEntity(Network::Channel* pChannel, uint16 dbInterfaceIndex, COM
 //-------------------------------------------------------------------------------------
 void Dbmgr::syncEntityStreamTemplate(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 {
+	if (!isExpectedIngressSource(BASEAPP_TYPE, pChannel,
+		"Dbmgr::syncEntityStreamTemplate"))
+	{
+		s.done();
+		return;
+	}
+
 	size_t rpos = s.rpos();
 	EntityTables::ENTITY_TABLES_MAP::iterator iter = EntityTables::sEntityTables.begin();
 	for (; iter != EntityTables::sEntityTables.end(); ++iter)
@@ -1177,10 +1760,25 @@ void Dbmgr::syncEntityStreamTemplate(Network::Channel* pChannel, KBEngine::Memor
 		KBEAccountTable* pTable =
 			static_cast<KBEAccountTable*>(iter->second.findKBETable(KBE_TABLE_PERFIX "_accountinfos"));
 
-		KBE_ASSERT(pTable);
+		if (pTable == NULL)
+		{
+			ERROR_MSG(fmt::format("Dbmgr::syncEntityStreamTemplate: rejected missing account table, dbInterface={}.\n",
+				iter->first));
+			s.done();
+			return;
+		}
+	}
 
-		KBE_ASSERT(rpos <= static_cast<size_t>(std::numeric_limits<int>::max()));
-		s.rpos(static_cast<int>(rpos));
+	// Validate every interface first so one malformed backend cannot leave only a
+	// subset of account templates updated.
+	// 先验证全部数据库接口，避免某个后端缺表时只更新了部分账户模板。
+	for (iter = EntityTables::sEntityTables.begin();
+		iter != EntityTables::sEntityTables.end(); ++iter)
+	{
+		KBEAccountTable* pTable =
+			static_cast<KBEAccountTable*>(iter->second.findKBETable(KBE_TABLE_PERFIX "_accountinfos"));
+
+		s.rpos(rpos);
 		pTable->accountDefMemoryStream(s);
 	}
 
@@ -1190,65 +1788,183 @@ void Dbmgr::syncEntityStreamTemplate(Network::Channel* pChannel, KBEngine::Memor
 //-------------------------------------------------------------------------------------
 void Dbmgr::charge(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 {
-	findBestInterfacesHandler()->charge(pChannel, s);
+	if (!isExpectedIngressSource(BASEAPP_TYPE, pChannel, "Dbmgr::charge"))
+	{
+		s.done();
+		return;
+	}
+	if (!InterfacesPayloadGuard::validateChargeRequestStream(s))
+	{
+		WARNING_MSG("Dbmgr::charge: rejected malformed or oversized payload.\n");
+		s.done();
+		return;
+	}
+
+	InterfacesHandler* pHandler = findInterfacesHandlerOrWarn("Dbmgr::charge");
+	if (pHandler != NULL)
+		pHandler->charge(pChannel, s);
+	else
+		s.done();
 }
 
 //-------------------------------------------------------------------------------------
 void Dbmgr::onChargeCB(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 {
-	findBestInterfacesHandler()->onChargeCB(s);
+	if (!isExpectedIngressSource(INTERFACES_TYPE, pChannel, "Dbmgr::onChargeCB"))
+	{
+		s.done();
+		return;
+	}
+	if (!InterfacesPayloadGuard::validateChargeCallbackStream(s))
+	{
+		WARNING_MSG("Dbmgr::onChargeCB: rejected malformed or oversized payload.\n");
+		s.done();
+		return;
+	}
+
+	InterfacesHandler* pHandler = findInterfacesHandlerOrWarn("Dbmgr::onChargeCB");
+	if (pHandler != NULL)
+		pHandler->onChargeCB(pChannel, s);
+	else
+		s.done();
 }
 
 //-------------------------------------------------------------------------------------
 void Dbmgr::eraseClientReq(Network::Channel* pChannel, std::string& logkey)
 {
+	if (!isExpectedIngressSource(LOGINAPP_TYPE, pChannel, "Dbmgr::eraseClientReq"))
+		return;
+	if (!InterfacesPayloadGuard::isValidClientRequestKey(logkey))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::eraseClientReq: rejected keySize={}.\n", logkey.size()));
+		return;
+	}
+
 	std::vector<InterfacesHandler*>::iterator iter = pInterfacesHandlers_.begin();
-	for(; iter != pInterfacesHandlers_.end(); ++iter)
+	for (; iter != pInterfacesHandlers_.end(); ++iter)
 		(*iter)->eraseClientReq(pChannel, logkey);
 }
 
 //-------------------------------------------------------------------------------------
 void Dbmgr::accountActivate(Network::Channel* pChannel, std::string& scode)
 {
-	INFO_MSG(fmt::format("Dbmgr::accountActivate: code={}.\n", scode));
-	findBestInterfacesHandler()->accountActivate(pChannel, scode);
+	if (!isExpectedIngressSource(LOGINAPP_TYPE, pChannel, "Dbmgr::accountActivate"))
+		return;
+	if (!AccountRequestGuard::isValidVerificationCode(scode))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::accountActivate: rejected codeSize={}.\n", scode.size()));
+		return;
+	}
+
+	INFO_MSG("Dbmgr::accountActivate: request received.\n");
+	InterfacesHandler* pHandler = findInterfacesHandlerOrWarn("Dbmgr::accountActivate");
+	if (pHandler != NULL)
+		pHandler->accountActivate(pChannel, scode);
 }
 
 //-------------------------------------------------------------------------------------
 void Dbmgr::accountReqResetPassword(Network::Channel* pChannel, std::string& accountName)
 {
-	INFO_MSG(fmt::format("Dbmgr::accountReqResetPassword: accountName={}.\n", accountName));
-	findBestInterfacesHandler()->accountReqResetPassword(pChannel, accountName);
+	if (!isExpectedIngressSource(LOGINAPP_TYPE, pChannel,
+		"Dbmgr::accountReqResetPassword"))
+	{
+		return;
+	}
+	if (!AccountRequestGuard::isValidAccountName(accountName))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::accountReqResetPassword: rejected accountNameSize={}.\n",
+			accountName.size()));
+		return;
+	}
+
+	INFO_MSG(fmt::format("Dbmgr::accountReqResetPassword: accountNameSize={}.\n", accountName.size()));
+	InterfacesHandler* pHandler = findInterfacesHandlerOrWarn("Dbmgr::accountReqResetPassword");
+	if (pHandler != NULL)
+		pHandler->accountReqResetPassword(pChannel, accountName);
 }
 
 //-------------------------------------------------------------------------------------
 void Dbmgr::accountResetPassword(Network::Channel* pChannel, std::string& accountName, std::string& newpassword, std::string& code)
 {
-	INFO_MSG(fmt::format("Dbmgr::accountResetPassword: accountName={}.\n", accountName));
-	findBestInterfacesHandler()->accountResetPassword(pChannel, accountName, newpassword, code);
+	if (!isExpectedIngressSource(LOGINAPP_TYPE, pChannel, "Dbmgr::accountResetPassword"))
+		return;
+	if (!AccountRequestGuard::isValidAccountName(accountName) ||
+		!AccountRequestGuard::isValidPassword(newpassword) ||
+		!AccountRequestGuard::isValidVerificationCode(code))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::accountResetPassword: rejected fields, accountNameSize={}, newPasswordSize={}, codeSize={}.\n",
+			accountName.size(), newpassword.size(), code.size()));
+		return;
+	}
+
+	INFO_MSG(fmt::format("Dbmgr::accountResetPassword: accountNameSize={}.\n", accountName.size()));
+	InterfacesHandler* pHandler = findInterfacesHandlerOrWarn("Dbmgr::accountResetPassword");
+	if (pHandler != NULL)
+		pHandler->accountResetPassword(pChannel, accountName, newpassword, code);
 }
 
 //-------------------------------------------------------------------------------------
-void Dbmgr::accountReqBindMail(Network::Channel* pChannel, ENTITY_ID entityID, std::string& accountName, 
+void Dbmgr::accountReqBindMail(Network::Channel* pChannel, ENTITY_ID entityID, std::string& accountName,
 							   std::string& password, std::string& email)
 {
-	INFO_MSG(fmt::format("Dbmgr::accountReqBindMail: accountName={}, email={}.\n", accountName, email));
-	findBestInterfacesHandler()->accountReqBindMail(pChannel, entityID, accountName, password, email);
+	if (!isExpectedIngressSource(BASEAPP_TYPE, pChannel, "Dbmgr::accountReqBindMail"))
+		return;
+	if (entityID <= 0 || !AccountRequestGuard::isValidAccountName(accountName) ||
+		!AccountRequestGuard::isValidPassword(password) ||
+		!AccountRequestGuard::isValidAccountName(email))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::accountReqBindMail: rejected fields, entityID={}, accountNameSize={}, passwordSize={}, emailSize={}.\n",
+			entityID, accountName.size(), password.size(), email.size()));
+		return;
+	}
+
+	// This path handles both account identifiers and destination email addresses;
+	// never persist either value in logs. 此路径同时处理账户标识和目标邮箱，日志不得保留其内容。
+	INFO_MSG(fmt::format("Dbmgr::accountReqBindMail: accountNameSize={}, emailSize={}.\n",
+		accountName.size(), email.size()));
+	InterfacesHandler* pHandler = findInterfacesHandlerOrWarn("Dbmgr::accountReqBindMail");
+	if (pHandler != NULL)
+		pHandler->accountReqBindMail(pChannel, entityID, accountName, password, email);
 }
 
 //-------------------------------------------------------------------------------------
 void Dbmgr::accountBindMail(Network::Channel* pChannel, std::string& username, std::string& scode)
 {
-	INFO_MSG(fmt::format("Dbmgr::accountBindMail: username={}, scode={}.\n", username, scode));
-	findBestInterfacesHandler()->accountBindMail(pChannel, username, scode);
+	if (!isExpectedIngressSource(LOGINAPP_TYPE, pChannel, "Dbmgr::accountBindMail"))
+		return;
+	if (!AccountRequestGuard::isValidAccountName(username) ||
+		!AccountRequestGuard::isValidVerificationCode(scode))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::accountBindMail: rejected fields, usernameSize={}, codeSize={}.\n",
+			username.size(), scode.size()));
+		return;
+	}
+
+	INFO_MSG(fmt::format("Dbmgr::accountBindMail: usernameSize={}.\n", username.size()));
+	InterfacesHandler* pHandler = findInterfacesHandlerOrWarn("Dbmgr::accountBindMail");
+	if (pHandler != NULL)
+		pHandler->accountBindMail(pChannel, username, scode);
 }
 
 //-------------------------------------------------------------------------------------
-void Dbmgr::accountNewPassword(Network::Channel* pChannel, ENTITY_ID entityID, std::string& accountName, 
+void Dbmgr::accountNewPassword(Network::Channel* pChannel, ENTITY_ID entityID, std::string& accountName,
 							   std::string& password, std::string& newpassword)
 {
-	INFO_MSG(fmt::format("Dbmgr::accountNewPassword: accountName={}.\n", accountName));
-	findBestInterfacesHandler()->accountNewPassword(pChannel, entityID, accountName, password, newpassword);
+	if (!isExpectedIngressSource(BASEAPP_TYPE, pChannel, "Dbmgr::accountNewPassword"))
+		return;
+	if (entityID <= 0 || !AccountRequestGuard::isValidAccountName(accountName) ||
+		!AccountRequestGuard::isValidPassword(password) ||
+		!AccountRequestGuard::isValidPassword(newpassword))
+	{
+		WARNING_MSG(fmt::format("Dbmgr::accountNewPassword: rejected fields, entityID={}, accountNameSize={}, oldPasswordSize={}, newPasswordSize={}.\n",
+			entityID, accountName.size(), password.size(), newpassword.size()));
+		return;
+	}
+
+	INFO_MSG(fmt::format("Dbmgr::accountNewPassword: accountNameSize={}.\n", accountName.size()));
+	InterfacesHandler* pHandler = findInterfacesHandlerOrWarn("Dbmgr::accountNewPassword");
+	if (pHandler != NULL)
+		pHandler->accountNewPassword(pChannel, entityID, accountName, password, newpassword);
 }
 
 //-------------------------------------------------------------------------------------
@@ -1298,7 +2014,7 @@ void Dbmgr::onChannelDeregister(Network::Channel * pChannel)
 			}
 		}
 	}
-	
+
 	ServerApp::onChannelDeregister(pChannel);
 }
 

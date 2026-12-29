@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "event_dispatcher.h"
@@ -29,6 +47,14 @@ EventDispatcher::EventDispatcher() :
 {
 	pPoller_ = EventPoller::create();
 	pErrorReporter_ = new ErrorReporter(*this);
+
+	// 记录每个 dispatcher 实际使用的后端，避免平台迁移时只看编译选项而误判运行模型。
+	// Record the backend actually used by each dispatcher so platform migrations do not rely on build flags alone.
+	if (pPoller_ != NULL)
+	{
+		INFO_MSG(fmt::format("EventDispatcher: using IO model {} (completion={}).\n",
+			pPoller_->ioModelName(), pPoller_->supportsCompletion() ? "true" : "false"));
+	}
 }
 
 //-------------------------------------------------------------------------------------
@@ -56,27 +82,27 @@ EventPoller* EventDispatcher::createPoller()
 }
 
 //-------------------------------------------------------------------------------------
-bool EventDispatcher::registerReadFileDescriptor(int fd,
+bool EventDispatcher::registerReadFileDescriptor(KBESOCKET fd,
 	InputNotificationHandler * handler)
 {
 	return pPoller_->registerForRead(fd, handler);
 }
 
 //-------------------------------------------------------------------------------------
-bool EventDispatcher::registerWriteFileDescriptor(int fd,
+bool EventDispatcher::registerWriteFileDescriptor(KBESOCKET fd,
 	OutputNotificationHandler * handler)
 {
 	return pPoller_->registerForWrite(fd, handler);
 }
 
 //-------------------------------------------------------------------------------------
-bool EventDispatcher::deregisterReadFileDescriptor(int fd)
+bool EventDispatcher::deregisterReadFileDescriptor(KBESOCKET fd)
 {
 	return pPoller_->deregisterForRead(fd);
 }
 
 //-------------------------------------------------------------------------------------
-bool EventDispatcher::deregisterWriteFileDescriptor(int fd)
+bool EventDispatcher::deregisterWriteFileDescriptor(KBESOCKET fd)
 {
 	return pPoller_->deregisterForWrite(fd);
 }
@@ -116,6 +142,13 @@ void EventDispatcher::clearSpareTime()
 }
 
 //-------------------------------------------------------------------------------------
+uint64 EventDispatcher::systemTimerMaxLatenessMicros() const
+{
+	return static_cast<uint64>((static_cast<double>(pTimers_->maxLateness()) * 1000000.0) /
+		stampsPerSecondD());
+}
+
+//-------------------------------------------------------------------------------------
 void EventDispatcher::addTask(Task * pTask)
 {
 	pTasks_->add(pTask);
@@ -151,7 +184,9 @@ void EventDispatcher::processTasks()
 void EventDispatcher::processTimers()
 {
 	AUTO_SCOPED_PROFILE("callSystemTimers")
-	numTimerCalls_ += pTimers_->process(timestamp());
+	// 每轮保留网络轮询机会；过期周期 Timer 会跳过陈旧周期，不会在后续轮次补跑。
+	// Preserve a network-poll opportunity each round; overdue periodic timers skip stale intervals instead of replaying them later.
+	numTimerCalls_ += pTimers_->process(timestamp(), 256);
 }
 
 //-------------------------------------------------------------------------------------

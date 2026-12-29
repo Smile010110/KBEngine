@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_PY_FILE_DESCRIPTOR_H
 #define KBE_PY_FILE_DESCRIPTOR_H
@@ -15,99 +33,84 @@ typedef SmartPointer<PyObject> PyObjectPtr;
 class PyFileDescriptor : public Network::InputNotificationHandler, public Network::OutputNotificationHandler
 {
 public:
-	// 旧 readiness 兼容对象构造函数。
-	// 当前脚本层 registerReadFileDescriptor/registerWriteFileDescriptor 已废弃并直接报错，
-	// 但 C++ 类仍保留这个构造函数，避免内部旧路径或后续兼容代码需要普通 fd 通知对象时
-	// 大面积调整类结构。
-	PyFileDescriptor(int fd, PyObject* pyCallback, bool write);
-
-	// 新 completion 读侧构造函数。
-	// accept=true 表示 listener fd：底层完成 accept 后回调脚本 onAccept(listenerFD, clientFD, errorCode)。
-	// accept=false 表示已连接 TCP fd：底层完成 recv 后回调脚本 onRead(fd, data, errorCode)。
-	// reserved 仅用于区分此构造函数和旧 bool write 构造函数，调用方传 0。
-	PyFileDescriptor(int fd, PyObject* pyCallback, bool accept, int reserved);
+	PyFileDescriptor(KBESOCKET fd, PyObject* pyCallback, bool write);
+	PyFileDescriptor(KBESOCKET fd, PyObject* pyCallback, bool accept, int reserved);
 	virtual ~PyFileDescriptor();
-
+	
 	/**
-		脚本请求(注册/注销)文件描述符。
-
-		旧接口:
-			registerReadFileDescriptor / registerWriteFileDescriptor
-			deregisterReadFileDescriptor / deregisterWriteFileDescriptor
-		已经不再提供 readiness 语义，只保留名字用于给旧脚本明确报错，引导迁移到 completion API。
-
-		新接口:
-			registerAcceptFileDescriptor(listenerFD, onAccept)
-			deregisterAcceptFileDescriptor(listenerFD)
-			registerReadDataFileDescriptor(fd, onRead)
-			deregisterReadDataFileDescriptor(fd)
-			writeFileDescriptor(fd, data, onWriteComplete)
-
-		脚本回调签名:
-			onAccept(listenerFD, clientFD, errorCode)
-			onRead(fd, data, errorCode)
-			onWriteComplete(fd, bytesWritten, errorCode)
+		旧 readiness 名称保留用于给迁移中的脚本返回明确错误；实际 IO 必须使用 completion API。
+		Legacy readiness names remain only to return explicit migration errors; actual IO must use completion APIs.
 	*/
 	static PyObject* __py_registerReadFileDescriptor(PyObject* self, PyObject* args);
 	static PyObject* __py_registerWriteFileDescriptor(PyObject* self, PyObject* args);
 	static PyObject* __py_deregisterReadFileDescriptor(PyObject* self, PyObject* args);
 	static PyObject* __py_deregisterWriteFileDescriptor(PyObject* self, PyObject* args);
-	static PyObject* __py_registerReadDataFileDescriptor(PyObject* self, PyObject* args);
-	static PyObject* __py_deregisterReadDataFileDescriptor(PyObject* self, PyObject* args);
-	static PyObject* __py_registerAcceptFileDescriptor(PyObject* self, PyObject* args);
-	static PyObject* __py_deregisterAcceptFileDescriptor(PyObject* self, PyObject* args);
-	static PyObject* __py_writeFileDescriptor(PyObject* self, PyObject* args);
+	static PyObject* __py_registerReadDataFileDescriptor(PyObject* self, const script::Args& args);
+	static PyObject* __py_deregisterReadDataFileDescriptor(PyObject* self, const script::Args& args);
+	static PyObject* __py_registerAcceptFileDescriptor(PyObject* self, const script::Args& args);
+	static PyObject* __py_deregisterAcceptFileDescriptor(PyObject* self, const script::Args& args);
+	static PyObject* __py_writeFileDescriptor(PyObject* self, const script::Args& args);
 protected:
 
-	virtual int handleInputNotification( int fd );
-	virtual int handleOutputNotification( int fd );
+	virtual int handleInputNotification(KBESOCKET fd);
+	virtual int handleOutputNotification(KBESOCKET fd);
+	void handleOutputError(KBESOCKET fd, int errorCode) override;
+	void recordOutputProgress(size_t bytes) override { completedWriteBytes_ += bytes; }
 
-	void callback();
 	void callbackAccept();
+	void callback();
 	void callbackReadData();
-	void callbackWriteComplete(int bytesWritten, int errorCode);
+	void callbackWriteComplete(const PyObjectPtr& callback, int bytesWritten, int errorCode);
 	bool enqueueWrite(PyObject* pyData, PyObject* pyCallback);
 	static int lastErrorCode();
 
 	enum Mode
 	{
-		// 旧 readiness 模式，仅保留给类内部兼容；脚本入口已经废弃。
 		MODE_READ_READY = 0,
 		MODE_WRITE_READY,
-		// listener fd 的 accept completion 模式。
 		MODE_ACCEPT,
-		// 已连接 TCP fd 的 recv completion/data 模式。
 		MODE_READ_DATA,
-		// writeFileDescriptor 的发送完成回调模式。
 		MODE_WRITE_COMPLETION
+	};
+
+	void detach();
+	void retire();
+
+	class CallbackScope
+	{
+	public:
+		explicit CallbackScope(PyFileDescriptor& owner) : owner_(owner) { ++owner_.callbackDepth_; }
+		~CallbackScope();
+	private:
+		PyFileDescriptor& owner_;
 	};
 
 	struct WriteRequest
 	{
-		WriteRequest();
 		WriteRequest(int bytesArg, PyObject* pyCallbackArg);
 
 		int bytes;
-		// 每次 writeFileDescriptor 都可以带独立回调。
-		// 这里保存强引用，避免脚本侧临时 callback 在 send completion 回来前被 GC。
+		// 写请求持有回调的强引用，确保异步发送结束前临时 Python 对象不会被回收。
+		// Each write request owns a strong callback reference so temporary Python objects survive until completion.
 		PyObjectPtr pyCallback;
 	};
 
-	int fd_;
+	KBESOCKET fd_;
 	PyObjectPtr pyCallback_;
 
 	bool write_;
 	Mode mode_;
-	// 脚本层写请求队列。底层 completion poller 负责真实发送，
-	// 这里负责在写队列完全 flush 后按请求顺序回调脚本。
+	bool attached_ = false;
+	bool retired_ = false;
+	unsigned int callbackDepth_ = 0;
+	size_t completedWriteBytes_ = 0;
 	std::deque<WriteRequest> writeRequests_;
 
-	// 下面三个 map 是脚本层 fd wrapper 的所有权索引。
-	// PyFileDescriptor 对象由 register* 创建、由 deregister* 或写完成后 delete this 销毁；
-	// fd 可能同时属于不同语义，因此 accept/readData/writeCompletion 分开保存，避免误删。
-	static std::map<int, PyFileDescriptor*> readDataDescriptors_;
-	static std::map<int, PyFileDescriptor*> acceptDescriptors_;
-	static std::map<int, PyFileDescriptor*> writeCompletionDescriptors_;
+	// 不同完成语义分别维护所有权，允许同一连接同时注册读数据并提交写请求。
+	// Separate ownership maps allow one connection to receive data while independently submitting writes.
+	static std::map<KBESOCKET, PyFileDescriptor*> readDataDescriptors_;
+	static std::map<KBESOCKET, PyFileDescriptor*> acceptDescriptors_;
+	static std::map<KBESOCKET, PyFileDescriptor*> writeCompletionDescriptors_;
 };
 
 }

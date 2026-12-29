@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_SQL_STATEMENT_H
 #define KBE_SQL_STATEMENT_H
@@ -42,8 +60,7 @@ public:
 		if(sqlstr_ == "")
 			return true;
 
-		DBInterface* pQueryDBI = (pdbi != NULL ? pdbi : pdbi_);
-		bool ret = pQueryDBI->query(sqlstr_.c_str(), sqlstr_.size(), false);
+		bool ret = static_cast<DBInterfaceMysql*>(pdbi != NULL ? pdbi : pdbi_)->query(sqlstr_.c_str(), sqlstr_.size(), false);
 
 		if(!ret)
 		{
@@ -70,60 +87,52 @@ protected:
 class SqlStatementInsert : public SqlStatement
 {
 public:
-	SqlStatementInsert(DBInterface* pdbi, std::string tableName, DBID parentDBID,
+	SqlStatementInsert(DBInterface* pdbi, std::string tableName, DBID parentDBID, 
 		DBID dbid, mysql::DBContext::DB_ITEM_DATAS& tableItemDatas) :
-		SqlStatement(pdbi, tableName, parentDBID, dbid, tableItemDatas),
-		sqlstr1_(),
-		writeDBID_(dbid),
-		useAutoIncrement_(true)
+	  SqlStatement(pdbi, tableName, parentDBID, dbid, tableItemDatas),
+	  sqlstr1_(),
+	  writeDBID_(dbid),
+	  useAutoIncrement_(static_cast<DBInterfaceMysql*>(pdbi)->isAutoIncrementDBID())
 	{
-		DBInterfaceMysql* mysqlDB = static_cast<DBInterfaceMysql*>(pdbi);
-		useAutoIncrement_ = mysqlDB->isAutoIncrementDBID();
-
-		// 非自增模式下，首次插入时由引擎生成DBID
+		// UUID64模式必须在生成SQL前确定主键，并在执行成功后作为实体DBID回传。
+		// UUID64 mode must choose the key before SQL generation and return the same value as the entity DBID after success.
 		if (!useAutoIncrement_ && writeDBID_ == 0)
-		{
-			writeDBID_ = (DBID)KBEngine::genUUID64();
-		}
+			writeDBID_ = static_cast<DBID>(KBEngine::genUUID64());
 
-		// insert into tbl_Account (id, sm_accountName) values(123456, "xxx");
 		sqlstr_ = "insert into " ENTITY_TABLE_PERFIX "_";
 		sqlstr_ += tableName;
 		sqlstr_ += " (";
-
 		sqlstr1_ = ") values(";
-
-		if (parentDBID > 0)
+		
+		if(parentDBID > 0)
 		{
 			sqlstr_ += TABLE_PARENTID_CONST_STR;
 			sqlstr_ += ",";
-
-			char strParentDBID[MAX_BUF];
-			kbe_snprintf(strParentDBID, MAX_BUF, "%" PRDBID, parentDBID);
-			sqlstr1_ += strParentDBID;
+			
+			char strdbid[MAX_BUF];
+			kbe_snprintf(strdbid, MAX_BUF, "%" PRDBID, parentDBID);
+			sqlstr1_ += strdbid;
 			sqlstr1_ += ",";
 		}
 
-		// 非自增模式必须显式写入主键id
 		if (!useAutoIncrement_)
 		{
 			sqlstr_ += TABLE_ID_CONST_STR;
 			sqlstr_ += ",";
 
-			char strDBID[MAX_BUF];
-			kbe_snprintf(strDBID, MAX_BUF, "%" PRDBID, writeDBID_);
-			sqlstr1_ += strDBID;
+			char strdbid[MAX_BUF];
+			kbe_snprintf(strdbid, MAX_BUF, "%" PRDBID, writeDBID_);
+			sqlstr1_ += strdbid;
 			sqlstr1_ += ",";
 		}
 
 		mysql::DBContext::DB_ITEM_DATAS::iterator tableValIter = tableItemDatas.begin();
-		for (; tableValIter != tableItemDatas.end(); ++tableValIter)
+		for(; tableValIter != tableItemDatas.end(); ++tableValIter)
 		{
 			KBEShared_ptr<mysql::DBContext::DB_ITEM_DATA> pSotvs = (*tableValIter);
 
 			sqlstr_ += pSotvs->sqlkey;
-
-			if (pSotvs->extraDatas.size() > 0)
+			if(pSotvs->extraDatas.size() > 0)
 				sqlstr1_ += pSotvs->extraDatas;
 			else
 				sqlstr1_ += pSotvs->sqlval;
@@ -131,11 +140,11 @@ public:
 			sqlstr_ += ",";
 			sqlstr1_ += ",";
 		}
-
-		if (!sqlstr_.empty() && sqlstr_[sqlstr_.size() - 1] == ',')
+		
+		if(sqlstr_.at(sqlstr_.size() - 1) == ',')
 			sqlstr_.erase(sqlstr_.size() - 1);
 
-		if (!sqlstr1_.empty() && sqlstr1_[sqlstr1_.size() - 1] == ',')
+		if(sqlstr1_.at(sqlstr1_.size() - 1) == ',')
 			sqlstr1_.erase(sqlstr1_.size() - 1);
 
 		sqlstr1_ += ")";
@@ -148,26 +157,25 @@ public:
 
 	virtual bool query(DBInterface* pdbi = NULL)
 	{
-		if (sqlstr_ == "")
+		// 没有数据更新
+		if(sqlstr_ == "")
 			return true;
 
-		DBInterface* realDB = (pdbi != NULL ? pdbi : pdbi_);
-
-		bool ret = SqlStatement::query(realDB);
-		if (!ret)
+		bool ret = SqlStatement::query(pdbi);
+		if(!ret)
 		{
 			ERROR_MSG(fmt::format("SqlStatementInsert::query: {}\n\tsql:{}\n",
-				realDB->getstrerror(), sqlstr_));
+				(pdbi != NULL ? pdbi : pdbi_)->getstrerror(), sqlstr_));
 
 			return false;
 		}
 
 		if (useAutoIncrement_)
-			dbid_ = static_cast<DBInterfaceMysql*>(realDB)->insertID();
+			dbid_ = static_cast<DBInterfaceMysql*>(pdbi != NULL ? pdbi : pdbi_)->insertID();
 		else
 			dbid_ = writeDBID_;
 
-		return true;
+		return ret;
 	}
 
 protected:

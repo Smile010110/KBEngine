@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "loginapp.h"
 #include "http_cb_handler.h"
@@ -30,10 +48,10 @@ clients_()
 	}
 
 	if (pEndPoint_->bind(htons(g_kbeSrvConfig.getLoginApp().http_cbport), 
-		Loginapp::getSingleton().networkInterface().extTcpAddr().ip) == -1)
+		Loginapp::getSingleton().networkInterface().extaddr().ip) == -1)
 	{
 		ERROR_MSG(fmt::format("HTTPCBHandler::bind({}): {}:{}\n",
-			 kbe_strerror(), inet_ntoa((struct in_addr&)Loginapp::getSingleton().networkInterface().extTcpAddr().ip),
+			 kbe_strerror(), inet_ntoa((struct in_addr&)Loginapp::getSingleton().networkInterface().extaddr().ip),
 			g_kbeSrvConfig.getLoginApp().http_cbport));
 
 		pEndPoint_->close();
@@ -43,7 +61,7 @@ clients_()
 	if(pEndPoint_->listen() == -1)
 	{
 		ERROR_MSG(fmt::format("HTTPCBHandler::listeningSocket({}): {}:{}\n",
-			 kbe_strerror(), inet_ntoa((struct in_addr&)Loginapp::getSingleton().networkInterface().extTcpAddr().ip),
+			 kbe_strerror(), inet_ntoa((struct in_addr&)Loginapp::getSingleton().networkInterface().extaddr().ip),
 			g_kbeSrvConfig.getLoginApp().http_cbport));
 
 		pEndPoint_->close();
@@ -55,7 +73,7 @@ clients_()
 	Loginapp::getSingleton().networkInterface().dispatcher().registerReadFileDescriptor(*pEndPoint_, this);
 
 	INFO_MSG(fmt::format("HTTPCBHandler::bind: {}:{}\n",
-		inet_ntoa((struct in_addr&)Loginapp::getSingleton().networkInterface().extTcpAddr().ip),
+		inet_ntoa((struct in_addr&)Loginapp::getSingleton().networkInterface().extaddr().ip),
 		g_kbeSrvConfig.getLoginApp().http_cbport));
 }
 
@@ -70,7 +88,7 @@ HTTPCBHandler::~HTTPCBHandler()
 }
 
 //-------------------------------------------------------------------------------------
-int HTTPCBHandler::handleInputNotification(int fd)
+int HTTPCBHandler::handleInputNotification(KBESOCKET fd)
 {
 	if(fd == *pEndPoint_)
 	{
@@ -89,14 +107,14 @@ int HTTPCBHandler::handleInputNotification(int fd)
 			newclient->c_str()));
 		
 		newclient->setnonblocking(true);
-		CLIENT& client = clients_[static_cast<int>(*newclient)];
+		CLIENT& client = clients_[*newclient];
 		client.endpoint = KBEShared_ptr< Network::EndPoint >(newclient);
 		client.state = 0;
 		Loginapp::getSingleton().networkInterface().dispatcher().registerReadFileDescriptor(*newclient, this);
 	}
 	else
 	{
-		std::map< int, CLIENT >::iterator iter = clients_.find(fd);
+		std::map<KBESOCKET, CLIENT>::iterator iter = clients_.find(fd);
 		if(iter == clients_.end())
 		{
 			ERROR_MSG(fmt::format("HTTPCBHandler:handleInputNotification: fd({}) not found!\n",
@@ -141,7 +159,7 @@ int HTTPCBHandler::handleInputNotification(int fd)
 			if(client.state != 1)
 			{
 				std::string response = "<?xml version='1.0'?><cross-domain-policy><allow-access-from domain=""*"" to-ports=""*"" /></cross-domain-policy>";
-				iter->second.endpoint->send(response.c_str(), static_cast<int>(response.size()));
+				iter->second.endpoint->send(response.c_str(), (int)response.size());
 				Loginapp::getSingleton().networkInterface().dispatcher().deregisterReadFileDescriptor(*newclient);
 				clients_.erase(iter);
 			}
@@ -188,7 +206,7 @@ int HTTPCBHandler::handleInputNotification(int fd)
 		std::string code;
 		if(fi1 != std::string::npos && fi2 != std::string::npos)
 		{
-			int ilen = static_cast<int>(keys.size());
+			int ilen = (int)keys.size();
 			code.assign(s.c_str() + fi1 + ilen, fi2 - (fi1 + ilen));
 		}
 
@@ -198,8 +216,7 @@ int HTTPCBHandler::handleInputNotification(int fd)
 
 		if(code.size() > 0)
 		{
-			INFO_MSG(fmt::format("HTTPCBHandler:handleInputNotification: code = {}\n",
-				code.c_str()));
+			INFO_MSG("HTTPCBHandler:handleInputNotification: verification callback received.\n");
 
 			client.code = code;
 
@@ -310,9 +327,9 @@ int HTTPCBHandler::handleInputNotification(int fd)
 			if(hellomessage.size() > 0 && client.state < 2)
 			{
 				KBEngine::strutil::kbe_replace(hellomessage, "${backlink}", fmt::format("http://{}:{}/{}{}", 
-					(strlen((const char*)&g_kbeSrvConfig.getLoginApp().externalAddress) > 0 ? 
-					g_kbeSrvConfig.getLoginApp().externalAddress : 
-					Loginapp::getSingleton().networkInterface().extTcpAddr().ipAsString()),
+					(strlen((const char*)&g_kbeSrvConfig.getLoginApp().externalAddress) > 0 ?
+					g_kbeSrvConfig.getLoginApp().externalAddress :
+					Loginapp::getSingleton().networkInterface().extaddr().ipAsString()),
 					g_kbeSrvConfig.getLoginApp().http_cbport,
 					keys,
 					code));
@@ -322,7 +339,7 @@ int HTTPCBHandler::handleInputNotification(int fd)
 				std::string response = fmt::format("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}", 
 					hellomessage.size(), hellomessage);
 
-				newclient->send(response.c_str(), static_cast<int>(response.size()));
+				newclient->send(response.c_str(), (int)response.size());
 			}
 
 			client.state = 2;
@@ -343,7 +360,7 @@ int HTTPCBHandler::handleInputNotification(int fd)
 //-------------------------------------------------------------------------------------
 void HTTPCBHandler::onAccountActivated(std::string& code, bool success)
 {
-	std::map< int, CLIENT >::iterator iter = clients_.begin();
+	std::map<KBESOCKET, CLIENT>::iterator iter = clients_.begin();
 	for(; iter != clients_.end(); ++iter)
 	{
 		if(iter->second.code == code)
@@ -361,7 +378,7 @@ void HTTPCBHandler::onAccountActivated(std::string& code, bool success)
 			std::string response = fmt::format("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}", 
 				message.size(), message);
 
-			iter->second.endpoint->send(response.c_str(), static_cast<int>(response.size()));
+			iter->second.endpoint->send(response.c_str(), (int)response.size());
 		}
 	}
 }
@@ -369,7 +386,7 @@ void HTTPCBHandler::onAccountActivated(std::string& code, bool success)
 //-------------------------------------------------------------------------------------
 void HTTPCBHandler::onAccountBindedEmail(std::string& code, bool success)
 {
-	std::map< int, CLIENT >::iterator iter = clients_.begin();
+	std::map<KBESOCKET, CLIENT>::iterator iter = clients_.begin();
 	for(; iter != clients_.end(); ++iter)
 	{
 		if(iter->second.code == code)
@@ -387,7 +404,7 @@ void HTTPCBHandler::onAccountBindedEmail(std::string& code, bool success)
 			std::string response = fmt::format("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}", 
 				message.size(), message);
 
-			iter->second.endpoint->send(response.c_str(), static_cast<int>(response.size()));
+			iter->second.endpoint->send(response.c_str(), (int)response.size());
 		}
 	}
 }
@@ -395,7 +412,7 @@ void HTTPCBHandler::onAccountBindedEmail(std::string& code, bool success)
 //-------------------------------------------------------------------------------------
 void HTTPCBHandler::onAccountResetPassword(std::string& code, bool success)
 {
-	std::map< int, CLIENT >::iterator iter = clients_.begin();
+	std::map<KBESOCKET, CLIENT>::iterator iter = clients_.begin();
 	for(; iter != clients_.end(); ++iter)
 	{
 		if(iter->second.code == code)
@@ -413,7 +430,7 @@ void HTTPCBHandler::onAccountResetPassword(std::string& code, bool success)
 			std::string response = fmt::format("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}", 
 				message.size(), message);
 
-			iter->second.endpoint->send(response.c_str(), static_cast<int>(response.size()));
+			iter->second.endpoint->send(response.c_str(), (int)response.size());
 		}
 	}
 }

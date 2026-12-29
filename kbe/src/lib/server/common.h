@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_SERVER_COMMON_H
 #define KBE_SERVER_COMMON_H
@@ -50,10 +68,11 @@ namespace KBEngine {
 	{																																	\
 		if(messageLength >= NETWORK_MESSAGE_MAX_SIZE)																					\
 		{																																\
+			KBE_ASSERT(messageLength <= static_cast<size_t>(NETWORK_MESSAGE_MAX_SIZE1));										\
 			Network::MessageLength1 ex_msg_length = static_cast<Network::MessageLength1>(messageLength);								\
 			KBEngine::EndianConvert(ex_msg_length);																						\
 																																		\
-			Network::MessageLength msgLen = static_cast<Network::MessageLength>(NETWORK_MESSAGE_MAX_SIZE);								\
+			Network::MessageLength msgLen = NETWORK_MESSAGE_MAX_SIZE;																	\
 			KBEngine::EndianConvert(msgLen);																							\
 																																		\
 			memcpy(&pCurrPacket_##ACTIONNAME->data()[currMsgLengthPos_##ACTIONNAME], 													\
@@ -61,11 +80,11 @@ namespace KBEngine {
 																																		\
 			pCurrPacket_##ACTIONNAME->insert(currMsgLengthPos_##ACTIONNAME + NETWORK_MESSAGE_LENGTH_SIZE, 								\
 											(uint8*)&ex_msg_length, NETWORK_MESSAGE_LENGTH1_SIZE);										\
-			SENDBUNDLE->currMsgLength(static_cast<Network::MessageLength1>(SENDBUNDLE->currMsgLength() + NETWORK_MESSAGE_LENGTH1_SIZE));	\
+			SENDBUNDLE->currMsgLength(SENDBUNDLE->currMsgLength() + NETWORK_MESSAGE_LENGTH1_SIZE);										\
 		}																																\
 		else																															\
 		{																																\
-			Network::MessageLength msgLen = static_cast<Network::MessageLength>(messageLength);											\
+			Network::MessageLength msgLen = static_cast<Network::MessageLength>(messageLength);										\
 			KBEngine::EndianConvert(msgLen);																							\
 																																		\
 			memcpy(&pCurrPacket_##ACTIONNAME->data()[currMsgLengthPos_##ACTIONNAME], 													\
@@ -73,11 +92,11 @@ namespace KBEngine {
 		}																																\
 	}																																	\
 																																		\
-	Network::NetworkStats::getSingleton().trackMessage(Network::NetworkStats::SEND, MESSAGEHANDLE, static_cast<uint32>(messageLength));	\
+	Network::NetworkStats::getSingleton().trackMessage(Network::NetworkStats::SEND, MESSAGEHANDLE, messageLength);						\
 																																		\
 	if (Network::g_trace_packet > 0)																									\
 		Network::Bundle::debugCurrentMessages(MESSAGEHANDLE.msgID, &MESSAGEHANDLE, 														\
-				pCurrPacket, SENDBUNDLE->packets(), static_cast<Network::MessageLength1>(messageLength), SENDBUNDLE->pChannel());		\
+				pCurrPacket, SENDBUNDLE->packets(), messageLength, SENDBUNDLE->pChannel());												\
 }																																		\
 
 
@@ -147,14 +166,14 @@ namespace KBEngine {
 				BUNDLE.newMessage(InterfacesInterface::MESSAGENAME);										\
 			}																								\
 			break;																							\
-		case BOTS_TYPE:																				\
+		case BOTS_TYPE:																					\
 			{																								\
-				BUNDLE.newMessage(BotsInterface::MESSAGENAME);										\
+				BUNDLE.newMessage(BotsInterface::MESSAGENAME);											\
 			}																								\
 			break;																							\
 		default:																							\
 			ERROR_MSG(fmt::format("not support componentType={}({})\n",										\
-					static_cast<int>(COMPONENTTYPE), COMPONENT_NAME_EX(COMPONENTTYPE)));										\
+					COMPONENTTYPE, COMPONENT_NAME_EX(COMPONENTTYPE)));										\
 			KBE_ASSERT(false && "not support componentType!\n");											\
 			break;																							\
 		};																									\
@@ -175,7 +194,7 @@ namespace KBEngine {
 			break;																							\
 		default:																							\
 			ERROR_MSG(fmt::format("not support componentType={}({})\n",										\
-					static_cast<int>(COMPONENTTYPE), COMPONENT_NAME_EX(COMPONENTTYPE)));										\
+					COMPONENTTYPE, COMPONENT_NAME_EX(COMPONENTTYPE)));										\
 			KBE_ASSERT(false && "not support componentType!\n");											\
 			break;																							\
 		};																									\

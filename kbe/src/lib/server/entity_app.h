@@ -1,11 +1,29 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_ENTITY_APP_H
 #define KBE_ENTITY_APP_H
 
 // common include
-#include <sys/stat.h>
 #include "pyscript/py_gc.h"
+#include "pyscript/py_resource.h"
 #include "pyscript/script.h"
 #include "pyscript/pyprofile.h"
 #include "pyscript/pyprofile_handler.h"
@@ -15,19 +33,18 @@
 #include "pyscript/pyobject_pointer.h"
 #include "pyscript/pywatcher.h"
 #include "helper/debug_helper.h"
-#include "helper/debug_option.h"
 #include "helper/script_loglevel.h"
 #include "helper/profile.h"
-#include "server/kbemain.h"
-#include "server/script_timers.h"
+#include "server/kbemain.h"	
 #include "server/asyncio_helper.h"
+#include "server/script_timers.h"
+#include "server/plugin_runtime.h"
 #include "server/idallocate.h"
 #include "server/python_app.h"
 #include "server/serverconfig.h"
 #include "server/globaldata_client.h"
 #include "server/globaldata_server.h"
-#include "resmgr/plugins/plugin_manager.h"
-#include "server/callbackmgr.h"
+#include "server/callbackmgr.h"	
 #include "entitydef/entitydef.h"
 #include "entitydef/entities.h"
 #include "entitydef/entity_call.h"
@@ -37,105 +54,14 @@
 #include "resmgr/resmgr.h"
 #include "helper/console_helper.h"
 #include "server/serverapp.h"
-#include <algorithm>
-#include <cctype>
-#include <cstring>
+#include <sys/stat.h>
 
 #if KBE_PLATFORM == PLATFORM_WIN32
 #pragma warning (disable : 4996)
 #endif
 
-
+	
 namespace KBEngine{
-
-/**
-	EntityApp 热更在线实体后的统计信息。
-	entitiesReloaded 统计已经切换到新脚本类型的在线 Entity 数量；
-	onReloadCallbacks 统计成功调用脚本 onReload(fullReload) 的 Entity 数量。
-*/
-struct ReloadScriptEntityStats
-{
-	ReloadScriptEntityStats() :
-		entitiesReloaded(0),
-		onReloadCallbacks(0)
-	{
-	}
-
-	uint32 entitiesReloaded;
-	uint32 onReloadCallbacks;
-};
-
-namespace entityapp_plugins
-{
-
-static inline std::string normalizePath(std::string path)
-{
-	std::replace(path.begin(), path.end(), '\\', '/');
-	return path;
-}
-
-static inline bool pathExists(const std::string& path)
-{
-	return access(path.c_str(), 0) == 0;
-}
-
-static inline std::string componentFolder(COMPONENT_TYPE componentType)
-{
-	if (componentType == BASEAPP_TYPE)
-		return "base";
-	if (componentType == CELLAPP_TYPE)
-		return "cell";
-	if (componentType == DBMGR_TYPE)
-		return "db";
-	if (componentType == INTERFACES_TYPE)
-		return "interface";
-	if (componentType == LOGINAPP_TYPE)
-		return "login";
-	if (componentType == LOGGER_TYPE)
-		return "logger";
-	if (componentType == BOTS_TYPE)
-		return "bots";
-	if (componentType == CLIENT_TYPE)
-		return "client";
-	return "";
-}
-
-static inline std::string safeModuleName(std::string value)
-{
-	for (std::string::iterator iter = value.begin(); iter != value.end(); ++iter)
-	{
-		if (!isalnum((unsigned char)*iter))
-			*iter = '_';
-	}
-	return value;
-}
-
-static inline std::string entryPath(const PluginDescriptor& plugin, COMPONENT_TYPE componentType, const std::string& entry)
-{
-	if (entry.find('/') != std::string::npos || entry.find('\\') != std::string::npos)
-		return normalizePath(plugin.rootPath + "/" + entry);
-
-	return normalizePath(plugin.rootPath + "/" + componentFolder(componentType) + "/" + entry + ".py");
-}
-
-static inline void callEntry(PyObject* pyEntry, const std::string& eventName, const char* format, bool arg)
-{
-	if (PyObject_HasAttrString(pyEntry, eventName.c_str()) <= 0)
-		return;
-
-	PyObject* pyResult = NULL;
-	if (format && strlen(format) > 0)
-		pyResult = PyObject_CallMethod(pyEntry, const_cast<char*>(eventName.c_str()), const_cast<char*>(format), arg ? 1 : 0);
-	else
-		pyResult = PyObject_CallMethod(pyEntry, const_cast<char*>(eventName.c_str()), const_cast<char*>(""));
-
-	if (pyResult)
-		Py_DECREF(pyResult);
-	else
-		SCRIPT_ERROR_CHECK();
-}
-
-}
 
 template<class E>
 class EntityApp : public ServerApp
@@ -148,39 +74,39 @@ public:
 	};
 
 public:
-	EntityApp(Network::EventDispatcher& dispatcher,
-		Network::NetworkInterface& ninterface,
+	EntityApp(Network::EventDispatcher& dispatcher, 
+		Network::NetworkInterface& ninterface, 
 		COMPONENT_TYPE componentType,
 		COMPONENT_ID componentID);
 
 	~EntityApp();
-
-	/**
-		相关处理接口
+	
+	/** 
+		相关处理接口 
 	*/
 	virtual void handleTimeout(TimerHandle handle, void * arg);
 	virtual void handleGameTick();
 
 	/**
-		通过entityID寻找到对应的实例
+		通过entityID寻找到对应的实例 
 	*/
 	E* findEntity(ENTITY_ID entityID);
 
-	/**
-		通过entityID销毁一个entity
+	/** 
+		通过entityID销毁一个entity 
 	*/
 	virtual bool destroyEntity(ENTITY_ID entityID, bool callScript);
 
 	/**
-		由entityCall等来尝试获取一个entity的实例
+		由entitycall来尝试获取一个entity的实例
 		因为这个组件上不一定存在这个entity。
 	*/
-	PyObject* tryGetEntity(COMPONENT_ID componentID, ENTITY_ID eid);
+	PyObject* tryGetEntityByEntityCall(COMPONENT_ID componentID, ENTITY_ID eid);
 
 	/**
-		由entityCall来尝试获取一个channel的实例
+		由entitycall来尝试获取一个channel的实例
 	*/
-	Network::Channel* findChannelByEntityCall(EntityCallAbstract& entityCall);
+	Network::Channel* findChannelByEntityCall(EntityCall& entitycall);
 
 	KBEngine::script::Script& getScript(){ return script_; }
 	PyObjectPtr getEntryScript(){ return entryScript_; }
@@ -194,12 +120,8 @@ public:
 	virtual void onInstallPyModules() {};
 	virtual bool uninstallPyModules();
 	bool uninstallPyScript();
-	bool installPluginModules();
-	void uninstallPluginModules();
-	void dispatchPluginEvent(const std::string& eventName);
-	void dispatchPluginEvent(const std::string& eventName, bool arg);
 	bool installEntityDef();
-
+	
 	virtual bool initializeWatcher();
 
 	virtual void finalise();
@@ -207,19 +129,43 @@ public:
 	virtual bool initialize();
 
 	virtual void onSignalled(int sigNum);
-
+	
 	Entities<E>* pEntities() const{ return pEntities_; }
 	ArraySize entitiesSize() const { return (ArraySize)pEntities_->size(); }
 
-	PY_CALLBACKMGR& callbackMgr(){ return pyCallbackMgr_; }
+	PY_CALLBACKMGR& callbackMgr(){ return pyCallbackMgr_; }	
 
 	EntityIDClient& idClient(){ return idClient_; }
 
 	/**
-		创建一个entity
+		创建一个entity 
 	*/
 	E* createEntity(const char* entityType, PyObject* params,
 		bool isInitializeScript = true, ENTITY_ID eid = 0, bool initProperty = true);
+
+	static bool validateCreateParams(PyObject*& params)
+	{
+		if (params == Py_None)
+			params = nullptr;
+		if (params && !PyDict_Check(params))
+		{
+			PyErr_SetString(PyExc_TypeError, "entity params must be a dict or None");
+			return false;
+		}
+		return true;
+	}
+
+	static bool validateCreateArgs(PyObject*& params, PyObject*& callback)
+	{
+		if (callback == Py_None)
+			callback = nullptr;
+		if (callback && !PyCallable_Check(callback))
+		{
+			PyErr_SetString(PyExc_TypeError, "entity callback must be callable or None");
+			return false;
+		}
+		return validateCreateParams(params);
+	}
 
 	virtual E* onCreateEntity(PyObject* pyEntity, ScriptDefModule* sm, ENTITY_ID eid);
 
@@ -235,8 +181,8 @@ public:
 		startGlobalOrder: 全局启动顺序 包括各种不同组件
 		startGroupOrder: 组内启动顺序， 比如在所有baseapp中第几个启动。
 	*/
-	void onDbmgrInitCompleted(Network::Channel* pChannel,
-		GAME_TIME gametime, ENTITY_ID startID, ENTITY_ID endID, COMPONENT_ORDER startGlobalOrder,
+	void onDbmgrInitCompleted(Network::Channel* pChannel, 
+		GAME_TIME gametime, ENTITY_ID startID, ENTITY_ID endID, COMPONENT_ORDER startGlobalOrder, 
 		COMPONENT_ORDER startGroupOrder, const std::string& digest);
 
 	/** 网络接口
@@ -250,7 +196,7 @@ public:
 	*/
 	void onExecScriptCommand(Network::Channel* pChannel, KBEngine::MemoryStream& s);
 
-	/**
+	/** 
 		console请求开始profile
 	*/
 	virtual void startProfile_(Network::Channel* pChannel, std::string profileName, int8 profileType, uint32 timelen);
@@ -259,29 +205,28 @@ public:
 		允许脚本assert底层
 	*/
 	static PyObject* __py_assert(PyObject* self, PyObject* args);
-
+	
 	/**
 		获取apps发布状态, 可在脚本中获取该值
 	*/
 	static PyObject* __py_getAppPublish(PyObject* self, PyObject* args);
 
 	/**
-		获取自定义配置参数。
-		EntityApp与PythonApp暴露同一个KBEngine.getCustomCfg接口，这里只做入口转发，
-		实际解析逻辑统一放在PythonApp中，避免baseapp/cellapp与其他PythonApp组件出现两套类型规则。
+		转发到 PythonApp 的自定义配置实现，确保 EntityApp 组件使用相同的类型和缺省值语义。
+		Forwards custom configuration reads to PythonApp so EntityApp components keep identical type/default semantics.
 	*/
-	static PyObject* __py_getCustomCfg(PyObject* self, PyObject* args);
+	static PyObject* __py_getCustomCfg(PyObject* self, const script::Args& args);
 
 	/**
 		设置脚本输出类型前缀
 	*/
-	static PyObject* __py_setScriptLogType(PyObject* self, PyObject* args);
+	static PyObject* __py_setScriptLogType(PyObject* self, const script::Args& args);
 
 	/**
 		获取watcher值
 	*/
-	static PyObject* __py_getWatcher(PyObject* self, PyObject* args);
-	static PyObject* __py_getWatcherDir(PyObject* self, PyObject* args);
+	static PyObject* __py_getWatcher(PyObject* self, const script::Args& args);
+	static PyObject* __py_getWatcherDir(PyObject* self, const script::Args& args);
 
 	/**
 		重新导入所有的脚本
@@ -290,36 +235,29 @@ public:
 	virtual void onReloadScript(bool fullReload);
 
 	/**
-		刷新当前 EntityApp 内所有在线 Entity，并发出 onReload(fullReload) 回调。
-		该函数会先更新 Entity 本身的 Python __class__，再刷新 EntityCall/EntityComponent，
-		最后才调用脚本层 onReload，确保脚本收到回调时已经处于新类实现上。
-	*/
-	ReloadScriptEntityStats reloadScriptEntitiesAndNotify(bool fullReload);
-
-	/**
 		通过相对路径获取资源的全路径
 	*/
-	static PyObject* __py_getResFullPath(PyObject* self, PyObject* args);
+	static PyObject* __py_getResFullPath(PyObject* self, const script::Args& args);
 
 	/**
 		通过相对路径判断资源是否存在
 	*/
-	static PyObject* __py_hasRes(PyObject* self, PyObject* args);
+	static PyObject* __py_hasRes(PyObject* self, const script::Args& args);
 
 	/**
 		open文件
 	*/
-	static PyObject* __py_kbeOpen(PyObject* self, PyObject* args);
+	static PyObject* __py_kbeOpen(PyObject* self, const script::Args& args);
 
 	/**
 		列出目录下所有文件
 	*/
-	static PyObject* __py_listPathRes(PyObject* self, PyObject* args);
+	static PyObject* __py_listPathRes(PyObject* self, const script::Args& args);
 
 	/**
-		匹配相对路径获得全路径
+		匹配相对路径获得全路径 
 	*/
-	static PyObject* __py_matchPath(PyObject* self, PyObject* args);
+	static PyObject* __py_matchPath(PyObject* self, const script::Args& args);
 
 	/**
 		更新负载情况
@@ -330,12 +268,19 @@ public:
 	virtual void onUpdateLoad(){}
 	virtual void calcLoad(float spareTime);
 	uint64 checkTickPeriod();
+	uint64 slowTickCount() const { return tickWarningLimiter_.slowCallCount(); }
+	uint64 tickWarningLogCount() const { return tickWarningLimiter_.warningLogCount(); }
+	uint64 suppressedTickWarningCount() const { return tickWarningLimiter_.suppressedWarningCount(); }
+	double slowTickMaxMicros() const
+	{
+		return static_cast<double>(tickWarningLimiter_.maxSlowDuration()) *
+			1000000.0 / stampsPerSecondD();
+	}
 
 protected:
 	/**
-		调用单个 Entity 的 onReload(fullReload)。
-		fullReload=true 表示完整 reload，fullReload=false 表示逻辑 reload。
-		没有 onReload 方法会静默跳过，不要求所有 Entity 实现。
+		调用可选的脚本 onReload(fullReload)。不存在时静默跳过，错误只影响当前 Entity。
+		Invoke the optional script onReload(fullReload); missing callbacks are ignored and failures stay local to the Entity.
 	*/
 	bool callEntityOnReload(E* entity, bool fullReload);
 
@@ -343,7 +288,6 @@ protected:
 	std::vector<PyTypeObject*>								scriptBaseTypes_;
 
 	PyObjectPtr												entryScript_;
-	std::vector<PyObject*>									pluginEntryScripts_;
 
 	EntityIDClient											idClient_;
 
@@ -361,12 +305,16 @@ protected:
 
 	// 进程当前负载
 	float													load_;
+
+	// Slow Tick totals remain observable even when repeated warning IO is summarized.
+	// 即使重复慢 Tick 告警被汇总，完整计数仍通过 Watcher 保持可观测。
+	ProfileWarningLimiter								tickWarningLimiter_;
 };
 
 
 template<class E>
-EntityApp<E>::EntityApp(Network::EventDispatcher& dispatcher,
-					 Network::NetworkInterface& ninterface,
+EntityApp<E>::EntityApp(Network::EventDispatcher& dispatcher, 
+					 Network::NetworkInterface& ninterface, 
 					 COMPONENT_TYPE componentType,
 					 COMPONENT_ID componentID):
 ServerApp(dispatcher, ninterface, componentType, componentID),
@@ -379,17 +327,18 @@ gameTimer_(),
 pGlobalData_(NULL),
 pyCallbackMgr_(),
 lastTimestamp_(timestamp()),
-load_(0.f)
+load_(0.f),
+tickWarningLimiter_()
 {
 	ScriptTimers::initialize(*this);
 	idClient_.pApp(this);
 
-	// 初始化EntityDef模块获取entity实体函数地址
-	EntityDef::setGetEntityFunc(std::bind(&EntityApp<E>::tryGetEntity, this,
+	// 初始化entitycall模块获取entity实体函数地址
+	EntityCall::setGetEntityFunc(std::bind(&EntityApp<E>::tryGetEntityByEntityCall, this,
 		std::placeholders::_1, std::placeholders::_2));
 
-	// 初始化entityCall模块获取channel函数地址
-	EntityCallAbstract::setFindChannelFunc(std::bind(&EntityApp<E>::findChannelByEntityCall, this,
+	// 初始化entitycall模块获取channel函数地址
+	EntityCall::setFindChannelFunc(std::bind(&EntityApp<E>::findChannelByEntityCall, this,
 		std::placeholders::_1));
 }
 
@@ -406,8 +355,11 @@ bool EntityApp<E>::inInitialize()
 
 	if(!installPyModules())
 		return false;
+	
+	if (!installEntityDef())
+		return false;
 
-	return installEntityDef();
+	return PluginRuntime::instance().initialize(componentType_, false);
 }
 
 template<class E>
@@ -419,7 +371,8 @@ bool EntityApp<E>::initialize()
 		gameTimer_ = this->dispatcher().addTimer(1000000 / g_kbeSrvConfig.gameUpdateHertz(), this,
 								reinterpret_cast<void *>(TIMEOUT_GAME_TICK));
 
-		// EntityApp类组件在主线程安装底层dispatcher timer，用来周期性推进协程。
+		// asyncio 与组件共享主线程，确保 Entity 状态和脚本回调仍遵守原有串行执行模型。
+		// asyncio shares the component main thread so Entity state and script callbacks retain the existing serial execution model.
 		ret = AsyncioHelper::installTimer(this->dispatcher());
 	}
 
@@ -431,29 +384,39 @@ template<class E>
 bool EntityApp<E>::initializeWatcher()
 {
 	WATCH_OBJECT("entitiesSize", this, &EntityApp<E>::entitiesSize);
+	WATCH_OBJECT("tick/slowPeriods", this, &EntityApp<E>::slowTickCount);
+	WATCH_OBJECT("tick/warningLogs", this, &EntityApp<E>::tickWarningLogCount);
+	WATCH_OBJECT("tick/suppressedWarnings", this, &EntityApp<E>::suppressedTickWarningCount);
+	WATCH_OBJECT("tick/slowMaxMicros", this, &EntityApp<E>::slowTickMaxMicros);
+	// EntityCall diagnostics belong only to BaseApp/CellApp. Registering them in
+	// ServerApp would force non-entity tools to link the full EntityCall runtime.
+	// EntityCall 指标仅属于 BaseApp/CellApp；放入 ServerApp 会迫使非实体进程
+	// 链接完整 EntityCall 运行时并破坏静态库边界。
+	WATCH_OBJECT("entityCalls/staleLocalResolutions", &KBEngine::staleLocalEntityCallResolutionCount);
+	WATCH_OBJECT("entityCalls/staleLocalSendAttempts", &KBEngine::staleLocalEntityCallSendAttemptCount);
+	WATCH_OBJECT("entityCalls/invalidRemoteSendAttempts", &KBEngine::invalidRemoteEntityCallSendAttemptCount);
 	return ServerApp::initializeWatcher();
 }
 
 template<class E>
 void EntityApp<E>::finalise(void)
 {
-	dispatchPluginEvent("onFini");
-	uninstallPluginModules();
-
-	// 先关闭asyncio，取消未完成协程，避免实体和组件卸载时仍被Task持有。
+	// 在插件、Entity 和 Python 类型卸载前取消协程，避免 Task 持有已失效的脚本对象。
+	// Cancel coroutines before plugins, entities, and Python types are unloaded so Tasks cannot retain invalid script objects.
 	AsyncioHelper::shutdown();
 
-	// 再取消游戏timer并继续原有实体清理流程。
 	gameTimer_.cancel();
 
 	WATCH_FINALIZE;
-
+	
 	pyCallbackMgr_.finalise();
 	ScriptTimers::finalise(*this);
 
+	PluginRuntime::instance().finalise();
+
 	if(pEntities_)
 		pEntities_->finalise();
-
+	
 	uninstallPyScript();
 
 	ServerApp::finalise();
@@ -464,7 +427,7 @@ bool EntityApp<E>::installEntityDef()
 {
 	EntityDef::entityAliasID(ServerConfig::getSingleton().getCellApp().aliasEntityID);
 	EntityDef::entitydefAliasID(ServerConfig::getSingleton().getCellApp().entitydefAliasID);
-
+	
 	if(!EntityDef::installScript(this->getScript().getModule()))
 		return false;
 
@@ -478,7 +441,7 @@ bool EntityApp<E>::installEntityDef()
 	ScriptDefModule* pModule = EntityDef::findScriptModule(dbcfg.dbAccountEntityScriptType);
 	if(pModule == NULL)
 	{
-		ERROR_MSG(fmt::format("EntityApp::installEntityDef(): not found account script[{}], defined(kbengine[_defs].xml->dbmgr->account_system->accountEntityScriptType and entities.xml)!\n",
+		ERROR_MSG(fmt::format("EntityApp::installEntityDef(): not found account script[{}], defined(kbengine[_defs].xml->dbmgr->account_system->accountEntityScriptType and entities.xml)!\n", 
 			dbcfg.dbAccountEntityScriptType));
 
 		return false;
@@ -489,14 +452,14 @@ bool EntityApp<E>::installEntityDef()
 
 template<class E>
 int EntityApp<E>::registerPyObjectToScript(const char* attrName, PyObject* pyObj)
-{
-	return script_.registerToModule(attrName, pyObj);
+{ 
+	return script_.registerToModule(attrName, pyObj); 
 }
 
 template<class E>
 int EntityApp<E>::unregisterPyObjectToScript(const char* attrName)
-{
-	return script_.unregisterToModule(attrName);
+{ 
+	return script_.unregisterToModule(attrName); 
 }
 
 template<class E>
@@ -550,43 +513,44 @@ bool EntityApp<E>::installPyModules()
 	// 添加globalData, globalBases支持
 	pGlobalData_ = new GlobalDataClient(DBMGR_TYPE, GlobalDataServer::GLOBAL_DATA);
 	registerPyObjectToScript("globalData", pGlobalData_);
-
+	
 	// 注册创建entity的方法到py
 	// 允许assert底层，用于调试脚本某个时机时底层状态
 	APPEND_SCRIPT_MODULE_METHOD(getScript().getModule(),	kbassert,			__py_assert,							METH_VARARGS,	0);
-
+	
 	// 向脚本注册app发布状态
-	APPEND_SCRIPT_MODULE_METHOD(getScript().getModule(),	publish,			__py_getAppPublish,						METH_VARARGS,	0);
+	APPEND_SCRIPT_MODULE_METHOD(getScript().getModule(), publish, __py_getAppPublish, METH_NOARGS, 0);
 
-	// 获取自定义配置参数，只读访问server配置中的<customCfg>节点。
-	APPEND_SCRIPT_MODULE_METHOD(getScript().getModule(),	getCustomCfg,		__py_getCustomCfg,						METH_VARARGS,	0);
+	// 获取只读的业务自定义配置
+	// Expose read-only project custom configuration.
+	APPEND_SCRIPT_FAST_METHOD(getScript().getModule(), getCustomCfg, __py_getCustomCfg);
 
 	// 注册设置脚本输出类型
-	APPEND_SCRIPT_MODULE_METHOD(getScript().getModule(),	scriptLogType,		__py_setScriptLogType,					METH_VARARGS,	0);
-
+	APPEND_SCRIPT_FAST_METHOD(getScript().getModule(), scriptLogType, __py_setScriptLogType);
+	
 	// 获得资源全路径
-	APPEND_SCRIPT_MODULE_METHOD(getScript().getModule(),	getResFullPath,		__py_getResFullPath,					METH_VARARGS,	0);
+	APPEND_SCRIPT_FAST_METHOD(getScript().getModule(), getResFullPath, __py_getResFullPath);
 
 	// 是否存在某个资源
-	APPEND_SCRIPT_MODULE_METHOD(getScript().getModule(),	hasRes,				__py_hasRes,							METH_VARARGS,	0);
+	APPEND_SCRIPT_FAST_METHOD(getScript().getModule(), hasRes, __py_hasRes);
 
 	// 打开一个文件
-	APPEND_SCRIPT_MODULE_METHOD(getScript().getModule(),	open,				__py_kbeOpen,							METH_VARARGS,	0);
+	APPEND_SCRIPT_FAST_METHOD(getScript().getModule(), open, __py_kbeOpen);
 
 	// 列出目录下所有文件
-	APPEND_SCRIPT_MODULE_METHOD(getScript().getModule(),	listPathRes,		__py_listPathRes,						METH_VARARGS,	0);
+	APPEND_SCRIPT_FAST_METHOD(getScript().getModule(), listPathRes, __py_listPathRes);
 
 	// 匹配相对路径获得全路径
-	APPEND_SCRIPT_MODULE_METHOD(getScript().getModule(),	matchPath,			__py_matchPath,							METH_VARARGS,	0);
+	APPEND_SCRIPT_FAST_METHOD(getScript().getModule(), matchPath, __py_matchPath);
 
 	// 获取watcher值
-	APPEND_SCRIPT_MODULE_METHOD(getScript().getModule(),	getWatcher,			__py_getWatcher,						METH_VARARGS,	0);
+	APPEND_SCRIPT_FAST_METHOD(getScript().getModule(), getWatcher, __py_getWatcher);
 
 	// 获取watcher目录
-	APPEND_SCRIPT_MODULE_METHOD(getScript().getModule(),	getWatcherDir,		__py_getWatcherDir,						METH_VARARGS,	0);
+	APPEND_SCRIPT_FAST_METHOD(getScript().getModule(), getWatcherDir, __py_getWatcherDir);
 
 	// debug追踪kbe封装的py对象计数
-	APPEND_SCRIPT_MODULE_METHOD(getScript().getModule(),	debugTracing,		script::PyGC::__py_debugTracing,		METH_VARARGS,	0);
+	APPEND_SCRIPT_MODULE_METHOD(getScript().getModule(), debugTracing, script::PyGC::__py_debugTracing, METH_NOARGS, 0);
 
 	if(PyModule_AddIntConstant(this->getScript().getModule(), "LOG_TYPE_NORMAL", log4cxx::ScriptLevel::SCRIPT_INT))
 	{
@@ -625,7 +589,7 @@ bool EntityApp<E>::installPyModules()
 			ERROR_MSG( fmt::format("EntityApp::installPyModules: Unable to set KBEngine.{}.\n", SERVER_ERR_STR[i]));
 		}
 	}
-
+	
 	// 安装入口模块
 	std::string entryScriptFileName = "";
 	if (componentType() == BASEAPP_TYPE)
@@ -646,8 +610,8 @@ bool EntityApp<E>::installPyModules()
 
 		if (PyErr_Occurred())
 		{
-			INFO_MSG(fmt::format("EntityApp::installPyModules: importing scripts/{}{}.py...\n",
-				(componentType() == BASEAPP_TYPE ? "base/" : "cell/"),
+			INFO_MSG(fmt::format("EntityApp::installPyModules: importing scripts/{}{}.py...\n", 
+				(componentType() == BASEAPP_TYPE ? "base/" : "cell/"), 
 				entryScriptFileName));
 
 			PyErr_PrintEx(0);
@@ -661,116 +625,8 @@ bool EntityApp<E>::installPyModules()
 		}
 	}
 
-	if (!installPluginModules())
-		return false;
-
 	onInstallPyModules();
 	return true;
-}
-
-template<class E>
-bool EntityApp<E>::installPluginModules()
-{
-	// EntityApp 覆盖 baseapp/cellapp。
-	// 这里沿用组件自身的安装流程：主 entry 导入完成后，再导入当前组件声明的插件 entry。
-	if (!pluginEntryScripts_.empty())
-		return true;
-
-	PyObject* importlibUtil = NULL;
-	const std::vector<PluginDescriptor>& plugins = PluginManager::instance().plugins();
-	for (std::vector<PluginDescriptor>::const_iterator iter = plugins.begin(); iter != plugins.end(); ++iter)
-	{
-		std::map<COMPONENT_TYPE, PluginComponentDescriptor>::const_iterator componentIter = iter->components.find(componentType());
-		if (componentIter == iter->components.end() || componentIter->second.entry.empty())
-			continue;
-
-		std::string entryPath = entityapp_plugins::entryPath(*iter, componentType(), componentIter->second.entry);
-		if (!entityapp_plugins::pathExists(entryPath))
-			continue;
-
-		if (!importlibUtil)
-		{
-			importlibUtil = PyImport_ImportModule("importlib.util");
-			if (!importlibUtil)
-			{
-				SCRIPT_ERROR_CHECK();
-				return false;
-			}
-		}
-
-		std::string moduleName = "_kbe_plugin_" + entityapp_plugins::safeModuleName(iter->name) + "_" +
-			entityapp_plugins::safeModuleName(COMPONENT_NAME_EX(componentType())) + "_" + entityapp_plugins::safeModuleName(componentIter->second.entry);
-
-		PyObject* spec = PyObject_CallMethod(importlibUtil,
-			const_cast<char*>("spec_from_file_location"),
-			const_cast<char*>("ss"),
-			moduleName.c_str(),
-			entryPath.c_str());
-
-		if (!spec)
-		{
-			SCRIPT_ERROR_CHECK();
-			Py_XDECREF(importlibUtil);
-			return false;
-		}
-
-		PyObject* pyModule = PyObject_CallMethod(importlibUtil,
-			const_cast<char*>("module_from_spec"),
-			const_cast<char*>("O"),
-			spec);
-
-		if (!pyModule)
-		{
-			SCRIPT_ERROR_CHECK();
-			Py_DECREF(spec);
-			Py_XDECREF(importlibUtil);
-			return false;
-		}
-
-		PyObject* loader = PyObject_GetAttrString(spec, "loader");
-		PyObject* pyRet = loader ? PyObject_CallMethod(loader, const_cast<char*>("exec_module"), const_cast<char*>("O"), pyModule) : NULL;
-		Py_XDECREF(loader);
-		Py_DECREF(spec);
-
-		if (!pyRet)
-		{
-			ERROR_MSG(fmt::format("EntityApp::installPluginModules: could not import [{}] for plugin [{}]\n",
-				entryPath, iter->name));
-			SCRIPT_ERROR_CHECK();
-			Py_DECREF(pyModule);
-			Py_XDECREF(importlibUtil);
-			return false;
-		}
-
-		Py_DECREF(pyRet);
-		pluginEntryScripts_.push_back(pyModule);
-	}
-
-	Py_XDECREF(importlibUtil);
-	return true;
-}
-
-template<class E>
-void EntityApp<E>::dispatchPluginEvent(const std::string& eventName)
-{
-	for (std::vector<PyObject*>::iterator iter = pluginEntryScripts_.begin(); iter != pluginEntryScripts_.end(); ++iter)
-		entityapp_plugins::callEntry(*iter, eventName, "", false);
-}
-
-template<class E>
-void EntityApp<E>::dispatchPluginEvent(const std::string& eventName, bool arg)
-{
-	for (std::vector<PyObject*>::iterator iter = pluginEntryScripts_.begin(); iter != pluginEntryScripts_.end(); ++iter)
-		entityapp_plugins::callEntry(*iter, eventName, "i", arg);
-}
-
-template<class E>
-void EntityApp<E>::uninstallPluginModules()
-{
-	for (std::vector<PyObject*>::iterator iter = pluginEntryScripts_.begin(); iter != pluginEntryScripts_.end(); ++iter)
-		Py_XDECREF(*iter);
-
-	pluginEntryScripts_.clear();
 }
 
 template<class E>
@@ -779,7 +635,7 @@ bool EntityApp<E>::uninstallPyModules()
 	// script::PyGC::set_debug(script::PyGC::DEBUG_STATS|script::PyGC::DEBUG_LEAK);
 	// script::PyGC::collect();
 	unregisterPyObjectToScript("globalData");
-	S_RELEASE(pGlobalData_);
+	S_RELEASE(pGlobalData_); 
 
 	S_RELEASE(pEntities_);
 	unregisterPyObjectToScript("entities");
@@ -804,23 +660,23 @@ E* EntityApp<E>::createEntity(const char* entityType, PyObject* params,
 		PyErr_PrintEx(0);
 		return NULL;
 	}
-
+	
 	ScriptDefModule* sm = EntityDef::findScriptModule(entityType);
 	if(sm == NULL)
 	{
-		PyErr_Format(PyExc_TypeError, "EntityApp::createEntity: entityType [%s] not found! Please register in entities.xml and implement a %s.def and %s.py\n",
+		PyErr_Format(PyExc_TypeError, "EntityApp::createEntity: entityType [%s] not found! Please register in entities.xml and implement a %s.def and %s.py\n", 
 			entityType, entityType, entityType);
-
+		
 		PyErr_PrintEx(0);
 		return NULL;
 	}
 	else if(componentType_ == CELLAPP_TYPE ? !sm->hasCell() : !sm->hasBase())
 	{
-		PyErr_Format(PyExc_TypeError, "EntityApp::createEntity: cannot create %s(%s=false)! Please check the setting of the entities.xml and the implementation of %s.py\n",
-			entityType,
-			(componentType_ == CELLAPP_TYPE ? "hasCell()" : "hasBase()"),
+		PyErr_Format(PyExc_TypeError, "EntityApp::createEntity: cannot create %s(%s=false)! Please check the setting of the entities.xml and the implementation of %s.py\n", 
+			entityType, 
+			(componentType_ == CELLAPP_TYPE ? "hasCell()" : "hasBase()"), 
 			entityType);
-
+		
 		PyErr_PrintEx(0);
 		return NULL;
 	}
@@ -832,15 +688,22 @@ E* EntityApp<E>::createEntity(const char* entityType, PyObject* params,
 	if(id <= 0)
 		id = idClient_.alloc();
 
+	// 组件默认值会在实体构造期间读取当前实体 ID，必须先建立上下文再执行 placement new。
+	// Component defaults read the current entity ID during construction, so establish the context before placement new.
 	EntityDef::context().currEntityID = id;
-
+	
 	E* entity = onCreateEntity(obj, sm, id);
 
 	if(initProperty)
+	{
+		// 实体构造可能暂时切到 Cell 域，初始化 Base/Cell 自身属性前恢复应用所属域。
+		// Entity construction may temporarily select Cell; restore the application's own domain before initializing its properties.
+		EntityDef::context().currComponentType = componentType_;
 		entity->initProperty();
+	}
 
 	// 将entity加入entities
-	pEntities_->add(id, entity);
+	pEntities_->add(id, entity); 
 
 	// 初始化脚本
 	if(isInitializeScript)
@@ -850,7 +713,7 @@ E* EntityApp<E>::createEntity(const char* entityType, PyObject* params,
 
 	if(g_debugEntity)
 	{
-		INFO_MSG(fmt::format("EntityApp::createEntity: new {} ({}) refc={}.\n", entityType, id, obj->ob_refcnt));
+		INFO_MSG(fmt::format("EntityApp::createEntity: new {} ({}) refc={}.\n", entityType, id, Py_REFCNT(obj)));
 	}
 	else
 	{
@@ -871,7 +734,7 @@ template<class E>
 void EntityApp<E>::onSignalled(int sigNum)
 {
 	this->ServerApp::onSignalled(sigNum);
-
+	
 	switch (sigNum)
 	{
 	case SIGQUIT:
@@ -879,24 +742,28 @@ void EntityApp<E>::onSignalled(int sigNum)
 				"{}Mgr killing this {} because it has been "
 					"unresponsive for too long. Look at the callstack from "
 					"the core dump to find the likely cause.\n",
-				COMPONENT_NAME_EX(componentType_),
+				COMPONENT_NAME_EX(componentType_), 
 				COMPONENT_NAME_EX(componentType_)));
-
+		
 		break;
-	default:
+	default: 
 		break;
 	}
 }
 
 template<class E>
-PyObject* EntityApp<E>::tryGetEntity(COMPONENT_ID componentID, ENTITY_ID eid)
+PyObject* EntityApp<E>::tryGetEntityByEntityCall(COMPONENT_ID componentID, ENTITY_ID eid)
 {
 	if(componentID != componentID_)
 		return NULL;
-
+	
 	E* entity = pEntities_->find(eid);
 	if(entity == NULL){
-		ERROR_MSG(fmt::format("EntityApp::tryGetEntity: can't found entity:{}.\n", eid));
+		// Unpickling must retain the EntityCall because ENTITYCALL values are not nullable.
+		// Record the stale lifecycle edge here; sendCall reports a rate-limited warning if used.
+		// ENTITYCALL 值不可为空，因此反序列化仍需保留代理；这里只记录生命周期陈旧引用，
+		// 真正使用时由 sendCall 输出限频告警。
+		recordStaleLocalEntityCallResolution();
 		return NULL;
 	}
 
@@ -904,20 +771,25 @@ PyObject* EntityApp<E>::tryGetEntity(COMPONENT_ID componentID, ENTITY_ID eid)
 }
 
 template<class E>
-Network::Channel* EntityApp<E>::findChannelByEntityCall(EntityCallAbstract& entityCall)
+Network::Channel* EntityApp<E>::findChannelByEntityCall(EntityCall& entitycall)
 {
 	// 如果组件ID大于0则查找组件
-	if(entityCall.componentID() > 0)
+	if(entitycall.componentID() > 0)
 	{
-		Components::ComponentInfos* cinfos =
-			Components::getSingleton().findComponent(entityCall.componentID());
+		Components::ComponentInfos* cinfos = 
+			Components::getSingleton().findComponent(entitycall.componentID());
 
 		if(cinfos != NULL && cinfos->pChannel != NULL)
-			return cinfos->pChannel;
+			return cinfos->pChannel; 
 	}
 	else
 	{
-		return Components::getSingleton().pNetworkInterface()->findChannel(entityCall.addr());
+		// 客户端 EntityCall 必须同时校验传输命名空间、外部属性和绑定的 Proxy，
+		// 否则同机 KCP/内部 TCP 临时端口重号会把 ClientInterface 数据写入组件连接。
+		// Client EntityCalls must match transport namespace, external scope, and bound Proxy;
+		// otherwise a local KCP/internal-TCP port collision can route ClientInterface bytes into a component link.
+		return Components::getSingleton().pNetworkInterface()->findExternalChannel(
+			entitycall.addr(), entitycall.id());
 	}
 
 	return NULL;
@@ -946,8 +818,11 @@ void EntityApp<E>::handleGameTick()
 
 	++g_kbetime;
 	threadPool_.onMainThreadTick();
+	// 回调超时必须由稳定主循环驱动，不能依赖后续 save/take 偶然触发。
+	// Callback expiry is driven by the stable main loop instead of depending on later save/take calls.
+	pyCallbackMgr_.tick();
 	handleTimers();
-
+	
 	{
 		networkInterface().processChannels(KBEngine::Network::MessageHandlers::pMainMessageHandlers);
 	}
@@ -977,9 +852,9 @@ E* EntityApp<E>::findEntity(ENTITY_ID entityID)
 template<class E>
 void EntityApp<E>::onReqAllocEntityID(Network::Channel* pChannel, ENTITY_ID startID, ENTITY_ID endID)
 {
-	if(pChannel->isExternal())
+	if(pChannel == NULL || pChannel->isExternal())
 		return;
-
+	
 	// INFO_MSG("EntityApp::onReqAllocEntityID: entityID alloc(%d-%d).\n", startID, endID);
 	idClient_.onAddRange(startID, endID);
 }
@@ -998,31 +873,18 @@ PyObject* EntityApp<E>::__py_getAppPublish(PyObject* self, PyObject* args)
 }
 
 template<class E>
-PyObject* EntityApp<E>::__py_getCustomCfg(PyObject* self, PyObject* args)
+PyObject* EntityApp<E>::__py_getCustomCfg(PyObject* self, const script::Args& args)
 {
-	// EntityApp组件复用PythonApp的实现，保证所有服务端组件读取customCfg时的缺省值、类型转换和错误处理完全一致。
 	return PythonApp::__py_getCustomCfg(self, args);
 }
 
 template<class E>
-PyObject* EntityApp<E>::__py_getWatcher(PyObject* self, PyObject* args)
+PyObject* EntityApp<E>::__py_getWatcher(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t argCount = PyTuple_Size(args);
-	if(argCount != 1)
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::getWatcher(): args[strpath] error!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
 	char* path;
 
-	if(!PyArg_ParseTuple(args, "s", &path))
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::getWatcher(): args[strpath] error!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
+	if (!args.parse(script::sig::getWatcher, &path))
+		return nullptr;
 
 	//DebugHelper::getSingleton().setScriptMsgType(type);
 
@@ -1030,8 +892,7 @@ PyObject* EntityApp<E>::__py_getWatcher(PyObject* self, PyObject* args)
 	if(pWobj.get() == NULL)
 	{
 		PyErr_Format(PyExc_TypeError, "KBEngine::getWatcher(): not found watcher[%s]!", path);
-		PyErr_PrintEx(0);
-		return 0;
+		return nullptr;
 	}
 
 	WATCHER_VALUE_TYPE wtype = pWobj->getType();
@@ -1103,14 +964,14 @@ PyObject* EntityApp<E>::__py_getWatcher(PyObject* self, PyObject* args)
 		{
 			float v;
 			(*stream) >> v;
-			pyval = PyLong_FromDouble(v);
+			pyval = PyFloat_FromDouble(v);
 		}
 		break;
 	case WATCHER_VALUE_TYPE_DOUBLE:
 		{
 			double v;
 			(*stream) >> v;
-			pyval = PyLong_FromDouble(v);
+			pyval = PyFloat_FromDouble(v);
 		}
 		break;
 	case WATCHER_VALUE_TYPE_CHAR:
@@ -1144,31 +1005,19 @@ PyObject* EntityApp<E>::__py_getWatcher(PyObject* self, PyObject* args)
 }
 
 template<class E>
-PyObject* EntityApp<E>::__py_getWatcherDir(PyObject* self, PyObject* args)
+PyObject* EntityApp<E>::__py_getWatcherDir(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t argCount = PyTuple_Size(args);
-	if(argCount != 1)
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::getWatcherDir(): args[strpath] error!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
 	char* path;
 
-	if(!PyArg_ParseTuple(args, "s", &path))
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::getWatcherDir(): args[strpath] error!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
+	if (!args.parse(script::sig::getWatcherDir, &path))
+		return nullptr;
 
 	std::vector<std::string> vec;
 	WatcherPaths::root().dirPath(path, vec);
 
-	PyObject* pyTuple = PyTuple_New(static_cast<Py_ssize_t>(vec.size()));
+	PyObject* pyTuple = PyTuple_New(vec.size());
 	std::vector<std::string>::iterator iter = vec.begin();
-	Py_ssize_t i = 0;
+	int i = 0;
 	for(; iter != vec.end(); ++iter)
 	{
 		PyTuple_SET_ITEM(pyTuple, i++, PyUnicode_FromString((*iter).c_str()));
@@ -1178,48 +1027,24 @@ PyObject* EntityApp<E>::__py_getWatcherDir(PyObject* self, PyObject* args)
 }
 
 template<class E>
-PyObject* EntityApp<E>::__py_setScriptLogType(PyObject* self, PyObject* args)
+PyObject* EntityApp<E>::__py_setScriptLogType(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t argCount = PyTuple_Size(args);
-	if(argCount != 1)
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::scriptLogType(): args error!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
 	int type = -1;
 
-	if(!PyArg_ParseTuple(args, "i", &type))
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::scriptLogType(): args error!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
+	if (!args.parse(script::sig::scriptLogType, &type))
+		return nullptr;
 
 	DebugHelper::getSingleton().setScriptMsgType(type);
 	S_Return;
 }
 
 template<class E>
-PyObject* EntityApp<E>::__py_getResFullPath(PyObject* self, PyObject* args)
+PyObject* EntityApp<E>::__py_getResFullPath(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t argCount = PyTuple_Size(args);
-	if(argCount != 1)
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::getResFullPath(): args error!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
 	char* respath = NULL;
 
-	if(!PyArg_ParseTuple(args, "s", &respath))
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::getResFullPath(): args error!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
+	if (!args.parse(script::sig::getResFullPath, &respath))
+		return nullptr;
 
 	if(!Resmgr::getSingleton().hasRes(respath))
 		return PyUnicode_FromString("");
@@ -1229,234 +1054,38 @@ PyObject* EntityApp<E>::__py_getResFullPath(PyObject* self, PyObject* args)
 }
 
 template<class E>
-PyObject* EntityApp<E>::__py_hasRes(PyObject* self, PyObject* args)
+PyObject* EntityApp<E>::__py_hasRes(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t argCount = PyTuple_Size(args);
-	if(argCount != 1)
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::hasRes(): args error!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
 	char* respath = NULL;
 
-	if(!PyArg_ParseTuple(args, "s", &respath))
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::hasRes(): args error!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
+	if (!args.parse(script::sig::hasRes, &respath))
+		return nullptr;
 
 	return PyBool_FromLong(Resmgr::getSingleton().hasRes(respath));
 }
 
 template<class E>
-PyObject* EntityApp<E>::__py_kbeOpen(PyObject* self, PyObject* args)
+PyObject* EntityApp<E>::__py_kbeOpen(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t argCount = PyTuple_Size(args);
-	if (argCount < 1)
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::open(): args error!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	char* respath = NULL;
-	char* fargs = NULL;
-	char* encodingArg = NULL;
-
-	if (!PyArg_ParseTuple(args, "s|ss", &respath, &fargs, &encodingArg))
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::open(): args error!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	std::string sfullpath = Resmgr::getSingleton().matchRes(respath);
-
-	PyObject *ioMod = PyImport_ImportModule("io");
-
-	// SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-	PyObject *openedFile = NULL;
-	if (argCount > 1)
-	{
-		openedFile = PyObject_CallMethod(ioMod, const_cast<char*>("open"),
-			const_cast<char*>("ssis"),
-			const_cast<char*>(sfullpath.c_str()),
-			fargs,
-			-1,
-			encodingArg);
-	}
-	else
-	{
-		openedFile = PyObject_CallMethod(ioMod, const_cast<char*>("open"),
-			const_cast<char*>("s"),
-			const_cast<char*>(sfullpath.c_str()));
-	}
-
-	Py_DECREF(ioMod);
-
-	if (openedFile == NULL)
-	{
-		SCRIPT_ERROR_CHECK();
-	}
-
-	return openedFile;
+	return script::openResource<true>(args);
 }
 
 template<class E>
-PyObject* EntityApp<E>::__py_matchPath(PyObject* self, PyObject* args)
+PyObject* EntityApp<E>::__py_matchPath(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t argCount = PyTuple_Size(args);
-	if(argCount != 1)
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::matchPath(): args error!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
 	char* respath = NULL;
 
-	if(!PyArg_ParseTuple(args, "s", &respath))
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::matchPath(): args error!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
+	if (!args.parse(script::sig::matchPath, &respath))
+		return nullptr;
 
 	std::string path = Resmgr::getSingleton().matchPath(respath);
 	return PyUnicode_FromStringAndSize(path.c_str(), path.size());
 }
 
 template<class E>
-PyObject* EntityApp<E>::__py_listPathRes(PyObject* self, PyObject* args)
+PyObject* EntityApp<E>::__py_listPathRes(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t argCount = PyTuple_Size(args);
-	if(argCount < 1 || argCount > 2)
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::listPathRes(): args[path, pathargs=\'*.*\'] error!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	std::wstring wExtendName = L"*";
-	PyObject* pathobj = NULL;
-	PyObject* path_argsobj = NULL;
-
-	if(argCount == 1)
-	{
-		if(!PyArg_ParseTuple(args, "O", &pathobj))
-		{
-			PyErr_Format(PyExc_TypeError, "KBEngine::listPathRes(): args[path] error!");
-			PyErr_PrintEx(0);
-			return 0;
-		}
-	}
-	else
-	{
-		if(!PyArg_ParseTuple(args, "O|O", &pathobj, &path_argsobj))
-		{
-			PyErr_Format(PyExc_TypeError, "KBEngine::listPathRes(): args[path, pathargs=\'*.*\'] error!");
-			PyErr_PrintEx(0);
-			return 0;
-		}
-
-		if(PyUnicode_Check(path_argsobj))
-		{
-			wchar_t* fargs = NULL;
-			fargs = PyUnicode_AsWideCharString(path_argsobj, NULL);
-			wExtendName = fargs;
-			PyMem_Free(fargs);
-		}
-		else
-		{
-			if(PySequence_Check(path_argsobj))
-			{
-				wExtendName = L"";
-				Py_ssize_t size = PySequence_Size(path_argsobj);
-				for(int i=0; i<size; ++i)
-				{
-					PyObject* pyobj = PySequence_GetItem(path_argsobj, i);
-					if(!PyUnicode_Check(pyobj))
-					{
-						PyErr_Format(PyExc_TypeError, "KBEngine::listPathRes(): args[path, pathargs=\'*.*\'] error!");
-						PyErr_PrintEx(0);
-						return 0;
-					}
-
-					wchar_t* wtemp = NULL;
-					wtemp = PyUnicode_AsWideCharString(pyobj, NULL);
-					wExtendName += wtemp;
-					wExtendName += L"|";
-					PyMem_Free(wtemp);
-				}
-			}
-			else
-			{
-				PyErr_Format(PyExc_TypeError, "KBEngine::listPathRes(): args[pathargs] error!");
-				PyErr_PrintEx(0);
-				return 0;
-			}
-		}
-	}
-
-	if(!PyUnicode_Check(pathobj))
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::listPathRes(): args[path] error!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	if(PyUnicode_GET_LENGTH(pathobj) == 0)
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::listPathRes(): args[path] is NULL!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	if(wExtendName.size() == 0)
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::listPathRes(): args[pathargs] is NULL!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	if(wExtendName[0] == '.')
-		wExtendName.erase(wExtendName.begin());
-
-	if(wExtendName.size() == 0)
-		wExtendName = L"*";
-
-	wchar_t* respath = PyUnicode_AsWideCharString(pathobj, NULL);
-	if(respath == NULL)
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::listPathRes(): args[path] is NULL!");
-		PyErr_PrintEx(0);
-		return 0;
-	}
-
-	char* cpath = strutil::wchar2char(respath);
-	std::string foundPath = Resmgr::getSingleton().matchPath(cpath);
-	free(cpath);
-	PyMem_Free(respath);
-
-	respath = strutil::char2wchar(foundPath.c_str());
-
-	std::vector<std::wstring> results;
-	Resmgr::getSingleton().listPathRes(respath, wExtendName, results);
-	PyObject* pyresults = PyTuple_New(static_cast<Py_ssize_t>(results.size()));
-
-	std::vector<std::wstring>::iterator iter = results.begin();
-	int i = 0;
-
-	for(; iter != results.end(); ++iter)
-	{
-		PyTuple_SET_ITEM(pyresults, i++, PyUnicode_FromWideChar((*iter).c_str(), (*iter).size()));
-	}
-
-	free(respath);
-	return pyresults;
+	return script::listPathRes(args);
 }
 
 template<class E>
@@ -1464,11 +1093,16 @@ void EntityApp<E>::startProfile_(Network::Channel* pChannel, std::string profile
 {
 	if(pChannel->isExternal())
 		return;
-
+	
 	switch(profileType)
 	{
 	case 0:	// pyprofile
 		new PyProfileHandler(this->networkInterface(), timelen, profileName, pChannel->addr());
+		return;
+	case 4: // pytickprofile
+		// Keep GUIConsole aligned with Telnet/WebConsole tick profiling for entity apps.
+		// 与 Telnet/WebConsole 的逐 Tick Python 采样保持一致，便于直接观察实体进程脚本热点。
+		new PyTickProfileHandler(this->networkInterface(), timelen, profileName, pChannel->addr());
 		return;
 	default:
 		break;
@@ -1478,14 +1112,14 @@ void EntityApp<E>::startProfile_(Network::Channel* pChannel, std::string profile
 }
 
 template<class E>
-void EntityApp<E>::onDbmgrInitCompleted(Network::Channel* pChannel,
-						GAME_TIME gametime, ENTITY_ID startID, ENTITY_ID endID,
-						COMPONENT_ORDER startGlobalOrder, COMPONENT_ORDER startGroupOrder,
+void EntityApp<E>::onDbmgrInitCompleted(Network::Channel* pChannel, 
+						GAME_TIME gametime, ENTITY_ID startID, ENTITY_ID endID, 
+						COMPONENT_ORDER startGlobalOrder, COMPONENT_ORDER startGroupOrder, 
 						const std::string& digest)
 {
 	if(pChannel->isExternal())
 		return;
-
+	
 	INFO_MSG(fmt::format("EntityApp::onDbmgrInitCompleted: entityID alloc({}-{}), startGlobalOrder={}, startGroupOrder={}, digest={}.\n",
 		startID, endID, startGlobalOrder, startGroupOrder, digest));
 
@@ -1511,12 +1145,17 @@ void EntityApp<E>::onDbmgrInitCompleted(Network::Channel* pChannel,
 template<class E>
 void EntityApp<E>::onBroadcastGlobalDataChanged(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 {
-	if(pChannel->isExternal())
+	if (!Components::getSingleton().isExpectedComponentChannel(DBMGR_TYPE, pChannel))
+	{
+		WARNING_MSG(fmt::format("EntityApp::onBroadcastGlobalDataChanged: rejected non-DBMgr source, addr={}.\n",
+			pChannel->c_str()));
+		s.done();
 		return;
-
+	}
+	
 	std::string key, value;
 	bool isDelete;
-
+	
 	s >> isDelete;
 	s.readBlob(key);
 
@@ -1538,7 +1177,7 @@ void EntityApp<E>::onBroadcastGlobalDataChanged(Network::Channel* pChannel, KBEn
 		{
 			// 通知脚本
 			// SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-			SCRIPT_OBJECT_CALL_ARGS1(getEntryScript().get(), const_cast<char*>("onGlobalDataDel"),
+			SCRIPT_OBJECT_CALL_ARGS1(getEntryScript().get(), const_cast<char*>("onGlobalDataDel"), 
 				const_cast<char*>("O"), pyKey, false);
 		}
 	}
@@ -1556,7 +1195,7 @@ void EntityApp<E>::onBroadcastGlobalDataChanged(Network::Channel* pChannel, KBEn
 		{
 			// 通知脚本
 			// SCOPED_PROFILE(SCRIPTCALL_PROFILE);
-			SCRIPT_OBJECT_CALL_ARGS2(getEntryScript().get(), const_cast<char*>("onGlobalData"),
+			SCRIPT_OBJECT_CALL_ARGS2(getEntryScript().get(), const_cast<char*>("onGlobalData"), 
 				const_cast<char*>("OO"), pyKey, pyValue, false);
 		}
 
@@ -1571,9 +1210,13 @@ void EntityApp<E>::onExecScriptCommand(Network::Channel* pChannel, KBEngine::Mem
 {
 	if(pChannel->isExternal())
 		return;
-
+	
 	std::string cmd;
 	s.readBlob(cmd);
+	if (!this->validateManagementAdminToken(pChannel, s, "onExecScriptCommand"))
+	{
+		return;
+	}
 
 	PyObject* pycmd = PyUnicode_DecodeUTF8(cmd.data(), cmd.size(), NULL);
 	if(pycmd == NULL)
@@ -1582,7 +1225,7 @@ void EntityApp<E>::onExecScriptCommand(Network::Channel* pChannel, KBEngine::Mem
 		return;
 	}
 
-	DEBUG_MSG(fmt::format("EntityApp::onExecScriptCommand: size({}), command={}.\n",
+	DEBUG_MSG(fmt::format("EntityApp::onExecScriptCommand: size({}), command={}.\n", 
 		cmd.size(), cmd));
 
 	std::string retbuf = "";
@@ -1621,16 +1264,28 @@ int EntityApp<E>::tickPassedPercent(uint64 curr)
 template<class E>
 uint64 EntityApp<E>::checkTickPeriod()
 {
-	uint64 curr = timestamp();
-	int percent = tickPassedPercent(curr);
+	const uint64 curr = timestamp();
+	const uint64 elapsed = curr - lastTimestamp_;
+	const int percent = tickPassedPercent(curr);
 
 	if (percent > 200)
 	{
-		WARNING_MSG(fmt::format("EntityApp::checkTickPeriod: tick took {0}% ({1:.2f} seconds)!\n",
-					percent, (float(percent)/1000.f)));
+		const uint64 warningInterval = static_cast<uint64>(10.0 * stampsPerSecondD());
+		const ProfileWarningLimiter::Decision decision = tickWarningLimiter_.record(
+			curr, elapsed, warningInterval);
+		if (decision.shouldLog)
+		{
+			WARNING_MSG(fmt::format(
+				"EntityApp::checkTickPeriod: tick took {}% ({:.2f} seconds) "
+				"(slowPeriods={}, suppressedSinceLast={}, intervalMax={:.2f} seconds)!\n",
+				percent,
+				(static_cast<double>(elapsed) / stampsPerSecondD()),
+				tickWarningLimiter_.slowCallCount(),
+				decision.suppressedSinceLastLog,
+				(static_cast<double>(decision.intervalMaxDuration) / stampsPerSecondD())));
+		}
 	}
 
-	uint64 elapsed = curr - lastTimestamp_;
 	lastTimestamp_ = curr;
 	return elapsed;
 }
@@ -1667,37 +1322,30 @@ void EntityApp<E>::updateLoad()
 		}
 	}
 
-	// 文件触发热更：在 assets 目录下 touch/修改 .hotreload 文件即可触发所有 app 的 reloadScript
-	// 仅在开发模式（publish=0）下生效；PyCharm 插件只需写入该文件即可
-	if (g_appPublish == 0)
-	{
-		static enum { UNINIT, ABSENT, PRESENT } s_state = UNINIT;
-		static uint64 s_stamp = 0;
-		std::string hotreloadFile = Resmgr::getSingleton().getPyUserScriptsPath() + ".hotreload";
-
-		struct stat st;
-		if (stat(hotreloadFile.c_str(), &st) == 0)
-		{
-			uint64 stamp = ((uint64)st.st_mtime << 32) ^ (uint64)st.st_size;
-
-			if ((s_state == ABSENT) || (s_state == PRESENT && stamp != s_stamp))
-			{
-				INFO_MSG(fmt::format("{}::updateLoad: .hotreload changed, triggering reloadScript.\n",
-					COMPONENT_NAME_EX(g_componentType)));
-				reloadScript(false);
-			}
-
-			s_stamp = stamp;
-			s_state = PRESENT;
-		}
-		else
-		{
-			s_state = ABSENT;
-		}
-	}
-
 	calcLoad((float)spareTime);
 	onUpdateLoad();
+
+	// 开发环境可通过修改 scripts/.hotreload 触发逻辑热更；只比较元数据，不增加目录扫描的每 Tick IO。
+	// Development builds can touch scripts/.hotreload to trigger a logic reload; metadata checks avoid per-tick directory scans.
+	if (g_appPublish == 0)
+	{
+		static bool initialized = false;
+		static bool existed = false;
+		static uint64 lastStamp = 0;
+		std::string hotreloadFile = Resmgr::getSingleton().getPyUserScriptsPath() + ".hotreload";
+		struct stat st;
+		bool exists = stat(hotreloadFile.c_str(), &st) == 0;
+		uint64 stamp = exists ? ((static_cast<uint64>(st.st_mtime) << 32) ^ static_cast<uint64>(st.st_size)) : 0;
+		if (initialized && exists && (!existed || stamp != lastStamp))
+		{
+			INFO_MSG(fmt::format("{}::updateLoad: .hotreload changed, triggering reloadScript(false).\n",
+				COMPONENT_NAME_EX(g_componentType)));
+			reloadScript(false);
+		}
+		initialized = true;
+		existed = exists;
+		lastStamp = stamp;
+	}
 }
 
 template<class E>
@@ -1715,115 +1363,44 @@ void EntityApp<E>::calcLoad(float spareTime)
 template<class E>
 void EntityApp<E>::onReloadScript(bool fullReload)
 {
-	INFO_MSG(fmt::format("{}::onReloadScript: begin, fullReload={}.\n",
-		COMPONENT_NAME_EX(g_componentType), fullReload));
-
-	// EntityCall 持有脚本类型/方法描述相关缓存，Entity 脚本换类之后必须同步刷新，
-	// 否则跨进程调用可能仍按旧的 method/property 描述打包。
 	EntityCall::ENTITYCALLS::iterator iter = EntityCall::entityCalls.begin();
 	for(; iter != EntityCall::entityCalls.end(); ++iter)
 	{
 		(*iter)->reload();
 	}
 
-	INFO_MSG(fmt::format("{}::onReloadScript: entitycalls reloaded, count={}.\n",
-		COMPONENT_NAME_EX(g_componentType), EntityCall::entityCalls.size()));
-
-	// 全局组件列表中既包含挂在 Entity 上的组件，也可能包含反序列化/临时引用过的组件。
-	// 每个组件用 reloadGeneration_ 去重，所以即使 Entity::reload 过程中已经刷新过，
-	// 这里再次遍历也不会重复初始化同一代热更。
-	EntityComponent::ENTITY_COMPONENTS::iterator iter1 = EntityComponent::entity_components.begin();
-	for (; iter1 != EntityComponent::entity_components.end(); ++iter1)
-	{
-		(*iter1)->reload(fullReload);
-	}
-
-	INFO_MSG(fmt::format("{}::onReloadScript: components reloaded, count={}.\n",
-		COMPONENT_NAME_EX(g_componentType), EntityComponent::reloadCount()));
+	EntityComponent::ENTITY_COMPONENTS::iterator componentIter = EntityComponent::entity_components.begin();
+	for (; componentIter != EntityComponent::entity_components.end(); ++componentIter)
+		(*componentIter)->reload(fullReload);
 }
 
 template<class E>
 bool EntityApp<E>::callEntityOnReload(E* entity, bool fullReload)
 {
-	// 脚本层完全无侵入：没有 onReload 方法就静默跳过，不要求所有 Entity 实现该接口。
-	PyObject* pyFunc = PyObject_GetAttrString(static_cast<PyObject*>(entity), "onReload");
-	if (!pyFunc)
+	PyObject* callback = PyObject_GetAttrString(static_cast<PyObject*>(entity), "onReload");
+	if (!callback)
 	{
 		PyErr_Clear();
 		return false;
 	}
-
-	if (!PyCallable_Check(pyFunc))
+	if (!PyCallable_Check(callback))
 	{
-		// 属性存在但不可调用通常是脚本写错，例如 onReload = 1。
-		// 这里只告警，不中断整个热更流程。
 		WARNING_MSG(fmt::format("{}::callEntityOnReload: {} {}.onReload is not callable.\n",
 			COMPONENT_NAME_EX(g_componentType), entity->scriptName(), entity->id()));
-
-		Py_DECREF(pyFunc);
+		Py_DECREF(callback);
 		return false;
 	}
 
-	PyObject* pyResult = PyObject_CallFunction(pyFunc, const_cast<char*>("i"), fullReload ? 1 : 0);
-	Py_DECREF(pyFunc);
-
-	if (pyResult != NULL)
-	{
-		// 兼容同步函数和 coroutine：如果脚本返回 awaitable，由 AsyncioHelper 接管；
-		// 如果是普通返回值，submitCoroutine 内部会按现有逻辑处理。
-		AsyncioHelper::submitCoroutine(pyResult);
-		Py_DECREF(pyResult);
-	}
-	else
+	PyObject* result = PyObject_CallFunction(callback, const_cast<char*>("i"), fullReload ? 1 : 0);
+	Py_DECREF(callback);
+	if (!result)
 	{
 		SCRIPT_ERROR_CHECK();
+		return false;
 	}
-
+	AsyncioHelper::submitCoroutine(result);
+	Py_DECREF(result);
 	return true;
-}
-
-template<class E>
-ReloadScriptEntityStats EntityApp<E>::reloadScriptEntitiesAndNotify(bool fullReload)
-{
-	ReloadScriptEntityStats stats;
-
-	typename Entities<E>::ENTITYS_MAP& entities = pEntities_->getEntities();
-	INFO_MSG(fmt::format("{}::reloadScriptEntitiesAndNotify: begin, fullReload={}, entities={}.\n",
-		COMPONENT_NAME_EX(g_componentType), fullReload, entities.size()));
-
-	typename Entities<E>::ENTITYS_MAP::iterator eiter = entities.begin();
-	for (; eiter != entities.end(); ++eiter)
-	{
-		// Entity::reload 会把在线 Entity 的 __class__ 切到新脚本类型。
-		// 非 fullReload 时不会重置数据属性，只更新行为层；fullReload 才做属性差异补齐。
-		static_cast<E*>(eiter->second.get())->reload(fullReload);
-		++stats.entitiesReloaded;
-	}
-
-	INFO_MSG(fmt::format("{}::reloadScriptEntitiesAndNotify: entities reloaded, count={}.\n",
-		COMPONENT_NAME_EX(g_componentType), stats.entitiesReloaded));
-
-	EntityApp<E>::onReloadScript(fullReload);
-
-	{
-		// onReload 放在 Entity/Component/EntityCall 都刷新之后调用，
-		// 这样脚本回调内访问自身方法、组件方法、EntityCall 都会尽量拿到新实现。
-		// 生产环境也会触发，但 fullReload 在生产会被强制降级为 false。
-		INFO_MSG(fmt::format("{}::reloadScriptEntitiesAndNotify: begin onReload callbacks, fullReload={}, publish={}.\n",
-			COMPONENT_NAME_EX(g_componentType), fullReload, g_appPublish));
-
-		eiter = entities.begin();
-		for (; eiter != entities.end(); ++eiter)
-		{
-			if (callEntityOnReload(static_cast<E*>(eiter->second.get()), fullReload))
-				++stats.onReloadCallbacks;
-		}
-
-		INFO_MSG(fmt::format("{}::reloadScriptEntitiesAndNotify: onReload callbacks done, count={}.\n",
-			COMPONENT_NAME_EX(g_componentType), stats.onReloadCallbacks));
-	}
-
-	return stats;
 }
 
 template<class E>
@@ -1832,102 +1409,77 @@ void EntityApp<E>::reloadScript(bool fullReload)
 	static bool isReloading = false;
 	if (isReloading)
 	{
-		// reload 过程中脚本的 onInit、Timer 或 telnet 命令如果再次触发 reload，
-		// 会和当前这轮 EntityDef/Entity/Timer 刷新交叉执行，容易产生半新半旧状态。
-		// 这里直接拒绝重入，要求上一轮完整结束后再发起下一次热更。
-		WARNING_MSG(fmt::format("{}::reloadScript: ignored reentrant reload request, fullReload={}.\n",
-			COMPONENT_NAME_EX(g_componentType), fullReload));
+		WARNING_MSG(fmt::format("{}::reloadScript: ignored reentrant request.\n",
+			COMPONENT_NAME_EX(g_componentType)));
 		return;
 	}
 
 	isReloading = true;
-	struct ReloadScriptGuard
+	struct ReloadGuard
 	{
 		bool& value;
-		ReloadScriptGuard(bool& v) : value(v) {}
-		~ReloadScriptGuard() { value = false; }
-	} reloadScriptGuard(isReloading);
+		ReloadGuard(bool& v) : value(v) {}
+		~ReloadGuard() { value = false; }
+	} reloadGuard(isReloading);
 
 	if (g_appPublish != 0 && fullReload)
 	{
-		// 生产环境只允许逻辑层热更。即使运维误传 True 或脚本不传参数走默认值，
-		// 这里也强制降级为 fullReload=false，避免线上触碰属性补齐、数据重建等高风险路径。
-		WARNING_MSG(fmt::format("{}::reloadScript: production mode forces fullReload=false, requested fullReload=true.\n",
+		WARNING_MSG(fmt::format("{}::reloadScript: production mode forces fullReload=false.\n",
 			COMPONENT_NAME_EX(g_componentType)));
 		fullReload = false;
 	}
 
-	INFO_MSG(fmt::format("{}::reloadScript: begin, fullReload={}.\n",
-		COMPONENT_NAME_EX(g_componentType), fullReload));
-
-	// 先重载 EntityDef 及脚本模块。EntityDef 内部会先刷新当前组件目录下已加载的依赖模块，
-	// 再加载 Entity/Component 主脚本，避免 interface/mixin 仍停留在旧实现。
 	ReloadScriptDefStats defStats = EntityDef::reload(fullReload);
-
-	INFO_MSG(fmt::format("{}::reloadScript: EntityDef::reload done, ok={}, changedFiles={}, skippedFiles={}, reloadedModules={}, duplicateModulePatches={}, staleAttrsKept={}.\n",
-		COMPONENT_NAME_EX(g_componentType), defStats.ok, defStats.changedFiles, defStats.skippedFiles,
-		defStats.reloadedModules, defStats.duplicateModulePatches, defStats.staleAttrsKept));
-
+	INFO_MSG(fmt::format("{}::reloadScript: definitions ok={}, changedFiles={}, skippedFiles={}, reloadedModules={}.\n",
+		COMPONENT_NAME_EX(g_componentType), defStats.ok, defStats.changedFiles,
+		defStats.skippedFiles, defStats.reloadedModules));
 	if (!defStats.ok)
 	{
-		// 脚本模块 reload 已经失败时不能继续刷新在线对象，否则会把 Entity/Timer 推到半新半旧状态。
-		ERROR_MSG(fmt::format("{}::reloadScript: aborted because EntityDef::reload failed.\n",
+		ERROR_MSG(fmt::format("{}::reloadScript: aborted after script reload failure.\n",
 			COMPONENT_NAME_EX(g_componentType)));
 		return;
 	}
-
-	if (defStats.changedFiles == 0)
+	if (!fullReload && defStats.changedFiles == 0 && PluginRuntime::instance().initialized())
 	{
-		// 没有任何脚本文件变化时，不刷新在线 Entity/Component/Timer，也不触发 onInit。
-		// 这样空 reload 只作为一次检查，不会给线上对象制造额外扰动。
-		INFO_MSG(fmt::format("{}::reloadScript: no changed script files, skip entity/component/timer/onInit refresh.\n",
+		INFO_MSG(fmt::format("{}::reloadScript: no changed files, online state unchanged.\n",
 			COMPONENT_NAME_EX(g_componentType)));
 		return;
 	}
 
-	// 开启组件热更代次。组件可能从 Entity::reload 和全局组件遍历两条路径被访问，
-	// 代次标记用于保证同一轮 reload 中每个组件只刷新一次。
 	EntityComponent::beginReload();
-	INFO_MSG(fmt::format("{}::reloadScript: EntityComponent::beginReload done.\n",
-		COMPONENT_NAME_EX(g_componentType)));
-
-	// 派生类 Baseapp/Cellapp 会在这里刷新在线 Entity，并触发 onReload(fullReload)。
 	onReloadScript(fullReload);
-	INFO_MSG(fmt::format("{}::reloadScript: onReloadScript done.\n",
-		COMPONENT_NAME_EX(g_componentType)));
 
-	// Timer 不重新创建，只把保存的 Python 回调对象重新定位到新脚本实现。
 	ReloadScriptTimerStats timerStats = PythonApp::reloadScriptTimers();
-
-	INFO_MSG(fmt::format("{}::reloadScript: fullReload={}, componentsReloaded={}, timersRefreshed={}, timersKeptOld={}\n",
-		COMPONENT_NAME_EX(g_componentType), fullReload, EntityComponent::reloadCount(),
+	INFO_MSG(fmt::format("{}::reloadScript: componentsReloaded={}, timersRefreshed={}, timersKeptOld={}.\n",
+		COMPONENT_NAME_EX(g_componentType), EntityComponent::reloadCount(),
 		timerStats.refreshed, timerStats.keptOld));
-
 	for (std::vector<std::string>::const_iterator iter = timerStats.keptOldCallbacks.begin();
 		iter != timerStats.keptOldCallbacks.end(); ++iter)
 	{
-		WARNING_MSG(fmt::format("{}::reloadScript: timer kept old callback: {}\n",
-			COMPONENT_NAME_EX(g_componentType), (*iter)));
+		WARNING_MSG(fmt::format("{}::reloadScript: timer kept old callback: {}.\n",
+			COMPONENT_NAME_EX(g_componentType), *iter));
 	}
+
+	// 定义和在线对象都切换成功后才重启插件，脚本语法错误不会先卸载仍可用的插件运行时。
+	// Restart plugins only after definitions and live objects switch successfully, so syntax errors do not first unload a working runtime.
+	if (!PluginRuntime::instance().reload(componentType_))
+		ERROR_MSG("EntityApp::reloadScript: plugin lifecycle reload failed.\n");
 
 	// SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 
 	// 所有脚本都加载完毕
-	PyObject* pyResult = PyObject_CallMethod(getEntryScript().get(),
-										const_cast<char*>("onInit"),
-										const_cast<char*>("i"),
+	PyObject* pyResult = PyObject_CallMethod(getEntryScript().get(), 
+										const_cast<char*>("onInit"), 
+										const_cast<char*>("i"), 
 										1);
 
-	if(pyResult != NULL) {
+	if(pyResult != NULL)
+	{
 		AsyncioHelper::submitCoroutine(pyResult);
 		Py_DECREF(pyResult);
 	}
 	else
 		SCRIPT_ERROR_CHECK();
-
-	uninstallPluginModules();
-	if (installPluginModules())
-		dispatchPluginEvent("onInit", true);
 }
 
 }

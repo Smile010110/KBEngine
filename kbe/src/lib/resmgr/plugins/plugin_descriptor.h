@@ -1,5 +1,3 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved.
-
 #ifndef KBE_PLUGIN_DESCRIPTOR_H
 #define KBE_PLUGIN_DESCRIPTOR_H
 
@@ -93,4 +91,3 @@ inline COMPONENT_TYPE getComponentTypeFromFolder(const std::string& folder)
 }
 
 #endif // KBE_PLUGIN_DESCRIPTOR_H
-

@@ -1,14 +1,39 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "navigation_mesh_handle.h"	
 #include "navigation/navigation.h"
+#include "navigation_tile_cache.h"
+#include "common/memorystream.h"
 #include "resmgr/resmgr.h"
 #include "thread/threadguard.h"
 #include "math/math.h"
 
 #include <cfloat>
+#include <algorithm>
 
-namespace KBEngine{	
+namespace KBEngine{
+
+namespace {
+constexpr int queryMaxNodes = 1024;
+}
 
 // Returns a random number [0..1)
 static float frand()
@@ -17,103 +42,117 @@ static float frand()
 	return (float)rand()/(float)RAND_MAX;
 }
 
-static bool overlapSegmentAABB(const float* s, const float* e, const float* bmin, const float* bmax)
+// 先用 tile 包围盒剔除不可能命中的区域，避免每条射线扫描全部 detail triangle。
+// Reject tiles by bounds first so each ray does not scan every detail triangle.
+static bool overlapSegmentAABB(const float* start, const float* end, const float* boundsMin, const float* boundsMax)
 {
-	const float eps = 0.001f;
-	for (int i = 0; i < 3; ++i)
+	const float epsilon = 0.001f;
+	for (int axis = 0; axis < 3; ++axis)
 	{
-		const float segMin = dtMin(s[i], e[i]) - eps;
-		const float segMax = dtMax(s[i], e[i]) + eps;
-		if (segMax < bmin[i] || segMin > bmax[i])
+		const float segmentMin = dtMin(start[axis], end[axis]) - epsilon;
+		const float segmentMax = dtMax(start[axis], end[axis]) + epsilon;
+		if (segmentMax < boundsMin[axis] || segmentMin > boundsMax[axis])
 			return false;
 	}
 
 	return true;
 }
 
-static bool intersectSegmentTriangle(const float* s, const float* e, const float* v0, const float* v1, const float* v2, float& t)
+// Detour raycast 描述导航平面内移动；检测 detail mesh 可补齐斜射线和垂直射线。
+// Detour raycast describes planar navigation; detail geometry adds sloped and vertical rays.
+static bool intersectSegmentTriangle(const float* start, const float* end, const float* vertex0,
+	const float* vertex1, const float* vertex2, float& distanceRatio)
 {
-	const float eps = 0.000001f;
-	float dir[3], edge1[3], edge2[3], pvec[3], tvec[3], qvec[3];
-	dtVsub(dir, e, s);
-	dtVsub(edge1, v1, v0);
-	dtVsub(edge2, v2, v0);
-	dtVcross(pvec, dir, edge2);
+	const float epsilon = 0.000001f;
+	float direction[3], edge1[3], edge2[3], perpendicular[3], startOffset[3], cross[3];
+	dtVsub(direction, end, start);
+	dtVsub(edge1, vertex1, vertex0);
+	dtVsub(edge2, vertex2, vertex0);
+	dtVcross(perpendicular, direction, edge2);
 
-	const float det = dtVdot(edge1, pvec);
-	if (fabsf(det) < eps)
+	const float determinant = dtVdot(edge1, perpendicular);
+	if (fabsf(determinant) < epsilon)
 		return false;
 
-	const float invDet = 1.0f / det;
-	dtVsub(tvec, s, v0);
-
-	const float u = dtVdot(tvec, pvec) * invDet;
-	if (u < -eps || u > 1.0f + eps)
+	const float inverseDeterminant = 1.0f / determinant;
+	dtVsub(startOffset, start, vertex0);
+	const float u = dtVdot(startOffset, perpendicular) * inverseDeterminant;
+	if (u < -epsilon || u > 1.0f + epsilon)
 		return false;
 
-	dtVcross(qvec, tvec, edge1);
-	const float v = dtVdot(dir, qvec) * invDet;
-	if (v < -eps || u + v > 1.0f + eps)
+	dtVcross(cross, startOffset, edge1);
+	const float v = dtVdot(direction, cross) * inverseDeterminant;
+	if (v < -epsilon || u + v > 1.0f + epsilon)
 		return false;
 
-	t = dtVdot(edge2, qvec) * invDet;
-	return t >= -eps && t <= 1.0f + eps;
+	distanceRatio = dtVdot(edge2, cross) * inverseDeterminant;
+	return distanceRatio >= -epsilon && distanceRatio <= 1.0f + epsilon;
 }
 
-static const float* getDetailTriVert(const dtMeshTile* tile, const dtPoly* poly, const dtPolyDetail* detail, unsigned char idx)
+static const float* getDetailTriangleVertex(const dtMeshTile* tile, const dtPoly* polygon,
+	const dtPolyDetail* detail, unsigned char vertexIndex)
 {
-	if (idx < poly->vertCount)
-		return &tile->verts[poly->verts[idx] * 3];
+	if (vertexIndex < polygon->vertCount)
+		return tile->verts ? &tile->verts[polygon->verts[vertexIndex] * 3] : NULL;
 
-	return &tile->detailVerts[(detail->vertBase + idx - poly->vertCount) * 3];
+	return tile->detailVerts ?
+		&tile->detailVerts[(detail->vertBase + vertexIndex - polygon->vertCount) * 3] : NULL;
 }
 
-static bool passDefaultQueryFilter(const dtQueryFilter& filter, const dtPoly* poly)
+static bool passesDefaultQueryFilter(const dtQueryFilter& filter, const dtPoly* polygon)
 {
-	return (poly->flags & filter.getIncludeFlags()) != 0 && (poly->flags & filter.getExcludeFlags()) == 0;
+	return (polygon->flags & filter.getIncludeFlags()) != 0 &&
+		(polygon->flags & filter.getExcludeFlags()) == 0;
 }
 
-static bool raycastNavmeshGeometry(const dtNavMesh* navmesh, const float* s, const float* e, const dtQueryFilter& filter, float* hitPoint)
+static bool raycastNavmeshGeometry(const dtNavMesh* navmesh, const float* start, const float* end,
+	const dtQueryFilter& filter, float* hitPoint)
 {
-	float bestT = FLT_MAX;
-	bool hit = false;
+	float nearestDistanceRatio = FLT_MAX;
+	bool found = false;
 
-	for (int32 i = 0; i < navmesh->getMaxTiles(); ++i)
+	for (int tileIndex = 0; tileIndex < navmesh->getMaxTiles(); ++tileIndex)
 	{
-		const dtMeshTile* tile = navmesh->getTile(i);
-		if (!tile || !tile->header || !overlapSegmentAABB(s, e, tile->header->bmin, tile->header->bmax))
-			continue;
-
-		for (int j = 0; j < tile->header->polyCount; ++j)
+		const dtMeshTile* tile = navmesh->getTile(tileIndex);
+		if (!tile || !tile->header || !tile->detailMeshes || !tile->detailTris ||
+			!overlapSegmentAABB(start, end, tile->header->bmin, tile->header->bmax))
 		{
-			const dtPoly* poly = &tile->polys[j];
-			if (poly->getType() != DT_POLYTYPE_GROUND || !passDefaultQueryFilter(filter, poly))
+			continue;
+		}
+
+		for (int polygonIndex = 0; polygonIndex < tile->header->polyCount; ++polygonIndex)
+		{
+			const dtPoly* polygon = &tile->polys[polygonIndex];
+			if (polygon->getType() != DT_POLYTYPE_GROUND || !passesDefaultQueryFilter(filter, polygon))
 				continue;
 
-			const dtPolyDetail* detail = &tile->detailMeshes[j];
-			for (int k = 0; k < detail->triCount; ++k)
+			const dtPolyDetail* detail = &tile->detailMeshes[polygonIndex];
+			for (int triangleIndex = 0; triangleIndex < detail->triCount; ++triangleIndex)
 			{
-				const unsigned char* tri = &tile->detailTris[(detail->triBase + k) * 4];
-				const float* v0 = getDetailTriVert(tile, poly, detail, tri[0]);
-				const float* v1 = getDetailTriVert(tile, poly, detail, tri[1]);
-				const float* v2 = getDetailTriVert(tile, poly, detail, tri[2]);
+				const unsigned char* triangle = &tile->detailTris[(detail->triBase + triangleIndex) * 4];
+				const float* vertex0 = getDetailTriangleVertex(tile, polygon, detail, triangle[0]);
+				const float* vertex1 = getDetailTriangleVertex(tile, polygon, detail, triangle[1]);
+				const float* vertex2 = getDetailTriangleVertex(tile, polygon, detail, triangle[2]);
+				if (!vertex0 || !vertex1 || !vertex2)
+					continue;
 
-				float t = 0.0f;
-				if (intersectSegmentTriangle(s, e, v0, v1, v2, t) && t < bestT)
+				float distanceRatio = 0.0f;
+				if (intersectSegmentTriangle(start, end, vertex0, vertex1, vertex2, distanceRatio) &&
+					distanceRatio < nearestDistanceRatio)
 				{
-					bestT = dtClamp(t, 0.0f, 1.0f);
-					hit = true;
+					nearestDistanceRatio = dtClamp(distanceRatio, 0.0f, 1.0f);
+					found = true;
 				}
 			}
 		}
 	}
 
-	if (!hit)
+	if (!found)
 		return false;
 
-	hitPoint[0] = s[0] + (e[0] - s[0]) * bestT;
-	hitPoint[1] = s[1] + (e[1] - s[1]) * bestT;
-	hitPoint[2] = s[2] + (e[2] - s[2]) * bestT;
+	hitPoint[0] = start[0] + (end[0] - start[0]) * nearestDistanceRatio;
+	hitPoint[1] = start[1] + (end[1] - start[1]) * nearestDistanceRatio;
+	hitPoint[2] = start[2] + (end[2] - start[2]) * nearestDistanceRatio;
 	return true;
 }
 
@@ -140,6 +179,22 @@ NavMeshHandle::~NavMeshHandle()
 //-------------------------------------------------------------------------------------
 int NavMeshHandle::findStraightPath(int layer, const Position3D& start, const Position3D& end, std::vector<Position3D>& paths)
 {
+	return findStraightPath(layer, start, end, 2.f, paths);
+}
+
+//-------------------------------------------------------------------------------------
+int NavMeshHandle::findStraightPath(int layer, const Position3D& start, const Position3D& end,
+	float maxSearchDistance, std::vector<Position3D>& paths)
+{
+	return findStraightPath(layer, start, end, maxSearchDistance, paths, nullptr);
+}
+
+int NavMeshHandle::findStraightPath(int layer, const Position3D& start, const Position3D& end,
+	float maxSearchDistance, std::vector<Position3D>& paths, NavMeshPath* path)
+{
+	if (path)
+		path->clear();
+
 	std::map<int, NavmeshLayer>::iterator iter = navmeshLayer.find(layer);
 	if(iter == navmeshLayer.end())
 	{
@@ -148,7 +203,6 @@ int NavMeshHandle::findStraightPath(int layer, const Position3D& start, const Po
 	}
 
 	dtNavMeshQuery* navmeshQuery = iter->second.pNavmeshQuery;
-	// dtNavMesh* 
 
 	float spos[3];
 	spos[0] = start.x;
@@ -164,57 +218,79 @@ int NavMeshHandle::findStraightPath(int layer, const Position3D& start, const Po
 	filter.setIncludeFlags(0xffff);
 	filter.setExcludeFlags(0);
 
-	const float extents[3] = {2.f, 4.f, 2.f};
+	// Keep the historical 2m projection radius when callers pass a non-positive value.
+	// 调用方未设置有效距离时保留历史 2 米投影范围，避免改变旧接口行为。
+	const float searchDistance = maxSearchDistance > 0.f ? maxSearchDistance : 2.f;
+	const float extents[3] = {searchDistance, 4.f, searchDistance};
 
 	dtPolyRef startRef = INVALID_NAVMESH_POLYREF;
 	dtPolyRef endRef = INVALID_NAVMESH_POLYREF;
 
-	float startNearestPt[3];
-	float endNearestPt[3];
-	navmeshQuery->findNearestPoly(spos, extents, &filter, &startRef, startNearestPt);
-	navmeshQuery->findNearestPoly(epos, extents, &filter, &endRef, endNearestPt);
+	float startNearestPt[3] = {0.f, 0.f, 0.f};
+	float endNearestPt[3] = {0.f, 0.f, 0.f};
+	const dtStatus startStatus = navmeshQuery->findNearestPoly(spos, extents, &filter, &startRef, startNearestPt);
+	const dtStatus endStatus = navmeshQuery->findNearestPoly(epos, extents, &filter, &endRef, endNearestPt);
 
-	if (!startRef || !endRef)
+	if (dtStatusFailed(startStatus) || dtStatusFailed(endStatus) || !startRef || !endRef)
 	{
-		WARNING_MSG(fmt::format("NavMeshHandle::findStraightPath({2}): Could not find any nearby poly's ({0}, {1})\n", startRef, endRef, resPath));
+		ERROR_MSG(fmt::format("NavMeshHandle::findStraightPath({2}): Could not find any nearby poly's ({0}, {1})\n", startRef, endRef, resPath));
 		return NAV_ERROR_NEARESTPOLY;
 	}
 
-	dtPolyRef polys[MAX_POLYS];
-	int npolys;
-	float straightPath[MAX_POLYS * 3];
-	unsigned char straightPathFlags[MAX_POLYS];
-	dtPolyRef straightPathPolys[MAX_POLYS];
-	int nstraightPath;
-	int pos = 0;
+	dtPolyRef polys[queryMaxNodes];
+	int npolys = 0;
+	float straightPath[(queryMaxNodes + 2) * 3];
+	int nstraightPath = 0;
 
-	navmeshQuery->findPath(startRef, endRef, startNearestPt, endNearestPt, &filter, polys, &npolys, MAX_POLYS);
-	nstraightPath = 0;
+	const dtStatus pathStatus = navmeshQuery->findPath(startRef, endRef, startNearestPt, endNearestPt,
+		&filter, polys, &npolys, queryMaxNodes);
+	if (dtStatusFailed(pathStatus))
+		return NAV_ERROR;
+	if (!npolys || dtStatusDetail(pathStatus, DT_BUFFER_TOO_SMALL))
+		return dtStatusDetail(pathStatus, DT_OUT_OF_NODES) ? NAV_ERROR_SEARCH_BUDGET : NAV_ERROR;
 
-	if (npolys)
+	const bool partial = polys[npolys - 1] != endRef;
+	if (partial)
 	{
-		float epos1[3];
-		dtVcopy(epos1, endNearestPt);
-				
-		if (polys[npolys-1] != endRef)
-			navmeshQuery->closestPointOnPoly(polys[npolys-1], endNearestPt, epos1, 0);
-				
-		navmeshQuery->findStraightPath(startNearestPt, endNearestPt, polys, npolys, straightPath, straightPathFlags, straightPathPolys, &nstraightPath, MAX_POLYS);
+		// 搜索预算耗尽也可能带有 DT_PARTIAL_RESULT，此时不能把搜索中断处当作可达边界。
+		if (dtStatusDetail(pathStatus, DT_OUT_OF_NODES))
+			return NAV_ERROR_SEARCH_BUDGET;
+		if (!path || path->policy != NavMeshPath::Policy::AllowPartial ||
+			!dtStatusDetail(pathStatus, DT_PARTIAL_RESULT))
+			return NAV_ERROR;
 
-		Position3D currpos;
-		for(int i = 0; i < nstraightPath * 3; )
-		{
-			currpos.x = straightPath[i++];
-			currpos.y = straightPath[i++];
-			currpos.z = straightPath[i++];
-			paths.push_back(currpos);
-			pos++; 
-			
-			//DEBUG_MSG(fmt::format("NavMeshHandle::findStraightPath: {}->{}, {}, {}\n", pos, currpos.x, currpos.y, currpos.z));
-		}
+		// 在最后一个可达面上取点，保留该面的高度，避免跨楼层追逐不可达的原目标。
+		float reachableEnd[3];
+		if (dtStatusFailed(navmeshQuery->closestPointOnPoly(polys[npolys - 1], endNearestPt, reachableEnd, nullptr)))
+			return NAV_ERROR;
+		dtVcopy(endNearestPt, reachableEnd);
 	}
 
-	return pos;
+	// 给终点和 Detour 的满缓冲区判断留空间。
+	const dtStatus straightPathStatus = navmeshQuery->findStraightPath(startNearestPt, endNearestPt,
+		polys, npolys, straightPath, nullptr, nullptr, &nstraightPath, npolys + 2);
+	if (dtStatusFailed(straightPathStatus) || !nstraightPath ||
+		dtStatusDetail(straightPathStatus, DT_BUFFER_TOO_SMALL | DT_PARTIAL_RESULT))
+		return NAV_ERROR;
+
+	if (path)
+	{
+		path->result = partial ? NavMeshPath::Result::Partial : NavMeshPath::Result::Complete;
+		path->currentPolygon = startRef;
+		// 静态网格只需起始引用。Tile 可能更新时才保留整条走廊用于失效检查。
+		if (tileCache(layer))
+			path->polygons.assign(polys, polys + npolys);
+	}
+	for (int i = 0; i < nstraightPath * 3; i += 3)
+		paths.emplace_back(straightPath[i], straightPath[i + 1], straightPath[i + 2]);
+	return nstraightPath;
+}
+
+bool NavMeshHandle::isPathCurrent(int layer, const std::vector<dtPolyRef>& polygons, dtPolyRef current) const
+{
+	const auto* mesh = navmeshLayer.at(layer).pNavmesh;
+	return (!current || mesh->isValidPolyRef(current)) &&
+		std::all_of(polygons.begin(), polygons.end(), [mesh](dtPolyRef ref) { return mesh->isValidPolyRef(ref); });
 }
 
 //-------------------------------------------------------------------------------------
@@ -224,7 +300,7 @@ int NavMeshHandle::findRandomPointAroundCircle(int layer, const Position3D& cent
 	std::map<int, NavmeshLayer>::iterator iter = navmeshLayer.find(layer);
 	if (iter == navmeshLayer.end())
 	{
-		WARNING_MSG(fmt::format("NavMeshHandle::findRandomPointAroundCircle: not found layer({})\n", layer));
+		ERROR_MSG(fmt::format("NavMeshHandle::findRandomPointAroundCircle: not found layer({})\n", layer));
 		return NAV_ERROR;
 	}
 
@@ -254,7 +330,7 @@ int NavMeshHandle::findRandomPointAroundCircle(int layer, const Position3D& cent
 			}
 		}
 
-		return static_cast<int>(points.size());
+		return (int)points.size();
 	}
 
 	const float extents[3] = { 2.f, 4.f, 2.f };
@@ -271,7 +347,7 @@ int NavMeshHandle::findRandomPointAroundCircle(int layer, const Position3D& cent
 
 	if (!startRef)
 	{
-		WARNING_MSG(fmt::format("NavMeshHandle::findRandomPointAroundCircle({1}): Could not find any nearby poly's ({0})\n", startRef, resPath));
+		ERROR_MSG(fmt::format("NavMeshHandle::findRandomPointAroundCircle({1}): Could not find any nearby poly's ({0})\n", startRef, resPath));
 		return NAV_ERROR_NEARESTPOLY;
 	}
 
@@ -293,12 +369,16 @@ int NavMeshHandle::findRandomPointAroundCircle(int layer, const Position3D& cent
 
 	if (polyCount == 0)
 	{
-		return static_cast<int>(points.size());
+		return (int)points.size();
 	}
 
-	float* allPolyAreas = new float[polyCount];
+	float* allPolyAreas = new float[polyCount]();
 	Position3D currpos;
-	for (uint32 time = 0; time < max_points; time++)
+	const float radiusSquared = maxRadius * maxRadius;
+	// 外接正方形的四角会落在圆外，限制补采次数以约束单次查询耗时。
+	const uint64 maxAttempts = uint64(max_points) * 2;
+	uint32 accepted = 0;
+	for (uint64 time = 0; time < maxAttempts && accepted < max_points; ++time)
 	{
 		const dtMeshTile* randomTile = 0;
 		const dtPoly* randomPoly = 0;
@@ -385,7 +465,7 @@ int NavMeshHandle::findRandomPointAroundCircle(int layer, const Position3D& cent
 		if (nOverlapPolyVerts <= 0)
 		{
 			delete[] allPolyAreas;
-			return static_cast<int>(points.size());
+			return (int)points.size();
 		}
 
 		const float s = frand();
@@ -399,7 +479,7 @@ int NavMeshHandle::findRandomPointAroundCircle(int layer, const Position3D& cent
 		if (dtStatusFailed(status))
 		{
 			delete[] allPolyAreas;
-			return static_cast<int>(points.size());
+			return (int)points.size();
 		}
 
 		pt[1] = h;
@@ -411,33 +491,26 @@ int NavMeshHandle::findRandomPointAroundCircle(int layer, const Position3D& cent
 			currpos.y = pt[1];
 			currpos.z = pt[2];
 
-			float src_len = sqrtf(2.f) * squareSize;
-			float xx = centerPos.x - currpos.x;
-			
-			// 这里应该是zz，待测试，不改影响也不大，可能导致circle 半径校验略微偏差，Y 变化较大的地图中，随机点筛掉略多
-			float yy = centerPos.y - currpos.y;
-			float dist_len = sqrt(xx * xx + yy * yy);
-
-			if (dist_len > src_len)
-			{
-				ERROR_MSG(fmt::format("NavMeshHandle::findRandomPointAroundCircle::(Out of range)::centerPos({},{},{}), currpos({},{},{}), errLen({}), {}, {}\n", 
-					centerPos.x, centerPos.y, centerPos.z, currpos.x, currpos.y, currpos.z, (dist_len - src_len), dist_len, src_len));
-
+			const float dx = centerPos.x - currpos.x;
+			const float dz = centerPos.z - currpos.z;
+			if (dx * dx + dz * dz > radiusSquared)
 				continue;
-			}
 
 			points.push_back(currpos);
+			++accepted;
 		}
 	}
 
 	delete[] allPolyAreas;
 
-	return static_cast<int>(points.size());
+	return (int)points.size();
 }
 
 //-------------------------------------------------------------------------------------
 int NavMeshHandle::raycast(int layer, const Position3D& start, const Position3D& end, std::vector<Position3D>& hitPointVec)
 {
+	const float spos[] = {start.x, start.y, start.z};
+	const float epos[] = {end.x, end.y, end.z};
 	std::map<int, NavmeshLayer>::iterator iter = navmeshLayer.find(layer);
 	if(iter == navmeshLayer.end())
 	{
@@ -448,16 +521,6 @@ int NavMeshHandle::raycast(int layer, const Position3D& start, const Position3D&
 	dtNavMeshQuery* navmeshQuery = iter->second.pNavmeshQuery;
 
 	float hitPoint[3];
-
-	float spos[3];
-	spos[0] = start.x;
-	spos[1] = start.y;
-	spos[2] = start.z;
-
-	float epos[3];
-	epos[0] = end.x;
-	epos[1] = end.y;
-	epos[2] = end.z;
 
 	dtQueryFilter filter;
 	filter.setIncludeFlags(0xffff);
@@ -514,6 +577,180 @@ int NavMeshHandle::raycast(int layer, const Position3D& start, const Position3D&
 }
 
 //-------------------------------------------------------------------------------------
+bool NavMeshHandle::getBounds(float& minimumX, float& minimumZ, float& maximumX, float& maximumZ) const
+{
+	bool found = false;
+	for (std::map<int, NavmeshLayer>::const_iterator layerIter = navmeshLayer.begin();
+		layerIter != navmeshLayer.end(); ++layerIter)
+	{
+		const dtNavMesh* navmesh = layerIter->second.pNavmesh;
+		if (navmesh == NULL)
+			continue;
+
+		for (int tileIndex = 0; tileIndex < navmesh->getMaxTiles(); ++tileIndex)
+		{
+			const dtMeshTile* tile = navmesh->getTile(tileIndex);
+			if (tile == NULL || tile->header == NULL)
+				continue;
+
+			const dtMeshHeader* header = tile->header;
+			if (!found)
+			{
+				minimumX = header->bmin[0];
+				minimumZ = header->bmin[2];
+				maximumX = header->bmax[0];
+				maximumZ = header->bmax[2];
+				found = true;
+			}
+			else
+			{
+				minimumX = std::min(minimumX, header->bmin[0]);
+				minimumZ = std::min(minimumZ, header->bmin[2]);
+				maximumX = std::max(maximumX, header->bmax[0]);
+				maximumZ = std::max(maximumZ, header->bmax[2]);
+			}
+		}
+	}
+
+	return found && maximumX > minimumX && maximumZ > minimumZ;
+}
+
+//-------------------------------------------------------------------------------------
+uint32 NavMeshHandle::writeViewerSegments(MemoryStream& stream, uint32 maxSegments) const
+{
+	MemoryStream segments;
+	uint32 segmentCount = 0;
+	for (std::map<int, NavmeshLayer>::const_iterator layerIter = navmeshLayer.begin();
+		layerIter != navmeshLayer.end() && segmentCount < maxSegments; ++layerIter)
+	{
+		const dtNavMesh* navmesh = layerIter->second.pNavmesh;
+		if (navmesh == NULL)
+			continue;
+
+		for (int tileIndex = 0; tileIndex < navmesh->getMaxTiles() && segmentCount < maxSegments; ++tileIndex)
+		{
+			const dtMeshTile* tile = navmesh->getTile(tileIndex);
+			if (tile == NULL || tile->header == NULL || tile->polys == NULL || tile->verts == NULL)
+				continue;
+
+			for (int polyIndex = 0; polyIndex < tile->header->polyCount && segmentCount < maxSegments; ++polyIndex)
+			{
+				const dtPoly& poly = tile->polys[polyIndex];
+				if (poly.getType() != DT_POLYTYPE_GROUND)
+					continue;
+
+				for (int edgeIndex = 0; edgeIndex < poly.vertCount && segmentCount < maxSegments; ++edgeIndex)
+				{
+					// 只发送没有邻接多边形的外边界，避免把 Detour 内部三角剖分线当成地图轮廓。
+					// Only boundary edges are exported so the viewer shows walkable outlines instead of internal triangulation.
+					if (poly.neis[edgeIndex] != 0)
+						continue;
+
+					const int nextEdgeIndex = (edgeIndex + 1) % poly.vertCount;
+					const float* start = &tile->verts[poly.verts[edgeIndex] * 3];
+					const float* end = &tile->verts[poly.verts[nextEdgeIndex] * 3];
+					segments << start[0] << start[2] << end[0] << end[2];
+					++segmentCount;
+				}
+			}
+		}
+	}
+
+	stream << segmentCount;
+	stream.append(segments.data() + segments.rpos(), segments.length());
+	return segmentCount;
+}
+
+//-------------------------------------------------------------------------------------
+dtPolyRef NavMeshHandle::findNearestPoly(int layer, const Position3D& position, Position3D* nearestPoint)
+{
+	std::map<int, NavmeshLayer>::iterator iter = navmeshLayer.find(layer);
+	if (iter == navmeshLayer.end())
+		return INVALID_NAVMESH_POLYREF;
+
+	dtQueryFilter filter;
+	filter.setIncludeFlags(0xffff);
+	filter.setExcludeFlags(0);
+
+	const float point[3] = { position.x, position.y, position.z };
+	const float extents[3] = { 2.f, 4.f, 2.f };
+	float projectedPoint[3] = { position.x, position.y, position.z };
+	dtPolyRef polygon = INVALID_NAVMESH_POLYREF;
+
+	dtStatus status = iter->second.pNavmeshQuery->findNearestPoly(
+		point, extents, &filter, &polygon, projectedPoint);
+
+	if (dtStatusFailed(status) || polygon == INVALID_NAVMESH_POLYREF)
+		return INVALID_NAVMESH_POLYREF;
+
+	if (nearestPoint != NULL)
+	{
+		nearestPoint->x = projectedPoint[0];
+		nearestPoint->y = projectedPoint[1];
+		nearestPoint->z = projectedPoint[2];
+	}
+
+	return polygon;
+}
+
+//-------------------------------------------------------------------------------------
+bool NavMeshHandle::moveAlongSurface(int layer, dtPolyRef& polygon, const Position3D& start,
+	const Position3D& end, Position3D& result)
+{
+	if (polygon == INVALID_NAVMESH_POLYREF)
+		return false;
+
+	std::map<int, NavmeshLayer>::iterator iter = navmeshLayer.find(layer);
+	if (iter == navmeshLayer.end())
+		return false;
+
+	dtQueryFilter filter;
+	filter.setIncludeFlags(0xffff);
+	filter.setExcludeFlags(0);
+
+	const float startPoint[3] = { start.x, start.y, start.z };
+	const float endPoint[3] = { end.x, end.y, end.z };
+	float movedPoint[3] = { start.x, start.y, start.z };
+	dtPolyRef visitedPolygons[16];
+	int visitedCount = 0;
+
+	dtStatus status = iter->second.pNavmeshQuery->moveAlongSurface(
+		polygon, startPoint, endPoint, &filter, movedPoint,
+		visitedPolygons, &visitedCount, 16);
+
+	if (dtStatusFailed(status))
+		return false;
+
+	if (visitedCount > 0)
+		polygon = visitedPolygons[visitedCount - 1];
+
+	result.x = movedPoint[0];
+	result.y = movedPoint[1];
+	result.z = movedPoint[2];
+	return true;
+}
+
+//-------------------------------------------------------------------------------------
+bool NavMeshHandle::getPolyHeight(int layer, dtPolyRef polygon, const Position3D& position, float& height)
+{
+	if (polygon == INVALID_NAVMESH_POLYREF)
+		return false;
+
+	std::map<int, NavmeshLayer>::iterator iter = navmeshLayer.find(layer);
+	if (iter == navmeshLayer.end())
+		return false;
+
+	const float point[3] = { position.x, position.y, position.z };
+	float result = height;
+	dtStatus status = iter->second.pNavmeshQuery->getPolyHeight(polygon, point, &result);
+	if (dtStatusFailed(status))
+		return false;
+
+	height = result;
+	return true;
+}
+
+//-------------------------------------------------------------------------------------
 NavigationHandle* NavMeshHandle::create(std::string resPath, const std::map< int, std::string >& params)
 {
 	if(resPath == "")
@@ -527,10 +764,24 @@ NavigationHandle* NavMeshHandle::create(std::string resPath, const std::map< int
 	std::wstring wspath = wpath;
 	free(wpath);
 
-	if(params.size() == 0)
+	if (NavigationTileCache::isPackage(path))
+	{
+		if (!params.empty())
+			return nullptr;
+		pNavMeshHandle = new NavMeshHandle();
+		_create(0, resPath, path, pNavMeshHandle);
+	}
+	else if(params.size() == 0)
 	{
 		std::vector<std::wstring> results;
+		// 加载器必须与 Navigation 的类型探测规则一致，否则会出现探测成功但句柄创建失败。
+		// The loader must match Navigation's type detection or detection can succeed while handle creation fails.
 		Resmgr::getSingleton().listPathRes(wspath, L"bin", results);
+
+		if(results.size() == 0)
+		{
+			Resmgr::getSingleton().listPathRes(wspath, L"navmesh", results);
+		}
 
 		if(results.size() == 0)
 		{
@@ -561,15 +812,46 @@ NavigationHandle* NavMeshHandle::create(std::string resPath, const std::map< int
 		for(; iter != params.end(); ++iter)
 		{
 			_create(iter->first, resPath, path + "/" + iter->second, pNavMeshHandle);
-		}		
+		}
 	}
-	
+
+	// 文件存在不代表 Detour 数据有效，所有 layer 都失败时必须让上层获得明确失败。
+	// File presence does not make Detour data valid; report failure when every layer fails to load.
+	if(pNavMeshHandle->navmeshLayer.empty())
+	{
+		delete pNavMeshHandle;
+		return NULL;
+	}
+
 	return pNavMeshHandle;
 }
 
 //-------------------------------------------------------------------------------------
+static bool hasCompleteTileData(const uint8* data, size_t size)
+{
+	dtMeshHeader header;
+	std::memcpy(&header, data, sizeof(header));
+	if (header.magic != DT_NAVMESH_MAGIC || header.version != DT_NAVMESH_VERSION ||
+		header.polyCount <= 0 || header.vertCount <= 0 || header.maxLinkCount <= 0 ||
+		header.detailMeshCount < 0 || header.detailVertCount < 0 || header.detailTriCount < 0 ||
+		header.bvNodeCount < 0 || header.offMeshConCount < 0 ||
+		header.offMeshBase < 0 || header.offMeshBase > header.polyCount ||
+		header.offMeshConCount > header.polyCount - header.offMeshBase)
+		return false;
+	// addTile 按头部计数拆分内部数组；必须先确认每段数据都在文件边界内。
+	const auto aligned = [](int count, size_t width) {
+		return (static_cast<uint64>(count) * width + 3) & ~uint64(3);
+	};
+	const auto expected = aligned(1, sizeof(dtMeshHeader)) +
+		aligned(header.vertCount, 3 * sizeof(float)) + aligned(header.polyCount, sizeof(dtPoly)) +
+		aligned(header.maxLinkCount, sizeof(dtLink)) + aligned(header.detailMeshCount, sizeof(dtPolyDetail)) +
+		aligned(header.detailVertCount, 3 * sizeof(float)) + aligned(header.detailTriCount, 4) +
+		aligned(header.bvNodeCount, sizeof(dtBVNode)) + aligned(header.offMeshConCount, sizeof(dtOffMeshConnection));
+	return expected <= size;
+}
+
 template<typename NAVMESH_SET_HEADER>
-dtNavMesh* tryReadNavmesh(uint8* data, size_t readsize, const std::string& res, bool showlog)
+dtNavMesh* tryReadNavmesh(const uint8* data, size_t readsize, const std::string& res, bool showlog)
 {
 	if (readsize < sizeof(NAVMESH_SET_HEADER))
 	{
@@ -582,14 +864,20 @@ dtNavMesh* tryReadNavmesh(uint8* data, size_t readsize, const std::string& res, 
 		return NULL;
 	}
 	
-	int pos = 0;
+	size_t pos = 0;
 	int size = 0;
-	bool safeStorage = true;
 	
 	NAVMESH_SET_HEADER header;
 	size = sizeof(NAVMESH_SET_HEADER);
 	
 	memcpy(&header, data, size);
+	if (header.tileCount < 0 || header.tileCount > header.params.maxTiles ||
+		header.params.maxTiles <= 0 || header.params.maxTiles > (1 << 20) ||
+		header.params.maxPolys <= 0 || header.params.maxPolys > (1 << 22) ||
+		!std::isfinite(header.params.tileWidth) || !std::isfinite(header.params.tileHeight) ||
+		header.params.tileWidth <= 0 || header.params.tileHeight <= 0 ||
+		static_cast<size_t>(header.tileCount) > (readsize - sizeof(header)) / sizeof(NavMeshTileHeader))
+		return nullptr;
 
 	if (header.version != NavMeshHandle::RCN_NAVMESH_VERSION)
 	{
@@ -633,12 +921,18 @@ dtNavMesh* tryReadNavmesh(uint8* data, size_t readsize, const std::string& res, 
 	{
 		NavMeshTileHeader tileHeader;
 		size = sizeof(NavMeshTileHeader);
+		if (readsize - pos < sizeof(tileHeader))
+		{
+			success = false;
+			break;
+		}
 
 		memcpy(&tileHeader, &data[pos], size);
 		pos += size;
 
 		size = tileHeader.dataSize;
-		if (!tileHeader.tileRef || !tileHeader.dataSize)
+		if (!tileHeader.tileRef || size < static_cast<int>(sizeof(dtMeshHeader)) ||
+			static_cast<size_t>(size) > readsize - pos || !hasCompleteTileData(data + pos, size))
 		{
 			success = false;
 			status = DT_FAILURE + DT_INVALID_PARAM;
@@ -659,12 +953,13 @@ dtNavMesh* tryReadNavmesh(uint8* data, size_t readsize, const std::string& res, 
 
 		status = mesh->addTile(tileData
 			, size
-			, (safeStorage ? DT_TILE_FREE_DATA : 0)
+			, DT_TILE_FREE_DATA
 			, tileHeader.tileRef
 			, 0);
 
 		if (dtStatusFailed(status))
 		{
+			dtFree(tileData);
 			success = false;
 			break;
 		}
@@ -684,64 +979,79 @@ dtNavMesh* tryReadNavmesh(uint8* data, size_t readsize, const std::string& res, 
 	return mesh;
 }
 
+NavigationTileCache* NavMeshHandle::tileCache(int layer) const
+{
+	const auto found = tileCaches_.find(layer);
+	return found == tileCaches_.end() ? nullptr : found->second.get();
+}
+
+void NavMeshHandle::updateTileCaches(thread::ThreadPool* pool, std::vector<NavigationObstacleChange>& changes)
+{
+	for (auto& entry : tileCaches_)
+		entry.second->update(*navmeshLayer.at(entry.first).pNavmesh, entry.first, pool, changes);
+}
+
+std::size_t NavMeshHandle::pendingTileCacheUpdates() const
+{
+	std::size_t count = 0;
+	for (const auto& entry : tileCaches_)
+		count += entry.second->pendingUpdates();
+	return count;
+}
+
+static dtNavMesh* loadLegacyMesh(const std::string& res)
+{
+	const std::unique_ptr<FILE, decltype(&fclose)> file(fopen(res.c_str(), "rb"), fclose);
+	if (!file || fseek(file.get(), 0, SEEK_END) != 0)
+	{
+		ERROR_MSG(fmt::format("NavMeshHandle::create: cannot open {}\n", res));
+		return nullptr;
+	}
+	const long size = ftell(file.get());
+	if (size <= 0 || fseek(file.get(), 0, SEEK_SET) != 0)
+		return nullptr;
+
+	std::vector<uint8> data(static_cast<size_t>(size));
+	if (fread(data.data(), 1, data.size(), file.get()) != data.size())
+	{
+		ERROR_MSG(fmt::format("NavMeshHandle::create: cannot read {}\n", res));
+		return nullptr;
+	}
+	auto* mesh = tryReadNavmesh<NavMeshSetHeader>(data.data(), data.size(), res, false);
+	return mesh ? mesh : tryReadNavmesh<NavMeshSetHeaderEx>(data.data(), data.size(), res, true);
+}
+
 bool NavMeshHandle::_create(int layer, const std::string& resPath, const std::string& res, NavMeshHandle* pNavMeshHandle)
 {
 	KBE_ASSERT(pNavMeshHandle);
-	FILE* fp = fopen(res.c_str(), "rb");
-	if (!fp)
+	std::shared_ptr<NavigationTileCache> tileCache;
+	dtNavMesh* mesh = nullptr;
+	if (NavigationTileCache::isPackage(res))
 	{
-		ERROR_MSG(fmt::format("NavMeshHandle::create: open({}) error!\n", 
-			Resmgr::getSingleton().matchRes(res)));
-
-		return false;
+		std::vector<uint8> meshBytes;
+		tileCache = NavigationTileCache::load(res, meshBytes);
+		if (!tileCache)
+			return false;
+		mesh = tryReadNavmesh<NavMeshSetHeaderEx>(meshBytes.data(), meshBytes.size(), res, true);
+		if (!mesh || !tileCache->matches(*mesh))
+		{
+			dtFreeNavMesh(mesh);
+			ERROR_MSG(fmt::format("NavMeshHandle::create: incompatible MSET and TSET in {}\n", res));
+			return false;
+		}
 	}
-	
-	DEBUG_MSG(fmt::format("NavMeshHandle::create: ({}), layer={}\n", 
-		res, layer));
-
-	fseek(fp, 0, SEEK_END); 
-	size_t flen = ftell(fp); 
-	fseek(fp, 0, SEEK_SET); 
-
-	uint8* data = new uint8[flen];
-	if(data == NULL)
+	else
 	{
-		ERROR_MSG(fmt::format("NavMeshHandle::create: open({}), memory(size={}) error!\n", 
-			Resmgr::getSingleton().matchRes(res), flen));
-
-		fclose(fp);
-		SAFE_RELEASE_ARRAY(data);
-		return false;
+		mesh = loadLegacyMesh(res);
+		if (!mesh)
+			return false;
 	}
 
-	size_t readsize = fread(data, 1, flen, fp);
-	if(readsize != flen)
-	{
-		ERROR_MSG(fmt::format("NavMeshHandle::create: open({}), read(size={} != {}) error!\n", 
-			Resmgr::getSingleton().matchRes(res), readsize, flen));
-
-		fclose(fp);
-		SAFE_RELEASE_ARRAY(data);
-		return false;
-	}
-
-	dtNavMesh* mesh = tryReadNavmesh<NavMeshSetHeader>(data, readsize, res, false);
-	
-	// 如果加载失败则尝试加载扩展格式
-	if(!mesh)
-		mesh = tryReadNavmesh<NavMeshSetHeaderEx>(data, readsize, res, true);
-
-	if (!mesh)
-	{
-		ERROR_MSG("NavMeshHandle::create: dtAllocNavMesh is failed!\n");
-		fclose(fp);
-		SAFE_RELEASE_ARRAY(data);
-		return false;
-	}
-
-	fclose(fp);
-	SAFE_RELEASE_ARRAY(data);
-
+	// Detour objects must be allocated and freed through the same allocator family.
+	// dtFreeNavMeshQuery() is used in the destructor, so using new here corrupts
+	// the allocator on shutdown when a cellapp has loaded navmesh data.
+	// Detour 对象必须使用同一组分配/释放接口；析构中使用 dtFreeNavMeshQuery()，
+	// 如果这里用 new，cellapp 关闭释放 navmesh 时会触发 macOS malloc 非法释放。
 	dtNavMeshQuery* pMavmeshQuery = dtAllocNavMeshQuery();
 	if (!pMavmeshQuery)
 	{
@@ -750,10 +1060,10 @@ bool NavMeshHandle::_create(int layer, const std::string& resPath, const std::st
 		return false;
 	}
 
-	dtStatus status = pMavmeshQuery->init(mesh, 1024);
-	if (dtStatusFailed(status))
+	dtStatus queryStatus = pMavmeshQuery->init(mesh, queryMaxNodes);
+	if (dtStatusFailed(queryStatus))
 	{
-		ERROR_MSG(fmt::format("NavMeshHandle::create: navmesh query init error({})!\n", status));
+		ERROR_MSG(fmt::format("NavMeshHandle::create: navmesh query init error({})!\n", queryStatus));
 		dtFreeNavMeshQuery(pMavmeshQuery);
 		dtFreeNavMesh(mesh);
 		return false;
@@ -762,6 +1072,8 @@ bool NavMeshHandle::_create(int layer, const std::string& resPath, const std::st
 	pNavMeshHandle->resPath = resPath;
 	pNavMeshHandle->navmeshLayer[layer].pNavmeshQuery = pMavmeshQuery;
 	pNavMeshHandle->navmeshLayer[layer].pNavmesh = mesh;
+	if (tileCache)
+		pNavMeshHandle->tileCaches_.emplace(layer, std::move(tileCache));
 	
 	uint32 tileCount = 0;
 	uint32 nodeCount = 0;
@@ -796,152 +1108,6 @@ bool NavMeshHandle::_create(int layer, const std::string& resPath, const std::st
 	DEBUG_MSG(fmt::format("\t==> {:.2f} MB of data (not including pointers)\n", (((float)dataSize / sizeof(unsigned char)) / 1048576)));
 	
 	return true;
-}
-
-dtPolyRef NavMeshHandle::findNearestPoly(
-	int layer,                         // navmesh 层（KBE 多 layer）
-	const Position3D& pos,             // 世界坐标
-	Position3D* nearestPt              // [可选] navmesh 上的最近点
-)
-{
-	// 每个 layer 对应一套 dtNavMesh + dtNavMeshQuery
-	auto iter = navmeshLayer.find(layer);
-	if (iter == navmeshLayer.end())
-		return INVALID_NAVMESH_POLYREF;
-
-	// Detour 查询对象（线程不安全，但 KBE 单线程 cell）
-	dtNavMeshQuery* query = iter->second.pNavmeshQuery;
-
-	// Detour 使用 float[3] 而不是向量类
-	float p[3] = { pos.x, pos.y, pos.z };
-
-	// 查询包围盒（extents）
-	// 含义：在 pos 周围这个范围内找最近 polygon
-	// y 给大一点，避免楼层/坡道找不到
-	const float ext[3] = { 2.f, 4.f, 2.f };
-
-	// 查询过滤器（决定哪些 poly 可走）
-	// KBE 当前没做 area / flag 区分，先全开
-	dtQueryFilter filter;
-	filter.setIncludeFlags(0xffff);
-	filter.setExcludeFlags(0);
-
-	dtPolyRef ref = INVALID_NAVMESH_POLYREF;
-	float nearest[3];
-
-	// 核心 Detour API：
-	// - ref   ：返回最近的 polygon
-	// - nearest：pos 在该 polygon 上的投影点
-	if (dtStatusFailed(query->findNearestPoly(
-		p, ext, &filter, &ref, nearest)))
-	{
-		return INVALID_NAVMESH_POLYREF;
-	}
-
-	// 如果调用者需要“修正后的位置”，则返回
-	if (nearestPt)
-	{
-		nearestPt->x = nearest[0];
-		nearestPt->y = nearest[1];
-		nearestPt->z = nearest[2];
-	}
-
-	// polyRef 是 Detour 的“地面锚点”，
-	// 后续 moveAlongSurface / getPolyHeight 都依赖它
-	return ref;
-}
-
-
-bool NavMeshHandle::moveAlongSurface(
-	int layer,                         // navmesh 层
-	dtPolyRef& inoutPoly,              // 【关键】当前所在 poly（会被更新）
-	const Position3D& start,           // 当前世界坐标
-	const Position3D& end,             // 期望到达的位置（直线）
-	Position3D& outPos                 // 实际在 navmesh 上的结果位置
-)
-{
-	// polyRef 为空，说明 Entity 当前不在 navmesh 上
-	// 这种情况应该先 findNearestPoly
-	if (!inoutPoly)
-		return false;
-
-	auto iter = navmeshLayer.find(layer);
-	if (iter == navmeshLayer.end())
-		return false;
-
-	dtNavMeshQuery* query = iter->second.pNavmeshQuery;
-
-	// Detour 输入输出向量
-	float s[3] = { start.x, start.y, start.z };
-	float e[3] = { end.x,   end.y,   end.z };
-	float r[3];                          // Detour 返回的结果点
-
-	// 查询过滤器（同上）
-	dtQueryFilter filter;
-	filter.setIncludeFlags(0xffff);
-	filter.setExcludeFlags(0);
-
-	// Detour 会返回：
-	// - 实际经过的 polygon 序列
-	dtPolyRef visited[16];
-	int visitedCount = 0;
-
-	// Detour 核心 API：
-	// 含义：
-	//   从 start 开始，沿 navmesh 表面，朝 end 移动
-	//   即使 end 在墙后 / 洞外，也不会穿过去
-	dtStatus status = query->moveAlongSurface(
-		inoutPoly,      // 起始 poly
-		s,              // 起点
-		e,              // 目标
-		&filter,
-		r,              // 实际到达点
-		visited,        // 经过的 poly
-		&visitedCount,
-		16
-	);
-
-	if (dtStatusFailed(status))
-		return false;
-
-	// 更新 polyRef：
-	// Detour 可能跨越多个 polygon
-	// 必须使用“最后一个”作为当前所在 poly
-	if (visitedCount > 0)
-		inoutPoly = visited[visitedCount - 1];
-
-	// 返回 navmesh 上的合法位置
-	outPos.x = r[0];
-	outPos.y = r[1];
-	outPos.z = r[2];
-
-	return true;
-}
-
-
-float NavMeshHandle::getPolyHeight(
-	int layer,
-	dtPolyRef poly,                    // 当前所在 polygon
-	const Position3D& pos              // x/z 来自 moveAlongSurface
-)
-{
-	auto iter = navmeshLayer.find(layer);
-	if (iter == navmeshLayer.end() || !poly)
-		return pos.y;
-
-	dtNavMeshQuery* query = iter->second.pNavmeshQuery;
-
-	// Detour 输入点
-	float p[3] = { pos.x, pos.y, pos.z };
-	float h = pos.y;
-
-	// Detour API：
-	// 在指定 poly 内，计算该点的“地面高度”
-	if (dtStatusSucceed(query->getPolyHeight(poly, p, &h)))
-		return h;
-
-	// 查询失败则保持原高度
-	return pos.y;
 }
 
 //-------------------------------------------------------------------------------------
@@ -1030,16 +1196,6 @@ void NavMeshHandle::getOverlapPolyPoly2D(const float* polyVertsA, const int nPol
 
 void NavMeshHandle::clockwiseSortPoints(float* verts, const int nVerts)
 {
-	//clockwiseSortPoints 使用 atan2，算法复杂度 O(n²)，点多时可能慢。如果点少（<=10），没问题。
-
-	float x = 0.0;
-	float z = 0.0;
-	for (int i = 0; i < nVerts; ++i)
-	{
-		x += verts[i * 3];
-		z += verts[i * 3 + 2];
-	}
-
 	//Put most left point in first position.
 	for (int i = 0; i < nVerts; i++)
 	{
@@ -1103,5 +1259,4 @@ bool NavMeshHandle::isSegSegCross2D(const float* p1, const float *p2, const floa
 //-------------------------------------------------------------------------------------
 
 }
-
 

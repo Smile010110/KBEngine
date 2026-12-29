@@ -187,7 +187,8 @@ void BlowfishFilter::encrypt(uint8 *buf, uint32 len) {
         uint64_t currentBlock = 0;
         memcpy(&currentBlock, data + i, BLOCK_SIZE);
 
-        // 处理大小端：OpenSSL的BF_ecb_encrypt使用大端字节序
+        // 处理大小端：与服务端 OpenSSL EVP BF-ECB 单块结果保持一致
+        // Byte order is normalized to match the server's OpenSSL EVP BF-ECB block output.
         currentBlock = swapUint64(currentBlock);
 
         if (prevBlock != 0) {
@@ -275,21 +276,40 @@ bool BlowfishFilter::send(NetworkInterfaceBase* pPacketSender, MemoryStream* pPa
     return pPacketSender->sendTo(pPacket);
 }
 
+bool BlowfishFilter::validFrame(uint16 encodedLength, uint8 padSize, uint16& payloadLength) const {
+    payloadLength = encodedLength > 0 ? static_cast<uint16>(encodedLength - 1) : 0;
+    return payloadLength > 0 && payloadLength % BLOCK_SIZE == 0 &&
+        padSize < BLOCK_SIZE && padSize <= payloadLength;
+}
+
+void BlowfishFilter::resetReceiveFrame() {
+    pPacket_->clear(false);
+    packetLen_ = 0;
+    padSize_ = 0;
+}
+
 bool BlowfishFilter::recv(MessageReader* pMessageReader, MemoryStream* pPacket) {
     if (!isGood_) {
         ERROR_MSG("BlowfishFilter::recv: Dropping packet due to invalid filter");
         return false;
     }
 
-    uint32 oldrpos = pPacket->rpos();
     uint32 len = pPacket->length();
-    uint16 packeLen = pPacket->readUint16();
+    uint32 oldrpos = pPacket->rpos();
 
     // 检查是否为一个完整的包
-    if (len > MIN_PACKET_SIZE) {
+    if (pPacket_->length() == 0 && len >= MIN_PACKET_SIZE) {
+        uint16 encodedLength = pPacket->readUint16();
+        uint8 padSize = pPacket->readUint8();
+        uint16 payloadLength = 0;
+        if (!validFrame(encodedLength, padSize, payloadLength)) {
+            ERROR_MSG("BlowfishFilter::recv: invalid encrypted frame");
+            pPacket->clear(false);
+            resetReceiveFrame();
+            return false;
+        }
 
-        if (0 == pPacket_->length() && packeLen - 1 == len - 3) {
-            uint8 padSize = pPacket->readUint8();
+        if (static_cast<uint32>(payloadLength) == len - 3) {
             decrypt(pPacket);
 
             // 移除填充字节
@@ -301,7 +321,7 @@ bool BlowfishFilter::recv(MessageReader* pMessageReader, MemoryStream* pPacket) 
             // 处理消息
             if (pMessageReader) {
                 // 这里需要实现MessageReader::process接口
-                pMessageReader->process(pPacket->data() + pPacket->rpos(), 0, pPacket->length() - padSize);
+                pMessageReader->process(pPacket->data() + pPacket->rpos(), 0, payloadLength - padSize);
             }
 
             pPacket->clear(false);
@@ -321,10 +341,16 @@ bool BlowfishFilter::recv(MessageReader* pMessageReader, MemoryStream* pPacket) 
 
         if (packetLen_ <= 0) {
             if (pPacket_->length() >= MIN_PACKET_SIZE) {
-                (*pPacket_) >> packetLen_;
+                uint16 encodedLength = 0;
+                (*pPacket_) >> encodedLength;
                 (*pPacket_) >> padSize_;
-
-                packetLen_ -= 1;
+                uint16 payloadLength = 0;
+                if (!validFrame(encodedLength, padSize_, payloadLength)) {
+                    ERROR_MSG("BlowfishFilter::recv: invalid encrypted frame");
+                    resetReceiveFrame();
+                    return false;
+                }
+                packetLen_ = payloadLength;
 
                 if (pPacket_->length() > packetLen_) {
                     currLen = pPacket_->rpos() + packetLen_;

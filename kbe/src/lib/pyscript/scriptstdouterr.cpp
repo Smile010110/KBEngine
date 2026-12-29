@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "scriptstdouterr.h"
@@ -13,8 +31,10 @@ namespace KBEngine{ namespace script {
 ScriptStdOutErr::ScriptStdOutErr():
 pStderr_(NULL),
 pStdout_(NULL),
+pyPrint_(NULL),
 isInstall_(false),
-sbuffer_()
+sbuffer_(),
+errorBuffer_()
 {
 }
 
@@ -26,42 +46,79 @@ ScriptStdOutErr::~ScriptStdOutErr()
 //-------------------------------------------------------------------------------------
 void ScriptStdOutErr::info_msg(const char* msg, uint32 msglen)
 {
-	//sbuffer_ += msg;
-
-	//if(msg[0] == '\n')
-	//{
-	//	SCRIPT_INFO_MSG(sbuffer_);
-	//	sbuffer_ = "";
-	//}
+	if (msg == NULL || msglen == 0)
+		return;
 
 	sbuffer_.append(msg, msglen);
-
-	if (sbuffer_.find('\n') != std::string::npos)
-	{
-		SCRIPT_INFO_MSG(sbuffer_);
-		sbuffer_.clear();
-	}
+	emitCompleteLines(sbuffer_, false);
 }
 
 //-------------------------------------------------------------------------------------
 void ScriptStdOutErr::error_msg(const char* msg, uint32 msglen)
 {
-	//sbuffer_ += msg;
+	if (msg == NULL || msglen == 0)
+		return;
 
-	//if(msg[0] == '\n')
-	//{
-	//	SCRIPT_ERROR_MSG(sbuffer_);
-	//	sbuffer_ = "";
-	//}
+	errorBuffer_.append(msg, msglen);
+	emitCompleteLines(errorBuffer_, true);
+}
 
-
-	sbuffer_.append(msg, msglen);
-
-	if (sbuffer_.find('\n') != std::string::npos)
+//-------------------------------------------------------------------------------------
+void ScriptStdOutErr::emitCompleteLines(std::string& buffer, bool isError)
+{
+	/*
+		Python 可以在一次 write() 中传入多行，也可以将一行拆成多次 write()；只有完整行才会在此刻进入日志。
+		Python may pass multiple lines in one write() or split one line across writes; only complete lines enter the log here.
+	*/
+	std::string::size_type lineBegin = 0;
+	std::string::size_type newline = buffer.find('\n', lineBegin);
+	while (newline != std::string::npos)
 	{
-		SCRIPT_ERROR_MSG(sbuffer_);
-		sbuffer_.clear();
+		const std::string line = buffer.substr(lineBegin, newline - lineBegin + 1);
+		if (isError)
+			SCRIPT_ERROR_MSG(line);
+		else
+			SCRIPT_INFO_MSG(line);
+
+		lineBegin = newline + 1;
+		newline = buffer.find('\n', lineBegin);
 	}
+
+	if (lineBegin > 0)
+		buffer.erase(0, lineBegin);
+}
+
+//-------------------------------------------------------------------------------------
+void ScriptStdOutErr::flushBuffer(std::string& buffer, bool isError)
+{
+	if (buffer.empty())
+		return;
+
+	/*
+		flush 的半行需要独立结束日志记录，否则下一次 stdout/stderr 写入会在控制台和日志文件中粘到同一行。
+		A partial line flushed by Python must terminate its log record or the next stdout/stderr write will be joined to it in consoles and log files.
+	*/
+	if (buffer[buffer.size() - 1] != '\n')
+		buffer += '\n';
+
+	if (isError)
+		SCRIPT_ERROR_MSG(buffer);
+	else
+		SCRIPT_INFO_MSG(buffer);
+
+	buffer.clear();
+}
+
+//-------------------------------------------------------------------------------------
+void ScriptStdOutErr::flush_info()
+{
+	flushBuffer(sbuffer_, false);
+}
+
+//-------------------------------------------------------------------------------------
+void ScriptStdOutErr::flush_error()
+{
+	flushBuffer(errorBuffer_, true);
 }
 
 //-------------------------------------------------------------------------------------
@@ -69,56 +126,60 @@ bool ScriptStdOutErr::install(void)
 {
 	pStderr_ = new ScriptStdErr(this);
 	pStdout_ = new ScriptStdOut(this);
-	isInstall_ = pStderr_->install() && pStdout_->install();
+	// 恢复 sys.stdout/stderr 时也可能抛出异常，调用方需要看到最初的安装错误。
+	const auto rollback = [this]()
+	{
+		PyObject* error = PyErr_GetRaisedException();
+		uninstall();
+		PyErr_SetRaisedException(error);
+		return false;
+	};
+	if (!pStderr_->install() || !pStdout_->install())
+		return rollback();
 
 	PyObject * m = PyImport_ImportModule("builtins");
 	if (!m)
 	{
 		ERROR_MSG("ScriptStdOutErr: Failed to import builtins module\n");
-		return false;
+		return rollback();
 	}
 
 	pyPrint_ = PyObject_GetAttrString(m, "print");
 	Py_DECREF(m);
+	if (!pyPrint_)
+		return rollback();
 
-	return isInstall_;	
+	isInstall_ = true;
+	return true;
 }
 
 //-------------------------------------------------------------------------------------
 bool ScriptStdOutErr::uninstall(void)
 {
+	flush_info();
+	flush_error();
+	bool success = true;
+
 	if (pStderr_)
 	{
-		if(!pStderr_->uninstall())
-		{
-			Py_DECREF(pStderr_);
-			return false;
-		}
+		if (pStderr_->isInstall() && !pStderr_->uninstall())
+			success = false;
 
-		Py_DECREF(pStderr_);
-		pStderr_ = NULL;
+		Py_CLEAR(pStderr_);
 	}
 
 	if (pStdout_)
 	{
-		if(!pStdout_->uninstall())
-		{
-			Py_DECREF(pStdout_);
-			return false;
-		}
+		if (pStdout_->isInstall() && !pStdout_->uninstall())
+			success = false;
 
-		Py_DECREF(pStdout_);
-		pStdout_ = NULL;
+		Py_CLEAR(pStdout_);
 	}
 
-	if (pyPrint_)
-	{
-		Py_DECREF(pyPrint_);
-		pyPrint_ = NULL;
-	}
+	Py_CLEAR(pyPrint_);
 
 	isInstall_ = false;
-	return true;	
+	return success;
 }
 
 //-------------------------------------------------------------------------------------

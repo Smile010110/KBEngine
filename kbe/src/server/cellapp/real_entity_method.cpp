@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "cellapp.h"
 #include "entity.h"
@@ -23,8 +41,7 @@ SCRIPT_INIT(RealEntityMethod, tp_call, 0, 0, 0, 0)
 
 //-------------------------------------------------------------------------------------
 RealEntityMethod::RealEntityMethod(PropertyDescription* pComponentPropertyDescription,
-	MethodDescription* methodDescription, 
-	Entity* ghostEntity):
+	MethodDescription* methodDescription, Entity* ghostEntity):
 script::ScriptObject(getScriptType(), false),
 pComponentPropertyDescription_(pComponentPropertyDescription),
 methodDescription_(methodDescription),
@@ -43,6 +60,9 @@ RealEntityMethod::~RealEntityMethod()
 PyObject* RealEntityMethod::tp_call(PyObject* self, PyObject* args, 
 	PyObject* kwds)	
 {
+	if (!MethodDescription::checkRpcKeywords(kwds))
+		return nullptr;
+
 	RealEntityMethod* rmethod = static_cast<RealEntityMethod*>(self);
 	return rmethod->callmethod(args, kwds);
 }
@@ -61,14 +81,15 @@ PyObject* RealEntityMethod::callmethod(PyObject* args, PyObject* kwds)
 	{
 		MemoryStream* mstream = MemoryStream::createPoolObject(OBJECTPOOL_POINT);
 
-		// 如果是给组件的消息
+		// 组件方法先写组件属性UID，普通实体方法写0，real端据此选择正确的方法表。
+		// Component calls prepend their property UID while ordinary entity calls write zero so the real side selects the correct method table.
 		if (pComponentPropertyDescription_)
 		{
 			(*mstream) << pComponentPropertyDescription_->getUType();
 		}
 		else
 		{
-			(*mstream) << (ENTITY_PROPERTY_UID)0;
+			(*mstream) << static_cast<ENTITY_PROPERTY_UID>(0);
 		}
 
 		try

@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 #include "globaldata_server.h"
 #include "components.h"
 #include "network/channel.h"
@@ -65,7 +83,12 @@ void GlobalDataServer::broadcastDataChanged(Network::Channel* pChannel, COMPONEN
 		for(; iter1 != channels.end(); ++iter1)
 		{
 			Network::Channel* lpChannel = iter1->pChannel;
-			KBE_ASSERT(lpChannel != NULL);
+			if (lpChannel == NULL || lpChannel->isDestroyed())
+			{
+				WARNING_MSG(fmt::format("GlobalDataServer::broadcastDataChanged: skipped unavailable componentType={}, componentID={}.\n",
+					iter1->componentType, iter1->cid));
+				continue;
+			}
 
 			if(pChannel == lpChannel)
 				continue;
@@ -107,15 +130,11 @@ void GlobalDataServer::broadcastDataChanged(Network::Channel* pChannel, COMPONEN
 
 			
 			(*pBundle) << isDelete;
-			ArraySize slen = static_cast<ArraySize>(key.size());
-			(*pBundle) << slen;
-			(*pBundle).assign(key.data(), slen);
+			(*pBundle).appendBlob(key);
 
 			if(!isDelete)
 			{
-				slen = static_cast<ArraySize>(value.size());
-				(*pBundle) << slen;
-				(*pBundle).assign(value.data(), slen);
+				(*pBundle).appendBlob(value);
 			}
 
 			lpChannel->send(pBundle);
@@ -174,13 +193,8 @@ void GlobalDataServer::onGlobalDataClientLogon(Network::Channel* client, COMPONE
 
 		(*pBundle) << isDelete;
 
-		ArraySize slen = static_cast<ArraySize>(iter->first.size());
-		(*pBundle) << slen;
-		(*pBundle).assign(iter->first.data(), slen);
-
-		slen = static_cast<ArraySize>(iter->second.size());
-		(*pBundle) << slen;
-		(*pBundle).assign(iter->second.data(), slen);
+		(*pBundle).appendBlob(iter->first);
+		(*pBundle).appendBlob(iter->second);
 
 		client->send(pBundle);
 	}

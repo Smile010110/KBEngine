@@ -1,7 +1,25 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
 
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "udp_packet_sender.h"
+#include "common/runtime_health.h"
 #ifndef CODE_INLINE
 #include "udp_packet_sender.inl"
 #endif
@@ -17,9 +35,14 @@
 #include "network/tcp_packet.h"
 #include "network/udp_packet.h"
 
-namespace KBEngine { 
+namespace KBEngine {
 namespace Network
 {
+namespace
+{
+// completion 队列短时拥塞不代表客户端失联；仅在五秒完全无发送进展后才关闭外部连接。
+const uint64 UDP_SEND_BACKPRESSURE_TIMEOUT_STAMPS = 5 * stampsPerSecond();
+}
 
 //-------------------------------------------------------------------------------------
 static ObjectPool<UDPPacketSender> _g_objPool("UDPPacketSender");
@@ -43,13 +66,13 @@ void UDPPacketSender::reclaimPoolObject(UDPPacketSender* obj)
 //-------------------------------------------------------------------------------------
 void UDPPacketSender::onReclaimObject()
 {
-	sendfailCount_ = 0;
+	sendBackpressure_ = UdpSendBackpressure();
 }
 
 //-------------------------------------------------------------------------------------
 void UDPPacketSender::destroyObjPool()
 {
-	DEBUG_MSG(fmt::format("UDPPacketSender::destroyObjPool(): size {}.\n", 
+	DEBUG_MSG(fmt::format("UDPPacketSender::destroyObjPool(): size {}.\n",
 		_g_objPool.size()));
 
 	_g_objPool.destroy();
@@ -65,7 +88,7 @@ UDPPacketSender::SmartPoolObjectPtr UDPPacketSender::createSmartPoolObj(const st
 UDPPacketSender::UDPPacketSender(EndPoint & endpoint,
 	   NetworkInterface & networkInterface	) :
 	PacketSender(endpoint, networkInterface),
-	sendfailCount_(0)
+	sendBackpressure_()
 {
 }
 
@@ -79,11 +102,7 @@ UDPPacketSender::~UDPPacketSender()
 void UDPPacketSender::onGetError(Channel* pChannel, const std::string& err)
 {
 	pChannel->condemn(err);
-	
-	// 此处不必立即销毁，可能导致bufferedReceives_内部遍历迭代器破坏
-	// 交给TCPPacketReceiver处理即可
-	//pChannel->networkInterface().deregisterChannel(pChannel);
-	//pChannel->destroy();
+	// 延迟到 dispatcher 的正常 Channel 清理阶段销毁，避免破坏正在遍历的接收队列。
 }
 
 //-------------------------------------------------------------------------------------
@@ -95,7 +114,19 @@ void UDPPacketSender::onSent(Packet* pPacket)
 //-------------------------------------------------------------------------------------
 bool UDPPacketSender::processSend(Channel* pChannel, int userarg)
 {
-	KBE_ASSERT(pChannel != NULL);
+	bool noticed = pChannel == NULL;
+
+	// 输出通知回调不会携带 Channel，需和 TCPPacketSender 一样通过 endpoint 找回。
+	// 如果连接已经被销毁，只记录错误并返回，避免网络线程因生命周期竞态断言退出。
+	if(noticed)
+		pChannel = getChannel();
+
+	if (pChannel == NULL)
+	{
+		ERROR_MSG(fmt::format("UDPPacketSender::processSend: channel not found, endpoint={}\n",
+			pEndpoint_ != NULL ? pEndpoint_->addr().c_str() : "null"));
+		return false;
+	}
 
 	if (pChannel->condemn() == Channel::FLAG_CONDEMN_AND_DESTROY)
 	{
@@ -117,14 +148,16 @@ bool UDPPacketSender::processSend(Channel* pChannel, int userarg)
 			if (reason != REASON_SUCCESS)
 				break;
 			else
+			{
 				onSent(pPacket);
+				sendBackpressure_.recordProgress();
+			}
 		}
 
 		if (reason == REASON_SUCCESS)
 		{
 			pakcets.clear();
 			Network::Bundle::reclaimPoolObject((*iter));
-			sendfailCount_ = 0;
 		}
 		else
 		{
@@ -133,28 +166,23 @@ bool UDPPacketSender::processSend(Channel* pChannel, int userarg)
 
 			if (reason == REASON_RESOURCE_UNAVAILABLE)
 			{
-				/* 此处输出可能会造成debugHelper处死锁
-					WARNING_MSG(fmt::format("UDPPacketSender::processSend: "
-						"Transmit queue full, waiting for space(kbengine.xml->channelCommon->writeBufferSize->{})...\n",
-						(pChannel->isInternal() ? "internal" : "external")));
-				*/
-
-				// 连续超过10次则通知出错
-				++sendfailCount_;
-				if (pChannel->isExternal())
+				RuntimeHealth::sendBackpressure.fetch_add(1, std::memory_order_relaxed);
+				const bool backpressureExpired = sendBackpressure_.recordBlocked(
+					timestamp(), UDP_SEND_BACKPRESSURE_TIMEOUT_STAMPS);
+				if (pChannel->isExternal() && closeOnSustainedBackpressure())
 				{
-					if (sendfailCount_ >= 10)
+					if (backpressureExpired)
 					{
-						WARNING_MSG(fmt::format("UDPPacketSender::processSend: closing external udp/kcp channel after {} send retries, addr={}\n",
-							(int)sendfailCount_, pEndpoint_->addr().c_str()));
+						WARNING_MSG(fmt::format("UDPPacketSender::processSend: closing external udp/kcp channel after sustained send backpressure, rejections={}, addr={}\n",
+							sendBackpressure_.rejectionCount(), pEndpoint_->addr().c_str()));
 
-						onGetError(pChannel, "UDPPacketSender::processSend: sendfailCount >= 10");
+						RuntimeHealth::sendFailures.fetch_add(1, std::memory_order_relaxed);
+						onGetError(pChannel, "UDPPacketSender::processSend: sustained send backpressure");
 					}
 				}
-				else
+				else if (pChannel->isInternal())
 				{
-					this->dispatcher().errorReporter().reportException(reason, pEndpoint_->addr(),
-						fmt::format("UDPPacketSender::processSend(internal, {})", (int)sendfailCount_).c_str());
+					// 资源不足是可恢复状态；记录错误会再次走内部网络，形成背压反馈环。
 				}
 			}
 			else
@@ -180,6 +208,7 @@ bool UDPPacketSender::processSend(Channel* pChannel, int userarg)
 #endif
 				}
 
+				RuntimeHealth::sendFailures.fetch_add(1, std::memory_order_relaxed);
 				onGetError(pChannel, fmt::format("UDPPacketSender::processSend: errno={}", kbe_lasterror()));
 			}
 
@@ -188,6 +217,9 @@ bool UDPPacketSender::processSend(Channel* pChannel, int userarg)
 	}
 
 	bundles.clear();
+
+	if(noticed)
+		pChannel->onSendCompleted();
 
 	return true;
 }
@@ -200,8 +232,27 @@ Reason UDPPacketSender::processFilterPacket(Channel* pChannel, Packet * pPacket,
 		return REASON_CHANNEL_CONDEMN;
 	}
 
-	// sendto未实现
-	KBE_ASSERT(false);
+	EndPoint* pEndpoint = pChannel->pEndPoint();
+	EventPoller* pPoller = pChannel->networkInterface().dispatcher().pPoller();
+	const int packetLength = static_cast<int>(pPacket->length());
+	if (pPoller && pPoller->supportsCompletion())
+	{
+		// completion 后端统一拥有 UDP 发送队列，保证一个 socket 同时只有一个挂起的 sendto。
+		if (!pPoller->queueUdpSend(static_cast<KBESOCKET>(*pEndpoint), pPacket->data(), packetLength, pEndpoint->addr()))
+			return checkSocketErrors(pEndpoint);
+
+		pPacket->sentSize += static_cast<uint32>(packetLength);
+		pChannel->onPacketSent(packetLength, true);
+		return REASON_SUCCESS;
+	}
+
+	const int sent = pEndpoint->sendto(pPacket->data(), packetLength);
+	const bool completed = sent == packetLength;
+	if (sent > 0)
+		pPacket->sentSize += static_cast<uint32>(sent);
+	pChannel->onPacketSent(sent, completed);
+	if (!completed)
+		return checkSocketErrors(pEndpoint);
 
 	return REASON_SUCCESS;
 }
@@ -209,4 +260,3 @@ Reason UDPPacketSender::processFilterPacket(Channel* pChannel, Packet * pPacket,
 //-------------------------------------------------------------------------------------
 }
 }
-

@@ -1,14 +1,30 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "http_utility.h"
 #include "curl/curl.h"
 #include "helper/debug_helper.h"
 #include "common/memorystream.h"
-#include "network/common.h"
 #include "network/event_dispatcher.h"
 #include "network/network_interface.h"
-#include <limits>
 
 namespace KBEngine 
 {
@@ -19,7 +35,6 @@ namespace Http
 
 static bool _g_init = false;
 static Requests* g_pRequests = NULL;
-static const int64 HTTP_MULTI_POLL_INTERVAL = 10000;
 
 //-------------------------------------------------------------------------------------
 bool initialize()
@@ -82,14 +97,22 @@ Request::Request():
 	curl_easy_setopt((CURL*)pContext_, CURLOPT_NOPROGRESS, 1);
 	curl_easy_setopt((CURL*)pContext_, CURLOPT_NOSIGNAL, 1);
 
-	curl_easy_setopt((CURL*)pContext_, CURLOPT_CONNECTTIMEOUT_MS, long(Network::g_urlopenConnectTimeout) * 1000L);
-	setTimeout(Network::g_urlopenTimeout);
+	const HttpRequestTimeoutConfig& timeoutConfig = Network::g_httpRequestTimeoutConfig;
+	// 秒级选项避免connectSeconds乘以1000后在Windows的32位long上溢出。
+	// The seconds-based option avoids overflowing Windows' 32-bit long when connectSeconds is multiplied by 1000.
+	curl_easy_setopt((CURL*)pContext_, CURLOPT_CONNECTTIMEOUT,
+		static_cast<long>(timeoutConfig.connectSeconds));
+	setTimeout(timeoutConfig.totalSeconds);
 
 	KBE_ASSERT(sizeof(error_) >= CURL_ERROR_SIZE);
 	curl_easy_setopt((CURL*)pContext_, CURLOPT_ERRORBUFFER, error_);
 
-	curl_easy_setopt((CURL*)pContext_, CURLOPT_LOW_SPEED_TIME, long(Network::g_urlopenLowSpeedTime));
-	curl_easy_setopt((CURL*)pContext_, CURLOPT_LOW_SPEED_LIMIT, long(Network::g_urlopenLowSpeedLimit));
+	// 任一低速参数为0时libcurl不会触发低速中止，便于部署显式关闭该策略。
+	// A zero low-speed parameter prevents libcurl from aborting for low throughput, allowing deployments to disable the policy explicitly.
+	curl_easy_setopt((CURL*)pContext_, CURLOPT_LOW_SPEED_TIME,
+		static_cast<long>(timeoutConfig.lowSpeedSeconds));
+	curl_easy_setopt((CURL*)pContext_, CURLOPT_LOW_SPEED_LIMIT,
+		static_cast<long>(timeoutConfig.lowSpeedBytesPerSecond));
 }
 
 //-------------------------------------------------------------------------------------
@@ -253,13 +276,21 @@ Request::Status Request::setFollowURL(int maxRedirs)
 }
 
 //-------------------------------------------------------------------------------------
-Request::Status Request::setPostData(const void* data, unsigned int size)
+Request::Status Request::setPostData(const void* data, size_t size)
 {
 	if (!data)
 	{
 		ERROR_MSG(fmt::format("Http::Request::setPostData: "
 				"data is NULL! size={}\n", size));
 
+		return INVALID_OPT;
+	}
+
+	// CURLOPT_POSTFIELDSIZE使用long，先验证平台原生上限，避免大请求长度在libcurl边界被截断。
+	// CURLOPT_POSTFIELDSIZE uses long; validate the platform-native limit before crossing into libcurl so large request lengths cannot be truncated.
+	if(size > static_cast<size_t>(std::numeric_limits<long>::max()))
+	{
+		ERROR_MSG(fmt::format("Http::Request::setPostData: data exceeds libcurl length limit! size={}\n", size));
 		return INVALID_OPT;
 	}
 
@@ -296,7 +327,7 @@ Request::Status Request::setPostData(const void* data, unsigned int size)
 		return INVALID_OPT;
 	}
 
-	curlCode = curl_easy_setopt((CURL*)pContext_, CURLOPT_POSTFIELDSIZE, size);
+	curlCode = curl_easy_setopt((CURL*)pContext_, CURLOPT_POSTFIELDSIZE, static_cast<long>(size));
 	if (CURLE_OK != curlCode)
 	{
 		ERROR_MSG(fmt::format("Http::Request::setPostData: "
@@ -311,7 +342,7 @@ Request::Status Request::setPostData(const void* data, unsigned int size)
 //-------------------------------------------------------------------------------------
 Request::Status Request::setHeader(const std::string& header)
 {
-	if(headers_)
+	if (headers_)
 		curl_slist_append((curl_slist *)headers_, strutil::kbe_trim(header).c_str());
 	else
 		headers_ = curl_slist_append(NULL, strutil::kbe_trim(header).c_str());
@@ -426,7 +457,10 @@ Request::Status Request::setHeader(const std::map<std::string, std::string>& hea
 //-------------------------------------------------------------------------------------
 Request::Status Request::setTimeout(uint32 secs)
 {
-	CURLcode curlCode = curl_easy_setopt((CURL*)pContext_, CURLOPT_TIMEOUT, secs);
+	// curl_easy_setopt是可变参数API，必须传入文档要求的long，尤其要避免LP64平台读取错误宽度。
+	// curl_easy_setopt is variadic and requires the documented long type, especially to avoid width mismatches on LP64 platforms.
+	CURLcode curlCode = curl_easy_setopt((CURL*)pContext_, CURLOPT_TIMEOUT,
+		static_cast<long>(secs));
 	if (CURLE_OK != curlCode)
 	{
 		ERROR_MSG(fmt::format("Http::Request::setTimeout: "
@@ -559,7 +593,7 @@ static void mcode_or_die(const char *where, CURLMcode code)
 {
 	if (CURLM_OK != code) 
 	{
-		const char *s = curl_multi_strerror(code);
+		const char *s;
 		switch (code) {
 			__case(CURLM_BAD_HANDLE); break;
 			__case(CURLM_BAD_EASY_HANDLE); break;
@@ -567,27 +601,14 @@ static void mcode_or_die(const char *where, CURLMcode code)
 			__case(CURLM_INTERNAL_ERROR); break;
 			__case(CURLM_UNKNOWN_OPTION); break;
 			__case(CURLM_LAST); break;
-#ifdef CURLM_RECURSIVE_API_CALL
-			__case(CURLM_RECURSIVE_API_CALL); break;
-#endif
-#ifdef CURLM_WAKEUP_FAILURE
-			__case(CURLM_WAKEUP_FAILURE); break;
-#endif
-#ifdef CURLM_BAD_FUNCTION_ARGUMENT
-			__case(CURLM_BAD_FUNCTION_ARGUMENT); break;
-#endif
-#ifdef CURLM_ABORTED_BY_CALLBACK
-			__case(CURLM_ABORTED_BY_CALLBACK); break;
-#endif
+		default: s = "CURLM_unknown"; break;
 			__case(CURLM_BAD_SOCKET);
-			ERROR_MSG(fmt::format("curl-multi: {} returns {}({}).\n", where, s, static_cast<int>(code)));
+			ERROR_MSG(fmt::format("curl-multi: {} returns {}.\n", where, s));
 			/* ignore this error */
 			return;
-		default:
-			break;
 		}
 
-		ERROR_MSG(fmt::format("curl-multi: {} returns {}({})!\n", where, s, static_cast<int>(code)));
+		ERROR_MSG(fmt::format("curl-multi: {} returns {}!\n", where, s));
 	}
 }
 
@@ -638,14 +659,14 @@ public:
 
 	}
 
-	virtual int handleInputNotification(int fd)
+	virtual int handleInputNotification(KBESOCKET fd)
 	{
 		KBE_ASSERT(sockfd == fd);
 
 		Requests* tRequests = pRequests;
 		CURLMcode rc;
 
-		rc = curl_multi_socket_action((CURLM*)tRequests->pContext(), fd, CURL_POLL_IN, &tRequests->still_running);
+		rc = curl_multi_socket_action((CURLM*)tRequests->pContext(), static_cast<curl_socket_t>(fd), CURL_POLL_IN, &tRequests->still_running);
 
 		mcode_or_die("handleInputNotification: curl_multi_socket_action", rc);
 
@@ -660,14 +681,14 @@ public:
 		return 0;
 	}
 
-	virtual int handleOutputNotification(int fd)
+	virtual int handleOutputNotification(KBESOCKET fd)
 	{
 		KBE_ASSERT(sockfd == fd);
 
 		Requests* tRequests = pRequests;
 		CURLMcode rc;
 
-		rc = curl_multi_socket_action((CURLM*)tRequests->pContext(), fd, CURL_POLL_OUT, &tRequests->still_running);
+		rc = curl_multi_socket_action((CURLM*)tRequests->pContext(), static_cast<curl_socket_t>(fd), CURL_POLL_OUT, &tRequests->still_running);
 
 		mcode_or_die("handleOutputNotification: curl_multi_socket_action", rc);
 
@@ -783,15 +804,30 @@ static int multi_sock_cb(CURL* e, curl_socket_t s, int what, void* cbp, void* so
 
 static int multi_timer_cb(CURLM* multi, long timeout_ms, Requests *g)
 {
+	CURLMcode rc;
+
+	/* TODO
+	*
+	* if timeout_ms is 0, call curl_multi_socket_action() at once!
+	*
+	* if timeout_ms is -1, just delete the timer
+	*
+	* for all other values of timeout_ms, this should set or *update*
+	* the timer to the new value
+	*/
+
 	EventDispatcher &dispatcher = DebugHelper::getSingleton().pNetworkInterface()->dispatcher();
-	
+
 	g->timerHandle.cancel();
 
-	if (timeout_ms >= 0)
+	if (timeout_ms == 0)
 	{
-		// libcurl may ask for an immediate timeout from inside its own callback.
-		// Dispatch it through KBE's timer system to avoid recursive multi calls.
-		g->timerHandle = dispatcher.addTimer(KBE_MAX(1L, timeout_ms * 1000), g);
+		rc = curl_multi_socket_action((CURLM*)g->pContext(), CURL_SOCKET_TIMEOUT, 0, &g->still_running);
+		mcode_or_die("multi_timer_cb: curl_multi_socket_action", rc);
+	}
+	else if (timeout_ms > 0)
+	{
+		g->timerHandle = dispatcher.addTimer(timeout_ms * 1000, g);
 	}
 
 	return 0;
@@ -806,12 +842,10 @@ Requests::Requests() :
 {
 	pContext_ = (void*)curl_multi_init();
 
-#if KBE_PLATFORM != PLATFORM_WIN32
 	curl_multi_setopt((CURLM*)pContext_, CURLMOPT_SOCKETFUNCTION, multi_sock_cb);
 	curl_multi_setopt((CURLM*)pContext_, CURLMOPT_SOCKETDATA, this);
 	curl_multi_setopt((CURLM*)pContext_, CURLMOPT_TIMERFUNCTION, multi_timer_cb);
 	curl_multi_setopt((CURLM*)pContext_, CURLMOPT_TIMERDATA, this);
-#endif
 }
 
 //-------------------------------------------------------------------------------------
@@ -836,23 +870,11 @@ Request::Status Requests::perform(Request* pRequest)
 		return Request::INVALID_OPT;
 	}
 
-#if KBE_PLATFORM == PLATFORM_WIN32
-	rc = curl_multi_perform((CURLM*)pContext_, &still_running);
-	mcode_or_die("Requests::perform: curl_multi_perform", rc);
-	check_multi_info(this);
-
-	if (still_running > 0 && !timerHandle.isSet())
-	{
-		EventDispatcher& dispatcher = DebugHelper::getSingleton().pNetworkInterface()->dispatcher();
-		timerHandle = dispatcher.addTimer(HTTP_MULTI_POLL_INTERVAL, this);
-	}
-#endif
-
 	return Request::OK;
 }
 
 //-------------------------------------------------------------------------------------
-Request::Status Requests::perform(const std::string& url, const Request::Callback& resultCallback, 
+Request::Status Requests::perform(const std::string& url, const Request::Callback& resultCallback,
 	const std::map<std::string, std::string>& headers)
 {
 	Network::Http::Request* r = new Network::Http::Request();
@@ -875,8 +897,7 @@ Request::Status Requests::perform(const std::string& url, const Request::Callbac
 	Network::Http::Request* r = new Network::Http::Request();
 	r->setURL(url);
 	r->setCallback(resultCallback);
-	KBE_ASSERT(postData.size() <= static_cast<size_t>(std::numeric_limits<unsigned int>::max()));
-	r->setPostData(postData.data(), static_cast<unsigned int>(postData.size()));
+	r->setPostData(postData.data(), postData.size());
 
 	if (headers.size() > 0)
 		r->setHeader(headers);
@@ -894,25 +915,12 @@ void Requests::handleTimeout(TimerHandle, void * pUser)
 
 	CURLMcode rc;
 
-#if KBE_PLATFORM == PLATFORM_WIN32
-	rc = curl_multi_perform((CURLM*)pContext_, &still_running);
-	mcode_or_die("Requests::handleTimeout: curl_multi_perform", rc);
-	check_multi_info(this);
-
-	if (still_running > 0)
-	{
-		EventDispatcher& dispatcher = DebugHelper::getSingleton().pNetworkInterface()->dispatcher();
-		timerHandle = dispatcher.addTimer(HTTP_MULTI_POLL_INTERVAL, this);
-	}
-#else
 	rc = curl_multi_socket_action((CURLM*)pContext_, CURL_SOCKET_TIMEOUT, 0, &still_running);
 	mcode_or_die("Requests::handleTimeout: curl_multi_socket_action", rc);
 	check_multi_info(this);
-#endif
 
 	//DEBUG_MSG(fmt::format(" Requests::handleTimeout: still_running={}!\n", still_running));
 }
-
 
 //-------------------------------------------------------------------------------------
 Request::Status perform(Request* pRequest)

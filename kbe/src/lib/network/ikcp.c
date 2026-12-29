@@ -194,12 +194,19 @@ void ikcp_allocator(void* (*new_malloc)(size_t), void (*new_free)(void*))
 // allocate a new kcp segment
 static IKCPSEG* ikcp_segment_new(ikcpcb *kcp, int size)
 {
-	return (IKCPSEG*)ikcp_malloc(sizeof(IKCPSEG) + size);
+	IKCPSEG *seg = (IKCPSEG*)ikcp_malloc(sizeof(IKCPSEG) + size);
+	if (seg != NULL) {
+		kcp->allocated_segment_bytes += (IUINT64)(sizeof(IKCPSEG) + size);
+	}
+	return seg;
 }
 
 // delete a segment
 static void ikcp_segment_delete(ikcpcb *kcp, IKCPSEG *seg)
 {
+	const IUINT64 allocated = (IUINT64)(sizeof(IKCPSEG) + seg->len);
+	assert(kcp->allocated_segment_bytes >= allocated);
+	kcp->allocated_segment_bytes -= allocated;
 	ikcp_free(seg);
 }
 
@@ -286,6 +293,7 @@ ikcpcb* ikcp_create(IUINT32 conv, void *user)
 	iqueue_init(&kcp->rcv_queue);
 	iqueue_init(&kcp->snd_buf);
 	iqueue_init(&kcp->rcv_buf);
+	kcp->flush_cursor = &kcp->snd_buf;
 	kcp->nrcv_buf = 0;
 	kcp->nsnd_buf = 0;
 	kcp->nrcv_que = 0;
@@ -294,6 +302,27 @@ ikcpcb* ikcp_create(IUINT32 conv, void *user)
 	kcp->acklist = NULL;
 	kcp->ackblock = 0;
 	kcp->ackcount = 0;
+	kcp->ack_sent = 0;
+	kcp->ack_received = 0;
+	kcp->timeout_retransmissions = 0;
+	kcp->fast_retransmissions = 0;
+	kcp->snd_queue_bytes = 0;
+	kcp->snd_buf_bytes = 0;
+	kcp->allocated_segment_bytes = 0;
+	kcp->stream_coalesces = 0;
+	kcp->stream_coalesced_bytes = 0;
+	kcp->flush_calls = 0;
+	kcp->flush_scanned_segments = 0;
+	kcp->flush_data_segments = 0;
+	kcp->flush_empty_data_calls = 0;
+	kcp->ack_output_calls = 0;
+	kcp->ack_output_bytes = 0;
+	kcp->data_output_calls = 0;
+	kcp->data_output_bytes = 0;
+	kcp->sendto_sample_calls = 0;
+	kcp->sendto_sample_stamps = 0;
+	kcp->sendto_max_sample_stamps = 0;
+	kcp->sendto_call_sequence = 0;
 	kcp->rx_srtt = 0;
 	kcp->rx_rttval = 0;
 	kcp->rx_rto = IKCP_RTO_DEF;
@@ -303,6 +332,8 @@ ikcpcb* ikcp_create(IUINT32 conv, void *user)
 	kcp->ts_flush = IKCP_INTERVAL;
 	kcp->nodelay = 0;
 	kcp->updated = 0;
+	kcp->flush_segment_limit = 0;
+	kcp->flush_limited = 0;
 	kcp->logmask = 0;
 	kcp->ssthresh = IKCP_THRESH_INIT;
 	kcp->fastresend = 0;
@@ -518,6 +549,9 @@ int ikcp_send(ikcpcb *kcp, const char *buffer, int len)
 				len -= extend;
 				iqueue_del_init(&old->node);
 				ikcp_segment_delete(kcp, old);
+				kcp->snd_queue_bytes += (IUINT64)extend;
+				kcp->stream_coalesces++;
+				kcp->stream_coalesced_bytes += (IUINT64)extend;
 			}
 		}
 		if (len <= 0) {
@@ -548,6 +582,7 @@ int ikcp_send(ikcpcb *kcp, const char *buffer, int len)
 		iqueue_init(&seg->node);
 		iqueue_add_tail(&seg->node, &kcp->snd_queue);
 		kcp->nsnd_que++;
+		kcp->snd_queue_bytes += (IUINT64)size;
 		if (buffer) {
 			buffer += size;
 		}
@@ -589,6 +624,18 @@ static void ikcp_shrink_buf(ikcpcb *kcp)
 	}
 }
 
+static void ikcp_advance_flush_cursor_on_remove(ikcpcb *kcp,
+	struct IQUEUEHEAD *node)
+{
+	/* ACK and UNA processing may delete the exact node at which a bounded flush
+	 * intends to resume. Advance before unlinking so the cursor never dangles.
+	 * ACK/UNA 可能删除有界 flush 准备续扫的节点；必须在摘链前推进游标，
+	 * 防止下一轮访问已释放内存。 */
+	if (kcp->flush_cursor == node) {
+		kcp->flush_cursor = node->next;
+	}
+}
+
 static void ikcp_parse_ack(ikcpcb *kcp, IUINT32 sn)
 {
 	struct IQUEUEHEAD *p, *next;
@@ -600,7 +647,9 @@ static void ikcp_parse_ack(ikcpcb *kcp, IUINT32 sn)
 		IKCPSEG *seg = iqueue_entry(p, IKCPSEG, node);
 		next = p->next;
 		if (sn == seg->sn) {
+			ikcp_advance_flush_cursor_on_remove(kcp, p);
 			iqueue_del(p);
+			kcp->snd_buf_bytes -= (IUINT64)seg->len;
 			ikcp_segment_delete(kcp, seg);
 			kcp->nsnd_buf--;
 			break;
@@ -618,7 +667,9 @@ static void ikcp_parse_una(ikcpcb *kcp, IUINT32 una)
 		IKCPSEG *seg = iqueue_entry(p, IKCPSEG, node);
 		next = p->next;
 		if (_itimediff(una, seg->sn) > 0) {
+			ikcp_advance_flush_cursor_on_remove(kcp, p);
 			iqueue_del(p);
+			kcp->snd_buf_bytes -= (IUINT64)seg->len;
 			ikcp_segment_delete(kcp, seg);
 			kcp->nsnd_buf--;
 		}	else {
@@ -807,6 +858,7 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 		ikcp_shrink_buf(kcp);
 
 		if (cmd == IKCP_CMD_ACK) {
+			kcp->ack_received++;
 			if (_itimediff(kcp->current, ts) >= 0) {
 				ikcp_update_ack(kcp, _itimediff(kcp->current, ts));
 			}
@@ -930,23 +982,17 @@ static int ikcp_wnd_unused(const ikcpcb *kcp)
 
 
 //---------------------------------------------------------------------
-// ikcp_flush
+// ikcp_flushacks
 //---------------------------------------------------------------------
-void ikcp_flush(ikcpcb *kcp)
+void ikcp_flushacks(ikcpcb *kcp)
 {
-	IUINT32 current = kcp->current;
 	char *buffer = kcp->buffer;
 	char *ptr = buffer;
-	int count, size, i;
-	IUINT32 resent, cwnd;
-	IUINT32 rtomin;
-	struct IQUEUEHEAD *p;
-	int change = 0;
-	int lost = 0;
+	int count = kcp->ackcount;
+	int i;
 	IKCPSEG seg;
 
-	// 'ikcp_update' haven't been called. 
-	if (kcp->updated == 0) return;
+	if (count <= 0) return;
 
 	seg.conv = kcp->conv;
 	seg.cmd = IKCP_CMD_ACK;
@@ -957,11 +1003,12 @@ void ikcp_flush(ikcpcb *kcp)
 	seg.sn = 0;
 	seg.ts = 0;
 
-	// flush acknowledges
-	count = kcp->ackcount;
+	kcp->ack_sent += (IUINT64)count;
 	for (i = 0; i < count; i++) {
-		size = (int)(ptr - buffer);
+		int size = (int)(ptr - buffer);
 		if (size + (int)IKCP_OVERHEAD > (int)kcp->mtu) {
+			kcp->ack_output_calls++;
+			kcp->ack_output_bytes += (IUINT64)size;
 			ikcp_output(kcp, buffer, size);
 			ptr = buffer;
 		}
@@ -970,6 +1017,51 @@ void ikcp_flush(ikcpcb *kcp)
 	}
 
 	kcp->ackcount = 0;
+	if (ptr > buffer) {
+		int output_size = (int)(ptr - buffer);
+		kcp->ack_output_calls++;
+		kcp->ack_output_bytes += (IUINT64)output_size;
+		ikcp_output(kcp, buffer, output_size);
+	}
+}
+
+
+//---------------------------------------------------------------------
+// ikcp_flush
+//---------------------------------------------------------------------
+void ikcp_flush(ikcpcb *kcp)
+{
+	IUINT32 current = kcp->current;
+	char *buffer = kcp->buffer;
+	char *ptr = buffer;
+	int size;
+	IUINT32 admitted = 0;
+	IUINT32 data_sent = 0;
+	IUINT32 resent, cwnd;
+	IUINT32 rtomin;
+	struct IQUEUEHEAD *p;
+	int change = 0;
+	int lost = 0;
+	IKCPSEG seg;
+
+	// 'ikcp_update' haven't been called. 
+	if (kcp->updated == 0) return;
+	kcp->flush_calls++;
+	kcp->flush_limited = 0;
+
+	seg.conv = kcp->conv;
+	seg.cmd = IKCP_CMD_ACK;
+	seg.frg = 0;
+	seg.wnd = ikcp_wnd_unused(kcp);
+	seg.una = kcp->rcv_nxt;
+	seg.len = 0;
+	seg.sn = 0;
+	seg.ts = 0;
+
+	// ACKs use a separate bounded scheduler under backlog. A normal protocol
+	// update still drains them here when it wins the race.
+	// 积压时 ACK 使用独立有界调度器；普通协议更新先执行时仍会在此清空 ACK。
+	ikcp_flushacks(kcp);
 
 	// probe window size (if remote window size equals zero)
 	if (kcp->rmt_wnd == 0) {
@@ -998,6 +1090,8 @@ void ikcp_flush(ikcpcb *kcp)
 		seg.cmd = IKCP_CMD_WASK;
 		size = (int)(ptr - buffer);
 		if (size + (int)IKCP_OVERHEAD > (int)kcp->mtu) {
+			kcp->data_output_calls++;
+			kcp->data_output_bytes += (IUINT64)size;
 			ikcp_output(kcp, buffer, size);
 			ptr = buffer;
 		}
@@ -1009,6 +1103,8 @@ void ikcp_flush(ikcpcb *kcp)
 		seg.cmd = IKCP_CMD_WINS;
 		size = (int)(ptr - buffer);
 		if (size + (int)IKCP_OVERHEAD > (int)kcp->mtu) {
+			kcp->data_output_calls++;
+			kcp->data_output_bytes += (IUINT64)size;
 			ikcp_output(kcp, buffer, size);
 			ptr = buffer;
 		}
@@ -1025,13 +1121,26 @@ void ikcp_flush(ikcpcb *kcp)
 	while (_itimediff(kcp->snd_nxt, kcp->snd_una + cwnd) < 0) {
 		IKCPSEG *newseg;
 		if (iqueue_is_empty(&kcp->snd_queue)) break;
+		if (kcp->flush_segment_limit > 0 && admitted >= kcp->flush_segment_limit) {
+			/* The window still has capacity, so this is fairness throttling rather
+			 * than peer backpressure. ikcp_update schedules a prompt continuation.
+			 * 发送窗口仍有容量，说明这是公平性限流而非对端背压；ikcp_update 会尽快续传。 */
+			kcp->flush_limited = 1;
+			break;
+		}
 
 		newseg = iqueue_entry(kcp->snd_queue.next, IKCPSEG, node);
 
 		iqueue_del(&newseg->node);
 		iqueue_add_tail(&newseg->node, &kcp->snd_buf);
+		if (kcp->flush_cursor == &kcp->snd_buf) {
+			kcp->flush_cursor = &newseg->node;
+		}
 		kcp->nsnd_que--;
 		kcp->nsnd_buf++;
+		kcp->snd_queue_bytes -= (IUINT64)newseg->len;
+		kcp->snd_buf_bytes += (IUINT64)newseg->len;
+		admitted++;
 
 		newseg->conv = kcp->conv;
 		newseg->cmd = IKCP_CMD_PUSH;
@@ -1049,20 +1158,45 @@ void ikcp_flush(ikcpcb *kcp)
 	resent = (kcp->fastresend > 0)? (IUINT32)kcp->fastresend : 0xffffffff;
 	rtomin = (kcp->nodelay == 0)? (kcp->rx_rto >> 3) : 0;
 
-	// flush data segments
-	for (p = kcp->snd_buf.next; p != &kcp->snd_buf; p = p->next) {
+	// Continue at the first segment not classified by the previous bounded pass.
+	// 从上一次有界遍历尚未分类的首个 segment 继续。
+	p = kcp->flush_cursor;
+	if (p == &kcp->snd_buf) {
+		p = kcp->snd_buf.next;
+	}
+	for (; p != &kcp->snd_buf; p = p->next) {
 		IKCPSEG *segment = iqueue_entry(p, IKCPSEG, node);
-		int needsend = 0;
+		int send_reason = 0;
+		kcp->flush_scanned_segments++;
 		if (segment->xmit == 0) {
-			needsend = 1;
+			send_reason = 1;
+		}
+		else if (_itimediff(current, segment->resendts) >= 0) {
+			send_reason = 2;
+		}
+		else if (segment->fastack >= resent) {
+			send_reason = 3;
+		}
+
+		if (send_reason && kcp->flush_segment_limit > 0 &&
+			data_sent >= kcp->flush_segment_limit) {
+			/* ACKs and probes were already flushed. Continue overdue data in a bounded
+			 * follow-up so one channel cannot monopolize the global scheduler.
+			 * ACK 与探测已优先发送；逾期数据在有界后续批次继续，避免单通道独占全局调度器。 */
+			kcp->flush_limited = 1;
+			kcp->flush_cursor = p;
+			break;
+		}
+
+		if (send_reason == 1) {
 			segment->xmit++;
 			segment->rto = kcp->rx_rto;
 			segment->resendts = current + segment->rto + rtomin;
 		}
-		else if (_itimediff(current, segment->resendts) >= 0) {
-			needsend = 1;
+		else if (send_reason == 2) {
 			segment->xmit++;
 			kcp->xmit++;
+			kcp->timeout_retransmissions++;
 			if (kcp->nodelay == 0) {
 				segment->rto += kcp->rx_rto;
 			}	else {
@@ -1071,15 +1205,15 @@ void ikcp_flush(ikcpcb *kcp)
 			segment->resendts = current + segment->rto;
 			lost = 1;
 		}
-		else if (segment->fastack >= resent) {
-			needsend = 1;
+		else if (send_reason == 3) {
 			segment->xmit++;
 			segment->fastack = 0;
 			segment->resendts = current + segment->rto;
 			change++;
+			kcp->fast_retransmissions++;
 		}
 
-		if (needsend) {
+		if (send_reason) {
 			int size, need;
 			segment->ts = current;
 			segment->wnd = seg.wnd;
@@ -1089,6 +1223,8 @@ void ikcp_flush(ikcpcb *kcp)
 			need = IKCP_OVERHEAD + segment->len;
 
 			if (size + need > (int)kcp->mtu) {
+				kcp->data_output_calls++;
+				kcp->data_output_bytes += (IUINT64)size;
 				ikcp_output(kcp, buffer, size);
 				ptr = buffer;
 			}
@@ -1103,12 +1239,22 @@ void ikcp_flush(ikcpcb *kcp)
 			if (segment->xmit >= kcp->dead_link) {
 				kcp->state = -1;
 			}
+			data_sent++;
+			kcp->flush_data_segments++;
 		}
+	}
+	if (p == &kcp->snd_buf) {
+		kcp->flush_cursor = &kcp->snd_buf;
+	}
+	if (data_sent == 0) {
+		kcp->flush_empty_data_calls++;
 	}
 
 	// flash remain segments
 	size = (int)(ptr - buffer);
 	if (size > 0) {
+		kcp->data_output_calls++;
+		kcp->data_output_bytes += (IUINT64)size;
 		ikcp_output(kcp, buffer, size);
 	}
 
@@ -1166,6 +1312,12 @@ void ikcp_update(ikcpcb *kcp, IUINT32 current)
 			kcp->ts_flush = kcp->current + kcp->interval;
 		}
 		ikcp_flush(kcp);
+		if (kcp->flush_limited) {
+			/* A one-millisecond continuation lets the global scheduler rotate other
+			 * channels between bounded chunks without waiting a full protocol tick.
+			 * 1ms 续传让全局调度器在有限批次之间轮转其他通道，无需等待完整协议 tick。 */
+			kcp->ts_flush = kcp->current + 1;
+		}
 	}
 }
 
@@ -1185,6 +1337,22 @@ IUINT32 ikcp_check(const ikcpcb *kcp, IUINT32 current)
 	IINT32 tm_flush = 0x7fffffff;
 	IINT32 tm_packet = 0x7fffffff;
 	IUINT32 minimal = 0;
+	const IUINT32 fastresend = kcp->fastresend > 0 ? (IUINT32)kcp->fastresend : 0xffffffff;
+	/*
+	 * ACKs, probes and newly queued data are explicitly scheduled by the
+	 * channel.  For a connection that only has in-flight data, the next useful
+	 * wakeup is its earliest retransmission or fast-retransmit deadline; the
+	 * periodic ts_flush tick would otherwise rescan the whole snd_buf every
+	 * 10ms.  This preserves retransmission and probe timing while removing a
+	 * large O(Channel * snd_buf / tick) idle cost at high connection density.
+	 *
+	 * ACK、探测和新发送数据都会由 Channel 显式唤醒。仅有飞行中数据的连接，
+	 * 下一次有意义的唤醒是最早重传或快速重传截止时间；继续按 ts_flush 每
+	 * 10ms 扫描整个 snd_buf 会在高连接密度下产生 O(Channel * snd_buf / tick)
+	 * 的无效开销。这里不改变重传/探测时序，只消除无效周期扫描。
+	 */
+	const int needsFlushClock = kcp->nsnd_que > 0 || kcp->ackcount > 0 ||
+		kcp->probe != 0 || kcp->rmt_wnd == 0;
 	struct IQUEUEHEAD *p;
 
 	if (kcp->updated == 0) {
@@ -1196,11 +1364,18 @@ IUINT32 ikcp_check(const ikcpcb *kcp, IUINT32 current)
 		ts_flush = current;
 	}
 
-	if (_itimediff(current, ts_flush) >= 0) {
+	if (needsFlushClock && _itimediff(current, ts_flush) >= 0) {
 		return current;
 	}
 
-	tm_flush = _itimediff(ts_flush, current);
+	if (needsFlushClock)
+		tm_flush = _itimediff(ts_flush, current);
+	if (kcp->flush_limited) {
+		/* Overdue segments intentionally remain after a bounded flush. Honor the
+		 * continuation deadline instead of busy-rescheduling before it can run.
+		 * 有界 flush 后会刻意保留逾期段；应遵守续传时刻，避免可执行前空转调度。 */
+		return current + (IUINT32)_itimediff(ts_flush, current);
+	}
 
 	for (p = kcp->snd_buf.next; p != &kcp->snd_buf; p = p->next) {
 		const IKCPSEG *seg = iqueue_entry(p, const IKCPSEG, node);
@@ -1208,11 +1383,16 @@ IUINT32 ikcp_check(const ikcpcb *kcp, IUINT32 current)
 		if (diff <= 0) {
 			return current;
 		}
+		if (seg->fastack >= fastresend) {
+			return current;
+		}
 		if (diff < tm_packet) tm_packet = diff;
 	}
 
 	minimal = (IUINT32)(tm_packet < tm_flush ? tm_packet : tm_flush);
-	if (minimal >= kcp->interval) minimal = kcp->interval;
+	if (minimal == 0x7fffffff)
+		minimal = kcp->interval;
+	if (needsFlushClock && minimal >= kcp->interval) minimal = kcp->interval;
 
 	return current + minimal;
 }
@@ -1231,6 +1411,14 @@ int ikcp_setmtu(ikcpcb *kcp, int mtu)
 	kcp->mss = kcp->mtu - IKCP_OVERHEAD;
 	ikcp_free(kcp->buffer);
 	kcp->buffer = buffer;
+	return 0;
+}
+
+int ikcp_setflushlimit(ikcpcb *kcp, int segments)
+{
+	if (kcp == NULL || segments < 0)
+		return -1;
+	kcp->flush_segment_limit = (IUINT32)segments;
 	return 0;
 }
 

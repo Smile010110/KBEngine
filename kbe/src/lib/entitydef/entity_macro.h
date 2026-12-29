@@ -1,84 +1,118 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #ifndef KBE_ENTITY_MACRO_H
 #define KBE_ENTITY_MACRO_H
 
 #include "common/common.h"
-#include "server/callbackmgr.h"
+#include "server/asyncio_helper.h"
+#include "server/callbackmgr.h"		
+#include <memory>
 
 namespace KBEngine{
 
-#define ENTITY_METHOD_DECLARE_BEGIN(APP, CLASS)																						\
-	ENTITY_CPP_IMPL(APP, CLASS)																										\
-	SCRIPT_METHOD_DECLARE_BEGIN(CLASS)																								\
-	SCRIPT_METHOD_DECLARE("__reduce_ex__",					reduce_ex__,						METH_VARARGS,					0)	\
-	SCRIPT_METHOD_DECLARE("__getDEP__",						pyGetDatachangeEventPtr,			METH_VARARGS,					0)	\
-	SCRIPT_METHOD_DECLARE("addTimer",						pyAddTimer,							METH_VARARGS,					0)	\
-	SCRIPT_METHOD_DECLARE("delTimer",						pyDelTimer,							METH_VARARGS,					0)	\
-	SCRIPT_METHOD_DECLARE("writeToDB",						pyWriteToDB,						METH_VARARGS,					0)	\
-	SCRIPT_METHOD_DECLARE("destroy",						pyDestroyEntity,					METH_VARARGS | METH_KEYWORDS,	0)	\
-	SCRIPT_METHOD_DECLARE("registerEvent",					pyRegisterEvent,					METH_VARARGS | METH_KEYWORDS,	0)	\
-	SCRIPT_METHOD_DECLARE("deregisterEvent",				pyDeregisterEvent,					METH_VARARGS | METH_KEYWORDS,	0)	\
-	SCRIPT_METHOD_DECLARE("fireEvent",						pyFireEvent,						METH_VARARGS | METH_KEYWORDS,	0)	\
-	SCRIPT_METHOD_DECLARE("getComponent",					pyGetComponent,						METH_VARARGS | METH_KEYWORDS,	0)	\
+#define ENTITY_METHOD_DECLARE_BEGIN(APP, CLASS)																\
+	ScriptID CLASS::scheduleScriptTimer(float delay, float repeat, int32 userArg, TimerHandler* handler)	\
+	{																										\
+		return scriptTimers_.addTimer(delay, repeat, userArg, handler);										\
+	}																										\
+	ENTITY_CPP_IMPL(APP, CLASS)																				\
+	SCRIPT_METHOD_DECLARE_BEGIN(CLASS)																		\
+	SCRIPT_METHOD_DECLARE("__reduce_ex__",	reduce_ex__,					METH_VARARGS,				0)	\
+	SCRIPT_METHOD_DECLARE("__getDEP__",		pyGetDatachangeEventPtr,			METH_VARARGS,				0)	\
+	SCRIPT_FAST_METHOD("getComponent", __py_pyGetComponent)	\
+	SCRIPT_TYPED_METHOD("addTimer", pyAddTimer, addTimer)	\
+	SCRIPT_FAST_METHOD("delTimer", __py_pyDelTimer)	\
+	SCRIPT_FAST_METHOD("writeToDB", __py_pyWriteToDB)	\
+	SCRIPT_FAST_METHOD("destroy", __py_pyDestroyEntity)	\
+	SCRIPT_FAST_METHOD("registerEvent", __py_pyRegisterEvent)	\
+	SCRIPT_FAST_METHOD("deregisterEvent", __py_pyDeregisterEvent)	\
+	SCRIPT_FAST_METHOD("fireEvent", __py_pyFireEvent)	\
+
+	
+#define ENTITY_METHOD_DECLARE_END()																			\
+	SCRIPT_METHOD_DECLARE_END()																				\
 
 
-#define ENTITY_METHOD_DECLARE_END()																									\
-	SCRIPT_METHOD_DECLARE_END()																										\
+#define ENTITY_GETSET_DECLARE_BEGIN(CLASS)																	\
+	SCRIPT_GETSET_DECLARE_BEGIN(CLASS)																		\
+	SCRIPT_GET_DECLARE("id",				pyGetID,						0,						0)		\
+	SCRIPT_GET_DECLARE("isDestroyed",		pyGetIsDestroyed,				0,						0)		\
+	SCRIPT_GET_DECLARE("className",			pyGetClassName,					0,						0)		\
 
 
-#define ENTITY_GETSET_DECLARE_BEGIN(CLASS)																							\
-	SCRIPT_GETSET_DECLARE_BEGIN(CLASS)																								\
-	SCRIPT_GET_DECLARE("id",								pyGetID,							0,								0)	\
-	SCRIPT_GET_DECLARE("isDestroyed",						pyGetIsDestroyed,					0,								0)	\
-	SCRIPT_GET_DECLARE("className",							pyGetClassName,						0,								0)	\
+#define ENTITY_GETSET_DECLARE_END()																			\
+	SCRIPT_GETSET_DECLARE_END()																				\
 
 
-#define ENTITY_GETSET_DECLARE_END()																									\
-	SCRIPT_GETSET_DECLARE_END()																										\
+#define CLIENT_ENTITY_METHOD_DECLARE_BEGIN(APP, CLASS)														\
+	ENTITY_CPP_IMPL(APP, CLASS)																				\
+	SCRIPT_METHOD_DECLARE_BEGIN(CLASS)																		\
+	SCRIPT_METHOD_DECLARE("__reduce_ex__",	reduce_ex__,					METH_VARARGS,			0)		\
+	SCRIPT_METHOD_DECLARE("__getDEP__",		pyGetDatachangeEventPtr,			METH_VARARGS,			0)		\
+	SCRIPT_FAST_METHOD("getComponent", __py_pyGetComponent)		\
+
+	
+#define CLIENT_ENTITY_METHOD_DECLARE_END()																	\
+	SCRIPT_METHOD_DECLARE_END()																				\
 
 
-#define CLIENT_ENTITY_METHOD_DECLARE_BEGIN(APP, CLASS)																				\
-	ENTITY_CPP_IMPL(APP, CLASS)																										\
-	SCRIPT_METHOD_DECLARE_BEGIN(CLASS)																								\
-	SCRIPT_METHOD_DECLARE("__reduce_ex__",					reduce_ex__,						METH_VARARGS,					0)	\
-	SCRIPT_METHOD_DECLARE("__getDEP__",						pyGetDatachangeEventPtr,			METH_VARARGS,					0)	\
-	SCRIPT_METHOD_DECLARE("registerEvent",					pyRegisterEvent,					METH_VARARGS | METH_KEYWORDS,	0)	\
-	SCRIPT_METHOD_DECLARE("deregisterEvent",				pyDeregisterEvent,					METH_VARARGS | METH_KEYWORDS,	0)	\
-	SCRIPT_METHOD_DECLARE("fireEvent",						pyFireEvent,						METH_VARARGS | METH_KEYWORDS,	0)	\
-
-
-#define CLIENT_ENTITY_METHOD_DECLARE_END()																							\
-	SCRIPT_METHOD_DECLARE_END()																										\
-
-
-#define CLIENT_ENTITY_GETSET_DECLARE_BEGIN(CLASS)																					\
-	SCRIPT_GETSET_DECLARE_BEGIN(CLASS)																								\
-	SCRIPT_GET_DECLARE("id",								pyGetID,							0,								0)	\
-	SCRIPT_GET_DECLARE("spaceID",							pyGetSpaceID,						0,								0)	\
-	SCRIPT_GET_DECLARE("isDestroyed",						pyGetIsDestroyed,					0,								0)	\
-	SCRIPT_GET_DECLARE("className",							pyGetClassName,						0,								0)	\
+#define CLIENT_ENTITY_GETSET_DECLARE_BEGIN(CLASS)															\
+	SCRIPT_GETSET_DECLARE_BEGIN(CLASS)																		\
+	SCRIPT_GET_DECLARE("id",				pyGetID,						0,						0)		\
+	SCRIPT_GET_DECLARE("spaceID",			pyGetSpaceID,					0,						0)		\
+	SCRIPT_GET_DECLARE("isDestroyed",		pyGetIsDestroyed,				0,						0)		\
+	SCRIPT_GET_DECLARE("className",			pyGetClassName,					0,						0)		\
 
 
 #define CLIENT_ENTITY_GETSET_DECLARE_END()																	\
 	SCRIPT_GETSET_DECLARE_END()																				\
 
 
-#ifdef CLIENT_NO_FLOAT
+#ifdef CLIENT_NO_FLOAT																					
 	#define ADD_POS_DIR_TO_STREAM(s, pos, dir)																\
 		int32 x = (int32)pos.x;																				\
 		int32 y = (int32)pos.y;																				\
 		int32 z = (int32)pos.z;																				\
 																											\
-		s << (ENTITY_PROPERTY_UID)0 << posuid << x << y << z;												\
+		s << (ENTITY_PROPERTY_UID)0 << posuid << x << y << z;																			\
 																											\
 		x = (int32)dir.x;																					\
 		y = (int32)dir.y;																					\
 		z = (int32)dir.z;																					\
 																											\
-		s << (ENTITY_PROPERTY_UID)0 << diruid << x << y << z;												\
+		s << (ENTITY_PROPERTY_UID)0 << diruid << x << y << z;																			\
 
+
+	// 位置与方向统一使用父 UID + 属性 UID，持久化和 Nex 2.8 网络流共享同一帧结构。
+	// Position and direction consistently use parent plus property UIDs across persistence and Nex 2.8 network streams.
+	#define ADD_POS_DIR_TO_PERSISTENT_STREAM(s, pos, dir)											\
+		int32 persistentX = (int32)pos.x;															\
+		int32 persistentY = (int32)pos.y;															\
+		int32 persistentZ = (int32)pos.z;															\
+		s << (ENTITY_PROPERTY_UID)0 << posuid << persistentX << persistentY << persistentZ;		\
+		persistentX = (int32)dir.x;																\
+		persistentY = (int32)dir.y;																\
+		persistentZ = (int32)dir.z;																\
+		s << (ENTITY_PROPERTY_UID)0 << diruid << persistentX << persistentY << persistentZ;		\
 
 	#define ADD_POS_DIR_TO_STREAM_ALIASID(s, pos, dir)														\
 		int32 x = (int32)pos.x;																				\
@@ -86,14 +120,14 @@ namespace KBEngine{
 		int32 z = (int32)pos.z;																				\
 																											\
 		uint8 aliasID = ENTITY_BASE_PROPERTY_ALIASID_POSITION_XYZ;											\
-		s << (uint8)0 << aliasID << x << y << z;															\
+		s << (uint8)0 << aliasID << x << y << z;																		\
 																											\
 		x = (int32)dir.x;																					\
 		y = (int32)dir.y;																					\
 		z = (int32)dir.z;																					\
 																											\
 		aliasID = ENTITY_BASE_PROPERTY_ALIASID_DIRECTION_ROLL_PITCH_YAW;									\
-		s << (uint8)0 << aliasID << x << y << z;															\
+		s << (uint8)0 << aliasID << x << y << z;																		\
 
 
 	#define STREAM_TO_POS_DIR(s, pos, dir)																	\
@@ -101,43 +135,53 @@ namespace KBEngine{
 		int32 x = 0;																						\
 		int32 y = 0;																						\
 		int32 z = 0;																						\
+		/* Cell 创建流采用父 UID + 属性 UID，组件解码还依赖当前实体上下文。 */							\
+		/* Cell creation streams use parent UID plus property UID, and component decoding needs entity context. */		\
+		EntityDef::context().currComponentType = CELLAPP_TYPE;											\
+		EntityDef::context().currEntityID = id();														\
 		ENTITY_PROPERTY_UID uid;																			\
 																											\
-		s >> uid >> uid >> x >> y >> z;																		\
+		s >> uid >> uid >> x >> y >> z;																			\
 																											\
 		pos.x = float(x);																					\
 		pos.y = float(y);																					\
 		pos.z = float(z);																					\
 																											\
-		s >> uid >> uid >> x >> y >> z;																		\
+		s >> uid >> uid >> x >> y >> z;																			\
 		dir.x = float(x);																					\
 		dir.y = float(y);																					\
 		dir.z = float(z);																					\
 	}																										\
 
 
-#else
+#else																									
 	#define ADD_POS_DIR_TO_STREAM(s, pos, dir)																\
-		s << (ENTITY_PROPERTY_UID)0 << posuid << pos.x << pos.y << pos.z;									\
-		s << (ENTITY_PROPERTY_UID)0 << diruid << dir.x << dir.y << dir.z;									\
+		s << (ENTITY_PROPERTY_UID)0 << posuid << pos.x << pos.y << pos.z;																\
+		s << (ENTITY_PROPERTY_UID)0 << diruid << dir.x << dir.y << dir.z;																\
+
+	// 位置与方向统一使用父 UID + 属性 UID，持久化和 Nex 2.8 网络流共享同一帧结构。
+	// Position and direction consistently use parent plus property UIDs across persistence and Nex 2.8 network streams.
+	#define ADD_POS_DIR_TO_PERSISTENT_STREAM(s, pos, dir)											\
+		s << (ENTITY_PROPERTY_UID)0 << posuid << pos.x << pos.y << pos.z;						\
+		s << (ENTITY_PROPERTY_UID)0 << diruid << dir.x << dir.y << dir.z;						\
 
 
 	#define ADD_POS_DIR_TO_STREAM_ALIASID(s, pos, dir)														\
 		uint8 aliasID = ENTITY_BASE_PROPERTY_ALIASID_POSITION_XYZ;											\
-		s << (uint8)0 << aliasID << pos.x << pos.y << pos.z;												\
+		s << (uint8)0 << aliasID << pos.x << pos.y << pos.z;															\
 		aliasID = ENTITY_BASE_PROPERTY_ALIASID_DIRECTION_ROLL_PITCH_YAW;									\
-		s << (uint8)0 << aliasID << dir.x << dir.y << dir.z;												\
-
+		s << (uint8)0 << aliasID << dir.x << dir.y << dir.z;															\
+	
 
 	#define STREAM_TO_POS_DIR(s, pos, dir)																	\
 	{																										\
 		ENTITY_PROPERTY_UID uid;																			\
-		s >> uid >> uid >> pos.x >> pos.y >> pos.z;															\
-		s >> uid >> uid >> dir.x >> dir.y >> dir.z;															\
+		s >> uid >> uid >> pos.x >> pos.y >> pos.z;																\
+		s >> uid >> uid >> dir.x >> dir.y >> dir.z;																\
 	}																										\
 
 
-#endif
+#endif	
 
 
 #define ADD_POSDIR_TO_STREAM(s, pos, dir)																	\
@@ -195,13 +239,13 @@ namespace KBEngine{
 			const char* ccattr_DEBUG_CREATE_ENTITY_NAMESPACE = PyUnicode_AsUTF8AndSize(key, NULL);			\
 			PyObject* pytsval = PyObject_Str(value);														\
 			const char* cccpytsval = PyUnicode_AsUTF8AndSize(pytsval, NULL);								\
-			Py_DECREF(pytsval);																				\
 			DEBUG_MSG(fmt::format("{}(refc={}, id={})::debug_createNamespace:add {}({}).\n",				\
 												scriptName(),												\
-												static_cast<PyObject*>(this)->ob_refcnt,					\
+												Py_REFCNT(this),											\
 												this->id(),													\
 																ccattr_DEBUG_CREATE_ENTITY_NAMESPACE,		\
 																cccpytsval));								\
+			Py_DECREF(pytsval);																				\
 		}																									\
 
 
@@ -211,7 +255,7 @@ namespace KBEngine{
 			const char* ccattr_DEBUG_OP_ATTRIBUTE = PyUnicode_AsUTF8AndSize(ccattr, NULL);					\
 			DEBUG_MSG(fmt::format("{}(refc={}, id={})::debug_op_attr:op={}, {}.\n",							\
 												scriptName(),												\
-												static_cast<PyObject*>(this)->ob_refcnt, this->id(),		\
+												Py_REFCNT(this), this->id(),								\
 															op, ccattr_DEBUG_OP_ATTRIBUTE));				\
 		}																									\
 
@@ -222,7 +266,7 @@ namespace KBEngine{
 		{																									\
 			DEBUG_MSG(fmt::format("{}(refc={}, id={})::debug_op_Persistent:op={}, {}.\n",					\
 												scriptName(),												\
-												static_cast<PyObject*>(this)->ob_refcnt, this->id(),		\
+												Py_REFCNT(this), this->id(),								\
 															op, ccattr));									\
 		}																									\
 	}																										\
@@ -233,14 +277,14 @@ namespace KBEngine{
 		{																									\
 			DEBUG_MSG(fmt::format("{}(refc={}, id={})::debug_reduct_ex: utype={}.\n",						\
 												tentity->scriptName(),										\
-												static_cast<PyObject*>(tentity)->ob_refcnt,					\
+												Py_REFCNT(tentity),											\
 												tentity->id(),												\
 												tentity->pScriptModule()->getUType()));						\
 		}																									\
 
 
 #else
-	#define DEBUG_CREATE_ENTITY_NAMESPACE
+	#define DEBUG_CREATE_ENTITY_NAMESPACE			
 	#define DEBUG_OP_ATTRIBUTE(op, ccattr)
 	#define DEBUG_PERSISTENT_PROPERTY(op, ccattr)
 	#define DEBUG_REDUCE_EX(tentity)
@@ -266,26 +310,23 @@ namespace KBEngine{
 #define ENTITY_FLAGS_TELEPORT_START					0x00000004
 #define ENTITY_FLAGS_TELEPORT_STOP					0x00000008
 #define ENTITY_FLAGS_DESTROY_AFTER_GETCELL			0x00000010
+#define ENTITY_FLAGS_BOUNDARY_GHOST					0x00000020
+#define ENTITY_FLAGS_APPLYING_GHOST_PROPERTY		0x00000040
 
-#define ENTITY_HEADER(CLASS)																				\
-public:																										\
-	typedef KBEUnordered_map< std::string, std::vector<PyObjectPtr> > ENTITY_EVENTS;						\
+#define ENTITY_HEADER(CLASS) ENTITY_HEADER_WITH_ATTRIBUTE_FALLBACK(CLASS, ScriptObject::onScriptSetAttribute)
+
+#define ENTITY_HEADER_WITH_ATTRIBUTE_FALLBACK(CLASS, SET_UNDECLARED_ATTRIBUTE)								\
 protected:																									\
-	ENTITY_ID													id_;										\
-	ScriptDefModule*											pScriptModule_;								\
-	const ScriptDefModule::PROPERTYDESCRIPTION_MAP*				pPropertyDescrs_;							\
-	SPACE_ID													spaceID_;									\
-	ScriptTimers												scriptTimers_;								\
-	PY_CALLBACKMGR												pyCallbackMgr_;								\
-	bool														isDestroyed_;								\
-	bool														isSpace_;									\
-	uint32														flags_;										\
-	ENTITY_EVENTS												events_;									\
+	ENTITY_ID										id_;													\
+	ScriptDefModule*								pScriptModule_;											\
+	const ScriptDefModule::PROPERTYDESCRIPTION_MAP* pPropertyDescrs_;										\
+	SPACE_ID										spaceID_;												\
+	ScriptTimers									scriptTimers_;											\
+	PY_CALLBACKMGR									pyCallbackMgr_;											\
+	bool											isDestroyed_;											\
+	uint32											flags_;													\
 public:																										\
-\
 	bool initing() const{ return hasFlags(ENTITY_FLAGS_INITING); }											\
-	bool isSpace() const{ return isSpace_; }																\
-	void isSpace(bool v){ isSpace_ = v; }																	\
 																											\
 	void onInitializeScript();																				\
 	void initializeScript()																					\
@@ -327,7 +368,7 @@ public:																										\
 			PyObject* pyResult = PyObject_CallMethod(this, const_cast<char*>("__init__"),					\
 											const_cast<char*>(""));											\
 			if(pyResult != NULL){																			\
-				AsyncioHelper::submitCoroutine(pyResult);													\
+				AsyncioHelper::submitCoroutine(pyResult);															\
 				Py_DECREF(pyResult);																		\
 			}																								\
 			else																							\
@@ -391,6 +432,7 @@ public:																										\
 																											\
 		/* 普通 reloadScript(False) 只更新脚本行为层，不能重新初始化属性，						\
 		   否则在线实体数据会被默认值覆盖；只有 fullReload 才做属性差异补齐。 */					\
+		/* A normal reloadScript(False) must preserve live values; only a full reload fills property differences. */\
 		if(fullReload)																						\
 			initProperty(true);																				\
 		return _reload(fullReload);																			\
@@ -456,7 +498,9 @@ public:																										\
 																											\
 				if (pCompPropertyDescription)																\
 				{																							\
-					if(PyDict_Check(value) /* createDictDataFromPersistentStream 流程导致非字典 */)			\
+					/* 持久化流可能已生成组件对象，只有字典值需要按字段更新现有组件。 */\
+					/* Persistent streams may already contain component objects; only dictionary values update the existing component by field. */\
+					if(PyDict_Check(value))			\
 					{																						\
 						EntityComponent* pEntityComponent = (EntityComponent*)PyObject_GetAttr(this, key);	\
 						pEntityComponent->updateFromDict(this, value);										\
@@ -464,6 +508,11 @@ public:																										\
 					}																						\
 					else																					\
 					{																						\
+						/* 持久化流只携带组件类型和值；父属性与所有者必须在替换默认组件前由实体上下文补齐。 */\
+						/* Persistent streams carry only component type and value; the entity context must bind parent property and owner before replacing the default component. */\
+						EntityComponent* pEntityComponent = static_cast<EntityComponent*>(value);		\
+						pEntityComponent->pPropertyDescription(pCompPropertyDescription);				\
+						pEntityComponent->updateOwner(id(), this);									\
 						PyObject_SetAttr(this, key, value);													\
 					}																						\
 				}																							\
@@ -480,7 +529,9 @@ public:																										\
 				PyObject* pyVal = PyDict_GetItem(cellDataDict, key);										\
 				if (PyDict_Check(pyVal))																	\
 				{																							\
-					if (0 != PyDict_Update(pyVal, value) /* EntityComponent required */)					\
+					/* CellData 中的组件占位字典必须原位合并，保持后续组件转换所依赖的对象身份。 */\
+					/* Component placeholder dictionaries in CellData must be merged in place to preserve identity for later conversion. */\
+					if (0 != PyDict_Update(pyVal, value))					\
 					{																						\
 						SCRIPT_ERROR_CHECK();																\
 						KBE_ASSERT(false);																	\
@@ -502,6 +553,7 @@ public:																										\
 				if (pCompPropertyDescription)																\
 				{																							\
 					/* 一般在base上可能放在cellData中是字典，而没有cell的实体需要pass这个设置 */					\
+					/* Base may keep component dictionaries in CellData; components without Cell data must not overwrite entity attributes. */\
 					if(PyDict_Check(value))																	\
 						continue;																			\
 				}																							\
@@ -515,64 +567,86 @@ public:																										\
 		Py_XDECREF(cellDataDict);																			\
 	}																										\
 																											\
-	void addCellDataToStream(COMPONENT_TYPE sendTo, uint32 flags,											\
-										MemoryStream* mstream, bool useAliasID = false);					\
+	void addCellDataToStream(COMPONENT_TYPE sendTo, uint32 flags, MemoryStream* mstream, bool useAliasID = false);\
 																											\
-	PyObject* createCellDataFromStream(MemoryStream* mstream)												\
+	PyObject* createCellDataFromStream(MemoryStream* mstream, bool requireComplete = false,					\
+		const CellDataValueReader* readValue = nullptr)														\
 	{																										\
-		EntityDef::context().currComponentType = CELLAPP_TYPE;												\
-		EntityDef::context().currEntityID = id();															\
+		return readCellDataFromStream(mstream, *pScriptModule_, id(), requireComplete, readValue);				\
+	}																										\
 																											\
-		PyObject* cellData = PyDict_New();																	\
+	static PyObject* readCellDataFromStream(MemoryStream* mstream, ScriptDefModule& module,					\
+		ENTITY_ID entityID, bool requireComplete, const CellDataValueReader* readValue)						\
+	{																										\
+		/* 组件默认值解析依赖当前实体和 Cell 域，必须在读取任何属性前建立上下文。 */						\
+		/* Component default parsing depends on the current entity and Cell domain, so bind the context before reading properties. */\
+		EntityDef::context().currComponentType = CELLAPP_TYPE;												\
+		EntityDef::context().currEntityID = entityID;															\
+																															\
+		std::unique_ptr<PyObject, decltype(&Py_DecRef)> dict(PyDict_New(), Py_DecRef);							\
+		if (!dict)																							\
+			return nullptr;																					\
+		PyObject* cellData = dict.get();																		\
 		ENTITY_PROPERTY_UID uid;																			\
 		Vector3 pos, dir;																					\
 		STREAM_TO_POS_DIR(*mstream, pos, dir);																\
 		ADD_POSDIR_TO_PYDICT(cellData, pos, dir);															\
 																											\
 		ScriptDefModule::PROPERTYDESCRIPTION_UIDMAP& propertyDescrs =										\
-								pScriptModule_->getCellPropertyDescriptions_uidmap();						\
+								module.getCellPropertyDescriptions_uidmap();								\
 																											\
-		size_t count = propertyDescrs.size();																\
+		size_t count = propertyDescrs.size();															\
 																											\
-		{																									\
+		{																												\
 			ScriptDefModule::PROPERTYDESCRIPTION_UIDMAP::iterator iter = propertyDescrs.begin();			\
-			for(; iter != propertyDescrs.end(); ++iter)														\
-			{																								\
-				/* 由于存在一种情况， 组件def中没有内容， 但有cell脚本，此时baseapp上无法判断他是否有cell属性，所以写celldata时没有数据写入 */ \
+			for(; iter != propertyDescrs.end(); ++iter)													\
+			{																											\
+				/* 没有 Cell 属性的组件不会写入创建流，因此不能把它计入待读取数量。 */					\
+				/* Components without Cell properties are not serialized, so exclude them from the expected item count. */\
 				if (iter->second->getDataType()->type() == DATA_TYPE_ENTITY_COMPONENT)						\
-				{																							\
-					EntityComponentType* pEntityComponentType = (EntityComponentType*)iter->second->getDataType();	\
-					if (pEntityComponentType->pScriptDefModule()->getCellPropertyDescriptions().size() == 0)\
-					{																						\
-						--count;																			\
-						continue;																			\
-					}																						\
-				}																							\
-			}																								\
-		}																									\
-																											\
-		while(mstream->length() > 0 && count-- > 0)															\
+				{																										\
+					EntityComponentType* pEntityComponentType = (EntityComponentType*)iter->second->getDataType();\
+					if (pEntityComponentType->pScriptDefModule()->getCellPropertyDescriptions().empty())		\
+					{																								\
+						--count;																				\
+					}																							\
+				}																								\
+			}																									\
+		}																										\
+																															\
+		while(mstream->length() > 0 && count > 0)															\
 		{																									\
-			(*mstream) >> uid /* 父属性 */ >> uid;															\
+			--count;																						\
+			/* 创建流为每项写入父 UID 和实际属性 UID；当前层只按后者查找属性。 */					\
+			/* Each creation-stream item contains a parent UID and an effective property UID; this level resolves the latter. */\
+			ENTITY_PROPERTY_UID parent;																		\
+			(*mstream) >> parent >> uid;																		\
 			ScriptDefModule::PROPERTYDESCRIPTION_UIDMAP::iterator iter = propertyDescrs.find(uid);			\
+			if (requireComplete && (parent || iter == propertyDescrs.end() ||								\
+				PyDict_GetItemString(cellData, iter->second->getName())))										\
+				return nullptr;																				\
 			if(iter == propertyDescrs.end())																\
 			{																								\
-				ERROR_MSG(fmt::format("{}::createCellDataFromStream: not found uid({})! entityID={}\n", scriptName(), uid, id()));	\
+				ERROR_MSG(fmt::format("{}::createCellDataFromStream: not found uid({})! entityID={}\n", module.getName(), uid, entityID));	\
 				break;																						\
 			}																								\
 																											\
 			PyObject* pyobj = NULL;																			\
-			if (iter->second->getDataType()->type() == DATA_TYPE_ENTITY_COMPONENT)							\
-			{																								\
-				pyobj = ((EntityComponentType*)iter->second->getDataType())->createCellDataFromStream(mstream);\
-			}																								\
-			else																							\
-			{																								\
-				pyobj = iter->second->createFromStream(mstream);											\
-			}																								\
+			if (iter->second->getDataType()->type() == DATA_TYPE_ENTITY_COMPONENT)						\
+			{																											\
+				pyobj = ((EntityComponentType*)iter->second->getDataType())->createCellDataFromStream(		\
+					mstream, requireComplete ? uid : 0, readValue);											\
+			}																									\
+			else																								\
+			{																											\
+				pyobj = readValue ? (*readValue)(*iter->second, *mstream, cellData) :				\
+					iter->second->createFromStream(mstream);													\
+			}																									\
 																											\
 			if(pyobj == NULL)																				\
 			{																								\
+				if (requireComplete)																		\
+					return nullptr;																			\
 				SCRIPT_ERROR_CHECK();																		\
 				pyobj = iter->second->parseDefaultStr("");													\
 				PyDict_SetItemString(cellData, iter->second->getName(), pyobj);								\
@@ -580,19 +654,20 @@ public:																										\
 			}																								\
 			else																							\
 			{																								\
-				PyDict_SetItemString(cellData, iter->second->getName(), pyobj);								\
+				const int result = PyDict_SetItemString(cellData, iter->second->getName(), pyobj);				\
 				Py_DECREF(pyobj);																			\
+				if (requireComplete && result != 0)															\
+					return nullptr;																			\
 			}																								\
+																											\
 		}																									\
 																											\
-		return cellData;																					\
+		return requireComplete && (count || (!readValue && mstream->length()) || PyErr_Occurred()) ?	\
+			nullptr : dict.release();																		\
 	}																										\
 																											\
 	void addCellDataToStreamByDetailLevel(int8 detailLevel, MemoryStream* mstream, bool useAliasID = false)	\
 	{																										\
-		EntityDef::context().currComponentType = CELLAPP_TYPE;												\
-		EntityDef::context().currEntityID = id();															\
-																											\
 		PyObject* cellData = PyObject_GetAttrString(this, "__dict__");										\
 																											\
 		ScriptDefModule::PROPERTYDESCRIPTION_MAP& propertyDescrs =											\
@@ -621,8 +696,12 @@ public:																										\
 																											\
 	void addClientDataToStream(MemoryStream* s, bool otherClient = false)									\
 	{																										\
-		EntityDef::context().currComponentType = CLIENT_TYPE;												\
-		EntityDef::context().currEntityID = id();															\
+		/* 初始客户端属性流可能包含整组件，必须固定为 Client 域并在完成后恢复共享上下文，避免影响同一 Tick 的后续序列化。 */ \
+		/* Initial client property streams may contain whole components, so pin them to the Client domain and restore shared context afterward. */ \
+		COMPONENT_TYPE previousComponentType = EntityDef::context().currComponentType;						\
+		ENTITY_ID previousEntityID = EntityDef::context().currEntityID;									\
+		EntityDef::context().currComponentType = CLIENT_TYPE;											\
+		EntityDef::context().currEntityID = id();													\
 																											\
 		PyObject* pydict = PyObject_GetAttrString(this, "__dict__");										\
 																											\
@@ -644,25 +723,38 @@ public:																										\
 			{																								\
 				if(pScriptModule()->usePropertyDescrAlias())												\
 				{																							\
-					(*s) << (uint8)0;																		\
-					(*s) << propertyDescription->aliasIDAsUint8();											\
+					(*s) << (uint8)0;																	\
+	    			(*s) << propertyDescription->aliasIDAsUint8();											\
 				}																							\
 				else																						\
 				{																							\
-					(*s) << (ENTITY_PROPERTY_UID)0;															\
-					(*s) << propertyDescription->getUType();												\
+					(*s) << (ENTITY_PROPERTY_UID)0;														\
+	    			(*s) << propertyDescription->getUType();												\
 				}																							\
 																											\
-				propertyDescription->getDataType()->addToStream(s, PyDict_GetItem(pydict, key));			\
+	    		propertyDescription->getDataType()->addToStream(s, PyDict_GetItem(pydict, key));			\
 			}																								\
 																											\
 			Py_DECREF(key);																					\
 		}																									\
 																											\
 		Py_XDECREF(pydict);																					\
+		EntityDef::context().currComponentType = previousComponentType;								\
+		EntityDef::context().currEntityID = previousEntityID;										\
 	}																										\
 																											\
-	void addPositionAndDirectionToStream(MemoryStream& s, bool useAliasID = false);							\
+	bool tryAddPositionAndDirectionToStream(MemoryStream& s, bool useAliasID, bool persistentFrame);			\
+	void addPositionAndDirectionToStream(MemoryStream& s, bool useAliasID = false, bool persistentFrame = false)\
+	{																										\
+		if (!tryAddPositionAndDirectionToStream(s, useAliasID, persistentFrame))								\
+		{																									\
+			/* Cell 已接管时 Base 不再暴露 cellData，非创建路径允许缺少该属性。 */							\
+			if (PyErr_ExceptionMatches(PyExc_AttributeError))												\
+				PyErr_Clear();																				\
+			else																							\
+				SCRIPT_ERROR_CHECK();																		\
+		}																									\
+	}																										\
 																											\
 	static PyObject* __py_reduce_ex__(PyObject* self, PyObject* protocol)									\
 	{																										\
@@ -749,6 +841,10 @@ public:																										\
 		return PyLong_FromLong(self->spaceID());															\
 	}																										\
 																											\
+	static PyObject* __py_pyGetComponent(PyObject* self, const script::Args& args)									\
+	{																										\
+		return EntityComponent::pyGetComponent(self, static_cast<CLASS*>(self)->pScriptModule(), args);		\
+	}																										\
 	INLINE ScriptDefModule* pScriptModule(void) const														\
 	{																										\
 		return pScriptModule_; 																				\
@@ -761,6 +857,7 @@ public:																										\
 																											\
 		if(pPropertyDescrs_)																				\
 		{																									\
+																											\
 			ScriptDefModule::PROPERTYDESCRIPTION_MAP::const_iterator iter = pPropertyDescrs_->find(ccattr);	\
 			if(iter != pPropertyDescrs_->end())																\
 			{																								\
@@ -797,11 +894,16 @@ public:																										\
 				PropertyDescription* propertyDescription = iter->second;									\
 				DataType* dataType = propertyDescription->getDataType();									\
 																											\
+				if (hasFlags(ENTITY_FLAGS_BOUNDARY_GHOST) && !initing() &&									\
+					!hasFlags(ENTITY_FLAGS_APPLYING_GHOST_PROPERTY))											\
+				{																							\
+					PyErr_SetString(PyExc_AttributeError, "Cannot write a def property on a boundary Ghost");	\
+					return -1;																				\
+				}																							\
 				if(!hasFlags(ENTITY_FLAGS_DESTROYING) && isDestroyed_)										\
 				{																							\
 					PyErr_Format(PyExc_AssertionError, "can't set %s.%s to %s. entity is destroyed!",		\
 													scriptName(), ccattr, value->ob_type->tp_name);			\
-					PyErr_PrintEx(0);																		\
 					return 0;																				\
 				}																							\
 																											\
@@ -814,14 +916,14 @@ public:																										\
 				}																							\
 				else																						\
 				{																							\
-					Py_ssize_t ob_refcnt = value->ob_refcnt;												\
+					const Py_ssize_t refsBefore = Py_REFCNT(value);											\
 					PyObject* pySetObj = propertyDescription->onSetValue(this, value);						\
 																											\
 					/* 如果def属性数据有改变， 那么可能需要广播 */												\
 					if(pySetObj != NULL)																	\
 					{																						\
 						onDefDataChanged(NULL, propertyDescription, pySetObj);								\
-						if(pySetObj == value && pySetObj->ob_refcnt - ob_refcnt > 1)						\
+						if(pySetObj == value && Py_REFCNT(pySetObj) - refsBefore > 1)						\
 							Py_DECREF(pySetObj);															\
 					}																						\
 																											\
@@ -830,185 +932,54 @@ public:																										\
 			}																								\
 		}																									\
 																											\
-		return ScriptObject::onScriptSetAttribute(attr, value);												\
+		return SET_UNDECLARED_ATTRIBUTE(attr, value);														\
 	}																										\
 																											\
 	PyObject * onScriptGetAttribute(PyObject* attr);														\
 																											\
-	DECLARE_PY_MOTHOD_ARG3(pyAddTimer, float, float, int32);												\
+	PyObject* pyAddTimer(float, float, int32);												\
+	ScriptID scheduleScriptTimer(float delay, float repeat, int32 userArg, TimerHandler* handler);			\
 																											\
-	static PyObject* __py_pyWriteToDB(PyObject* self, PyObject* args)										\
+	static PyObject* __py_pyWriteToDB(PyObject* self, const script::Args& args)										\
 	{																										\
-		Py_ssize_t currargsSize = PyTuple_Size(args);														\
-		CLASS* pobj = static_cast<CLASS*>(self);															\
-																											\
-		if((g_componentType == CELLAPP_TYPE && currargsSize > 2) ||											\
-			(g_componentType == BASEAPP_TYPE && currargsSize > 3))											\
-		{																									\
-			PyErr_Format(PyExc_AssertionError,																\
-							"%s::writeToDB: args max require %d args, gived %d!\n",							\
-				pobj->scriptName(), 1, currargsSize);														\
-																											\
-			PyErr_PrintEx(0);																				\
-			S_Return;																						\
-		}																									\
-																											\
-		int extra = 0;																						\
-		std::string strextra;																				\
-		PyObject* pycallback = NULL;																		\
-																											\
-		if(g_componentType == CELLAPP_TYPE)																	\
-		{																									\
-			PyObject* baseMB = PyObject_GetAttrString(self, "base");										\
-			if(baseMB == NULL || baseMB == Py_None)															\
-			{																								\
-				PyErr_Clear();																				\
-				PyErr_SetString(PyExc_AssertionError,														\
-				"This method can only be called on a real entity that has a base entity. ");				\
-				PyErr_PrintEx(0);																			\
-			}																								\
-		}																									\
-		else if(g_componentType == BASEAPP_TYPE)															\
-		{																									\
-			extra = -1;	/* shouldAutoLoad -1默认不改变设置 */												\
-		}																									\
-																											\
-		if(currargsSize == 1)																				\
-		{																									\
-			if(g_componentType == BASEAPP_TYPE)																\
-			{																								\
-				if(!PyArg_ParseTuple(args, "O", &pycallback))												\
-				{																							\
-					PyErr_Format(PyExc_AssertionError, "%s::writeToDB: args error!", pobj->scriptName());	\
-					PyErr_PrintEx(0);																		\
-					pycallback = NULL;																		\
-					S_Return;																				\
-				}																							\
-																											\
-				if(!PyCallable_Check(pycallback))															\
-				{																							\
-					if(pycallback != Py_None)																\
-					{																						\
-						PyErr_Format(PyExc_TypeError, "%s::writeToDB: args1 not is callback!", pobj->scriptName());\
-						PyErr_PrintEx(0);																	\
-						S_Return;																			\
-					}																						\
-					else																					\
-					{																						\
-						pycallback = NULL;																	\
-					}																						\
-				}																							\
-			}																								\
-			else																							\
-			{																								\
-				if(!PyArg_ParseTuple(args, "i", &extra))													\
-				{																							\
-					PyErr_Format(PyExc_AssertionError, "%s::writeToDB: args error!", pobj->scriptName());	\
-					PyErr_PrintEx(0);																		\
-					pycallback = NULL;																		\
-					S_Return;																				\
-				}																							\
-			}																								\
-		}																									\
-		else if(currargsSize == 2)																			\
-		{																									\
-			if(g_componentType == BASEAPP_TYPE)																\
-			{																								\
-				if(!PyArg_ParseTuple(args, "O|i", &pycallback, &extra))										\
-				{																							\
-					PyErr_Format(PyExc_AssertionError, "%s::writeToDB: args error!", pobj->scriptName());	\
-					PyErr_PrintEx(0);																		\
-					pycallback = NULL;																		\
-					S_Return;																				\
-				}																							\
-																											\
-				if(!PyCallable_Check(pycallback))															\
-				{																							\
-					if(pycallback != Py_None)																\
-					{																						\
-						PyErr_Format(PyExc_TypeError, "%s::writeToDB: args1 not is callback!", pobj->scriptName());	\
-						PyErr_PrintEx(0);																	\
-						S_Return;																			\
-					}																						\
-					else																					\
-					{																						\
-						pycallback = NULL;																	\
-					}																						\
-				}																							\
-			}																								\
-			else																							\
-			{																								\
-				PyObject* pystr_extra = NULL;																\
-				if(!PyArg_ParseTuple(args, "i|O", &extra, &pystr_extra))									\
-				{																							\
-					PyErr_Format(PyExc_AssertionError, "%s::writeToDB: args error!", pobj->scriptName());	\
-					PyErr_PrintEx(0);																		\
-					pycallback = NULL;																		\
-					S_Return;																				\
-				}																							\
-																											\
-				if(pystr_extra)																				\
-				{																							\
-					strextra = PyUnicode_AsUTF8AndSize(pystr_extra, NULL);									\
-				}																							\
-																											\
-				if(!g_kbeSrvConfig.dbInterface(strextra))													\
-				{																							\
-					PyErr_Format(PyExc_TypeError, "%s::writeToDB: args2, "									\
-													"incorrect dbInterfaceName(%s)!",						\
-													pobj->scriptName(), strextra.c_str());					\
-					PyErr_PrintEx(0);																		\
-					S_Return;																				\
-				}																							\
-			}																								\
-		}																									\
-		else if(currargsSize == 3)																			\
-		{																									\
-			if(g_componentType == BASEAPP_TYPE)																\
-			{																								\
-				PyObject* pystr_extra = NULL;																\
-				if(!PyArg_ParseTuple(args, "O|i|O", &pycallback, &extra, &pystr_extra))						\
-				{																							\
-					PyErr_Format(PyExc_AssertionError, "%s::writeToDB: args error!", pobj->scriptName());	\
-					PyErr_PrintEx(0);																		\
-					pycallback = NULL;																		\
-					S_Return;																				\
-				}																							\
-																											\
-				if(!PyCallable_Check(pycallback))															\
-				{																							\
-					if(pycallback != Py_None)																\
-					{																						\
-						PyErr_Format(PyExc_TypeError, "%s::writeToDB: args1 not is callback!", pobj->scriptName());	\
-						PyErr_PrintEx(0);																	\
-						S_Return;																			\
-					}																						\
-					else																					\
-					{																						\
-						pycallback = NULL;																	\
-					}																						\
-				}																							\
-																											\
-				if(pystr_extra)																				\
-				{																							\
-					strextra = PyUnicode_AsUTF8AndSize(pystr_extra, NULL);									\
-				}																							\
-																											\
-				if(!g_kbeSrvConfig.dbInterface(strextra))													\
-				{																							\
-					PyErr_Format(PyExc_TypeError, "%s::writeToDB: args3, "									\
-										"incorrect dbInterfaceName(%s)!",									\
-											pobj->scriptName(), strextra.c_str());							\
-					PyErr_PrintEx(0);																		\
-					S_Return;																				\
-				}																							\
-			}																								\
-			else																							\
-			{																								\
-				KBE_ASSERT(false);																			\
-			}																								\
-		}																									\
-																											\
+		CLASS* pobj = static_cast<CLASS*>(self);                                      \
+		PyObject* pycallback = nullptr;                                               \
+		const char* dbName = nullptr;                                                 \
+		/* 保留旧的存档语义：Base 默认不变，Cell 默认传 0。 */                                          \
+		int extra = g_componentType == BASEAPP_TYPE ? -1 : 0;                         \
+		if (g_componentType == BASEAPP_TYPE)                                          \
+		{                                                                             \
+			if (!args.parse(script::sig::writeBase, &pycallback, &extra, &dbName))       \
+				return nullptr;                                                             \
+			if (pycallback == Py_None)                                                   \
+				pycallback = nullptr;                                                       \
+			if (pycallback && !PyCallable_Check(pycallback))                             \
+			{                                                                            \
+				PyErr_SetString(PyExc_TypeError, "writeToDB callback must be callable or None");\
+				return nullptr;                                                             \
+			}                                                                            \
+		}                                                                             \
+		else                                                                          \
+		{                                                                             \
+			if (!args.parse(script::sig::writeCell, &extra, &dbName))                    \
+				return nullptr;                                                             \
+			PyObject* baseMB = PyObject_GetAttrString(self, "base");                     \
+			if (!baseMB)                                                                 \
+				return nullptr;                                                             \
+			const bool hasBase = baseMB != Py_None;                                      \
+			Py_DECREF(baseMB);                                                           \
+			if (!hasBase)                                                                \
+			{                                                                            \
+				PyErr_SetString(PyExc_AssertionError, "writeToDB requires a base entity");  \
+				return nullptr;                                                             \
+			}                                                                            \
+		}                                                                             \
+		std::string strextra = dbName ? dbName : "";                                  \
+		if (dbName && !g_kbeSrvConfig.dbInterface(strextra))                          \
+		{                                                                             \
+			PyErr_Format(PyExc_TypeError, "writeToDB: unknown dbInterfaceName '%s'", dbName);\
+			return nullptr;                                                              \
+		}                                                                             \
 		pobj->writeToDB(pycallback, (void*)&extra, (void*)strextra.c_str());								\
 		S_Return;																							\
 	}																										\
@@ -1024,12 +995,15 @@ public:																										\
 		{																									\
 			isDestroyed_ = true;																			\
 			addFlags(ENTITY_FLAGS_DESTROYING);																\
-			EntityComponent::onEntityDestroy(this, pScriptModule_, callScript, true);						\
+			callScript = callScript && !hasFlags(ENTITY_FLAGS_BOUNDARY_GHOST);								\
+			/* 销毁实体时，先调用组件的 onDetached 和 onDestroy；实体的 onDestroy 执行完后，再释放组件对实体的引用。 */ \
+			EntityComponent::onEntityDestroy(this, pScriptModule_, callScript, true); \
 			onDestroy(callScript);																			\
 			scriptTimers_.cancelAll();																		\
 			removeFlags(ENTITY_FLAGS_DESTROYING);															\
-			EntityComponent::onEntityDestroy(this, pScriptModule_, callScript, false);						\
-			events_.clear();																				\
+			/* 实体回调结束后组件释放 owner 强引用，打破 Entity 与 EntityComponent 的 Python 引用环。 */ \
+			/* After entity callbacks finish, components release strong owner references to break the Python reference cycle. */ \
+			EntityComponent::onEntityDestroy(this, pScriptModule_, callScript, false); \
 			Py_DECREF(this);																				\
 		}																									\
 	}																										\
@@ -1040,330 +1014,23 @@ public:																										\
 	DECLARE_PY_GET_MOTHOD(pyGetIsDestroyed);																\
 																											\
 	void destroyEntity();																					\
-	static PyObject* __py_pyDestroyEntity(PyObject* self, PyObject* args, PyObject * kwargs);				\
+	static PyObject* __py_pyDestroyEntity(PyObject* self, const script::Args& args);				\
 																											\
 	DECLARE_PY_GET_MOTHOD(pyGetClassName);																	\
 																											\
 	void initProperty(bool isReload = false);																\
-																											\
+																													\
 	static PyObject* __py_pyGetDatachangeEventPtr(PyObject* self, PyObject* args)							\
-	{																										\
+	{																											\
+		(void)args;																								\
 		CLASS* pobj = static_cast<CLASS*>(self);															\
-		static EntityComponent::OnDataChangedEvent dataChangedEvent;										\
-			dataChangedEvent = std::bind(&CLASS::onDefDataChanged, pobj,								\
-			std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);			\
-		return PyLong_FromVoidPtr((void*)&dataChangedEvent);												\
-	}																										\
-																											\
-	ENTITY_EVENTS& events() { return events_; }																\
-																											\
-	bool registerEvent(const std::string& evnName, PyObject* pyCallback)									\
-	{																										\
-		ENTITY_DESTROYED_CHECK(return false, "registerEvent", this);										\
-																											\
-		if (!PyCallable_Check(pyCallback))																	\
-		{																									\
-			PyErr_Format(PyExc_TypeError, "%s::registerEvent: '%.200s' object is not callable! eventName=%s, entityID=%d",\
-				scriptName(), (pyCallback ? pyCallback->ob_type->tp_name : "NULL"), evnName.c_str(), id());		\
-			PyErr_PrintEx(0);																				\
-			return false;																					\
-		}																									\
-																											\
-		std::vector<PyObjectPtr>& evnVecs = events_[evnName];												\
-		std::vector<PyObjectPtr>::iterator iter = evnVecs.begin();											\
-		for(; iter != evnVecs.end(); ++iter)																\
-		{																									\
-			if((*iter).get() == pyCallback)																	\
-			{																								\
-				PyErr_Format(PyExc_TypeError, "%s::registerEvent: This callable('%.200s') has been registered! eventName=%s, entityID=%d",\
-					scriptName(), (pyCallback ? pyCallback->ob_type->tp_name : "NULL"), evnName.c_str(), id());	\
-				PyErr_PrintEx(0);																			\
-				return false;																				\
-			}																								\
-		}																									\
-																											\
-		events_[evnName].push_back(pyCallback);																\
-        return true;                                                                                        \
-	}																										\
-																											\
-	void fireEvent(const std::string& evnName, PyObject* pyArgs = NULL)										\
-	{																										\
-		ENTITY_DESTROYED_CHECK(return, "fireEvent", this);													\
-																											\
-		std::vector<PyObjectPtr>& evnVecs = events_[evnName];												\
-		std::vector<PyObjectPtr>::iterator iter = evnVecs.begin();											\
-		for(; iter != evnVecs.end(); ++iter)																\
-		{																									\
-			PyObject* pyResult = NULL;																		\
-			if (pyArgs == NULL)																				\
-			{																								\
-				pyResult = PyObject_CallObject((*iter).get(), NULL);										\
-			}																								\
-			else																							\
-			{																								\
-				pyResult = PyObject_CallObject((*iter).get(), pyArgs);										\
-			}																								\
-																											\
-			if(pyResult == NULL)																			\
-			{																								\
-				SCRIPT_ERROR_CHECK();																		\
-			}																								\
-			else																							\
-			{																								\
-				Py_DECREF(pyResult);																		\
-			}																								\
-		}																									\
-	}																										\
-																											\
-	bool deregisterEvent(const std::string& evnName, PyObject* pyCallback)									\
-	{																										\
-		std::vector<PyObjectPtr>& evnVecs = events_[evnName];												\
-		std::vector<PyObjectPtr>::iterator iter = evnVecs.begin();											\
-		for(; iter != evnVecs.end(); ++iter)																\
-		{																									\
-			if((*iter).get() == pyCallback)																	\
-			{																								\
-				evnVecs.erase(iter);																		\
-				return true;																				\
-			}																								\
-		}																									\
-																											\
-		return false;																						\
-	}																										\
-																											\
-    static PyObject* __py_pyRegisterEvent(PyObject* self, PyObject* args)									\
-	{																										\
-		Py_ssize_t currargsSize = PyTuple_Size(args);														\
-		CLASS* pobj = static_cast<CLASS*>(self);															\
-																											\
-		if(currargsSize != 2)																				\
-		{																									\
-			PyErr_Format(PyExc_AssertionError,																\
-							"%s::registerEvent: args require %d args, gived %d!\n",							\
-							pobj->scriptName(), 1, currargsSize);											\
-																											\
-			PyErr_PrintEx(0);																				\
-			Py_RETURN_FALSE;																				\
-		}																									\
-																											\
-		const char* eventName = NULL;																		\
-		PyObject* pycallback = NULL;																		\
-		if(!PyArg_ParseTuple(args, "sO", &eventName, &pycallback))											\
-		{																									\
-			PyErr_Format(PyExc_AssertionError, "%s::registerEvent:: args error!", pobj->scriptName());		\
-			PyErr_PrintEx(0);																				\
-			pycallback = NULL;																				\
-			Py_RETURN_FALSE;																				\
-		}																									\
-																											\
-		if(!eventName)																						\
-		{																									\
-			PyErr_Format(PyExc_AssertionError, "%s::registerEvent:: eventName error!", pobj->scriptName());	\
-			PyErr_PrintEx(0);																				\
-			pycallback = NULL;																				\
-			Py_RETURN_FALSE;																				\
-		}																									\
-																											\
-		return PyBool_FromLong(pobj->registerEvent(eventName, pycallback));									\
-	}																										\
-																											\
-    static PyObject* __py_pyDeregisterEvent(PyObject* self, PyObject* args)									\
-	{																										\
-		Py_ssize_t currargsSize = PyTuple_Size(args);														\
-		CLASS* pobj = static_cast<CLASS*>(self);															\
-																											\
-		if(currargsSize != 2)																				\
-		{																									\
-			PyErr_Format(PyExc_AssertionError,																\
-							"%s::deregisterEvent: args require %d args, gived %d!\n",						\
-							pobj->scriptName(), 1, currargsSize);											\
-																											\
-			PyErr_PrintEx(0);																				\
-			Py_RETURN_FALSE;																				\
-		}																									\
-																											\
-		const char* eventName = NULL;																		\
-		PyObject* pycallback = NULL;																		\
-		if(!PyArg_ParseTuple(args, "sO", &eventName, &pycallback))											\
-		{																									\
-			PyErr_Format(PyExc_AssertionError, "%s::deregisterEvent:: args error!", pobj->scriptName());	\
-			PyErr_PrintEx(0);																				\
-			pycallback = NULL;																				\
-			Py_RETURN_FALSE;																				\
-		}																									\
-																											\
-		if(!eventName)																						\
-		{																									\
-			PyErr_Format(PyExc_AssertionError, "%s::deregisterEvent:: eventName error!", pobj->scriptName());\
-			PyErr_PrintEx(0);																				\
-			pycallback = NULL;																				\
-			Py_RETURN_FALSE;																				\
-		}																									\
-																											\
-		return PyBool_FromLong(pobj->deregisterEvent(eventName, pycallback));								\
-	}																										\
-																											\
-    static PyObject* __py_pyFireEvent(PyObject* self, PyObject* args)										\
-	{																										\
-		Py_ssize_t currargsSize = PyTuple_Size(args);														\
-		CLASS* pobj = static_cast<CLASS*>(self);															\
-																											\
-		if(currargsSize == 0)																				\
-		{																									\
-			PyErr_Format(PyExc_AssertionError,																\
-							"%s::fireEvent: args require %d args, gived %d!\n",								\
-							pobj->scriptName(), 1, currargsSize);											\
-																											\
-			PyErr_PrintEx(0);																				\
-			Py_RETURN_FALSE;																				\
-		}																									\
-																											\
-		char* eventName = NULL;																				\
-		if(currargsSize == 1)																				\
-		{																									\
-			if(!PyArg_ParseTuple(args, "s", &eventName))													\
-			{																								\
-				PyErr_Format(PyExc_AssertionError, "%s::fireEvent:: args error! entityID=%d", pobj->scriptName(), pobj->id());		\
-				PyErr_PrintEx(0);																			\
-				Py_RETURN_FALSE;																			\
-			}																								\
-																											\
-			if(!eventName)																					\
-			{																								\
-				PyErr_Format(PyExc_AssertionError, "%s::fireEvent:: eventName error!", pobj->scriptName());	\
-				PyErr_PrintEx(0);																			\
-				Py_RETURN_FALSE;																			\
-			}																								\
-																											\
-			pobj->fireEvent(eventName);																		\
-		}																									\
-		else if(currargsSize == 2)																			\
-		{																									\
-			PyObject* pyobj = NULL;																			\
-			if (!PyArg_ParseTuple(args, "sO", &eventName, &pyobj))											\
-			{																								\
-				PyErr_Format(PyExc_AssertionError, "%s::fireEvent:: args error! entityID=%d", pobj->scriptName(), pobj->id());		\
-				PyErr_PrintEx(0);																			\
-				Py_RETURN_FALSE;																			\
-			}																								\
-																											\
-			if(!eventName)																					\
-			{																								\
-				PyErr_Format(PyExc_AssertionError, "%s::fireEvent:: eventName error!", pobj->scriptName());	\
-				PyErr_PrintEx(0);																			\
-				Py_RETURN_FALSE;																			\
-			}																								\
-																											\
-			PyObject* pyargs = PyTuple_New(1);																\
-			Py_INCREF(pyobj);																				\
-			PyTuple_SET_ITEM(pyargs, 0, pyobj);																\
-			pobj->fireEvent(eventName, pyargs);																\
-			Py_DECREF(pyargs);																				\
-		}																									\
-		else																								\
-		{																									\
-			PyObject* pyEvnName = PyTuple_GET_ITEM(args, 0);												\
-																											\
-			if(!PyUnicode_Check(pyEvnName))																	\
-			{																								\
-				PyErr_Format(PyExc_AssertionError, "%s::fireEvent:: eventName error!", pobj->scriptName());	\
-				PyErr_PrintEx(0);																			\
-				Py_RETURN_FALSE;																			\
-			}																								\
-																											\
-			eventName = const_cast<char*>(PyUnicode_AsUTF8AndSize(pyEvnName, NULL));						\
-																											\
-			PyObject* pyargs = PyTuple_GetSlice(args, 1, currargsSize);										\
-			pobj->fireEvent(eventName, pyargs);																\
-			Py_DECREF(pyargs);																				\
-		}																									\
-																											\
-		Py_RETURN_TRUE;																						\
-	}																										\
-																											\
-	PyObject* pyGetComponent(const std::string& componentName, bool all)									\
-	{																										\
-		std::vector<EntityComponent*> founds =																\
-			EntityComponent::getComponents(componentName, this, pScriptModule_);							\
-																											\
-		if (!all)																							\
-		{																									\
-			if(founds.size() > 0)																			\
-				return founds[0];																			\
-																											\
-			Py_RETURN_NONE;																					\
-		}																									\
-		else																								\
-		{																									\
-			PyObject* pyObj = PyTuple_New(static_cast<Py_ssize_t>(founds.size()));							\
-																											\
-			for (Py_ssize_t i = 0; i < static_cast<Py_ssize_t>(founds.size()); ++i)							\
-			{																								\
-				PyTuple_SetItem(pyObj, i, founds[static_cast<size_t>(i)]);									\
-			}																								\
-																											\
-			return pyObj;																					\
-		}																									\
-																											\
-        return NULL;																						\
-	}																										\
-																											\
-    static PyObject* __py_pyGetComponent(PyObject* self, PyObject* args)									\
-	{																										\
-		Py_ssize_t currargsSize = PyTuple_Size(args);														\
-		CLASS* pobj = static_cast<CLASS*>(self);															\
-																											\
-		if(currargsSize == 0 || currargsSize > 2)															\
-		{																									\
-			PyErr_Format(PyExc_AssertionError,																\
-							"%s::getComponent: args require 1-2 args, gived %d!\n",							\
-							pobj->scriptName(), currargsSize);												\
-																											\
-			PyErr_PrintEx(0);																				\
-			Py_RETURN_NONE;																					\
-		}																									\
-																											\
-		char* componentName = NULL;																			\
-		if(currargsSize == 1)																				\
-		{																									\
-			if(!PyArg_ParseTuple(args, "s", &componentName))												\
-			{																								\
-				PyErr_Format(PyExc_AssertionError, "%s::getComponent:: args error!", pobj->scriptName());	\
-				PyErr_PrintEx(0);																			\
-				Py_RETURN_NONE;																				\
-			}																								\
-																											\
-			if(!componentName)																				\
-			{																								\
-				PyErr_Format(PyExc_AssertionError, "%s::getComponent:: componentName error!", pobj->scriptName());\
-				PyErr_PrintEx(0);																			\
-				Py_RETURN_NONE;																				\
-			}																								\
-																											\
-			return pobj->pyGetComponent(componentName, false);												\
-		}																									\
-		else if(currargsSize == 2)																			\
-		{																									\
-			PyObject* pyobj = NULL;																			\
-			if (!PyArg_ParseTuple(args, "sO", &componentName, &pyobj))										\
-			{																								\
-				PyErr_Format(PyExc_AssertionError, "%s::getComponent:: args error!", pobj->scriptName());	\
-				PyErr_PrintEx(0);																			\
-				Py_RETURN_NONE;																				\
-			}																								\
-																											\
-			if(!componentName)																				\
-			{																								\
-				PyErr_Format(PyExc_AssertionError, "%s::getComponent:: componentName error!", pobj->scriptName());\
-				PyErr_PrintEx(0);																			\
-				Py_RETURN_NONE;																				\
-			}																								\
-																											\
-			return pobj->pyGetComponent(componentName, (pyobj == Py_True));									\
-		}																									\
-																											\
-		Py_RETURN_NONE;																						\
-	}																										\
+		/* 静态槽位为内部 ABI 提供稳定地址；组件会立即复制回调，不持有槽位或改变实体生命周期。 */ \
+		/* The static slot gives the internal ABI a stable address; components copy the callback immediately without retaining it. */ \
+		static EntityComponent::OnDataChangedEvent dataChangedEvent;									\
+		dataChangedEvent = std::bind(&CLASS::onDefDataChanged, pobj,									\
+			std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);					\
+		return PyLong_FromVoidPtr(static_cast<void*>(&dataChangedEvent));								\
+	}																											\
 
 
 #define ENTITY_CPP_IMPL(APP, CLASS)																			\
@@ -1379,7 +1046,7 @@ public:																										\
 		{																									\
 			ScriptTimers* scriptTimers = &pEntity_->scriptTimers();											\
 			int id = ScriptTimersUtil::getIDForHandle( scriptTimers, handle );								\
-			pEntity_->onTimer(id, static_cast<int>(intptr(pUser)));											\
+			pEntity_->onTimer(id, static_cast<int>(intptr(pUser)));												\
 		}																									\
 																											\
 		virtual void onRelease( TimerHandle handle, void * /*pUser*/ )										\
@@ -1394,16 +1061,23 @@ public:																										\
 																											\
 	PyObject* CLASS::pyAddTimer(float interval, float repeat, int32 userArg)								\
 	{																										\
+		if (isDestroyed())																					\
+		{																									\
+			PyErr_SetString(PyExc_RuntimeError, "Cannot add a timer to a destroyed entity");					\
+			return nullptr;																					\
+		}																									\
+		if (hasFlags(ENTITY_FLAGS_BOUNDARY_GHOST))															\
+		{																									\
+			PyErr_SetString(PyExc_RuntimeError, "Cannot add a timer to a boundary Ghost");					\
+			return NULL;																					\
+		}																									\
 		EntityScriptTimerHandler* pHandler = new EntityScriptTimerHandler(this);							\
-		ScriptTimers * pTimers = &scriptTimers_;															\
-		int id = ScriptTimersUtil::addTimer(&pTimers,														\
-				interval, repeat,																			\
-				userArg, pHandler);																			\
+		int id = scheduleScriptTimer(interval, repeat, userArg, pHandler);									\
 																											\
 		if (id == 0)																						\
 		{																									\
-			PyErr_SetString(PyExc_ValueError, "Unable to add timer");										\
-			PyErr_PrintEx(0);																				\
+			if (!PyErr_Occurred())																			\
+				PyErr_SetString(PyExc_ValueError, "Unable to add timer");									\
 			delete pHandler;																				\
 																											\
 			return NULL;																					\
@@ -1412,47 +1086,16 @@ public:																										\
 		return PyLong_FromLong(id);																			\
 	}																										\
 																											\
-	static PyObject* __py_pyDelTimer(PyObject* self, PyObject* args)										\
+	static PyObject* __py_pyDelTimer(PyObject* self, const script::Args& args)										\
 	{																										\
-		Py_ssize_t currargsSize = PyTuple_Size(args);														\
-		CLASS* pobj = static_cast<CLASS*>(self);															\
-																											\
-		if (currargsSize != 1)																				\
-		{																									\
-			PyErr_Format(PyExc_AssertionError,																\
-				"%s::delTimer: args require 1 args(id|int or \"All\"|str), gived %d!\n",					\
-				pobj->scriptName(), currargsSize);															\
-																											\
-			PyErr_PrintEx(0);																				\
-			return PyLong_FromLong(-1);																		\
-		}																									\
-																											\
-		ScriptID timerID = 0;																				\
-		PyObject* pyargobj = NULL;																			\
-																											\
-		if (!PyArg_ParseTuple(args, "O", &pyargobj))														\
-		{																									\
-			PyErr_Format(PyExc_TypeError,																	\
-				"%s::delTimer: args(id|int or \"All\"|str) error!",											\
-				pobj->scriptName());																		\
-																											\
-			PyErr_PrintEx(0);																				\
-			return PyLong_FromLong(-1);																		\
-		}																									\
-																											\
-		if (pyargobj == NULL)																				\
-		{																									\
-			PyErr_Format(PyExc_TypeError,																	\
-				"%s::delTimer: args(id|int or \"All\"|str) error!",											\
-				pobj->scriptName());																		\
-																											\
-			PyErr_PrintEx(0);																				\
-			return PyLong_FromLong(-1);																		\
-		}																									\
-																											\
+		CLASS* pobj = static_cast<CLASS*>(self);                                      \
+		ScriptID timerID = 0;                                                         \
+		PyObject* pyargobj;                                                           \
+		if (!args.parse(script::sig::delTimer, &pyargobj))                            \
+			return nullptr;                                                              \
 		if (PyUnicode_Check(pyargobj))																		\
 		{																									\
-			if (strcmp(PyUnicode_AsUTF8AndSize(pyargobj, NULL), "All") == 0)								\
+			if (PyUnicode_CompareWithASCIIString(pyargobj, "All") == 0)								\
 			{																								\
 				pobj->scriptTimers().cancelAll();															\
 			}																								\
@@ -1462,8 +1105,7 @@ public:																										\
 					"%s::delTimer: args not is \"All\"!",													\
 					pobj->scriptName());																	\
 																											\
-				PyErr_PrintEx(0);																			\
-				return PyLong_FromLong(-1);																	\
+				return nullptr;																	\
 			}																								\
 																											\
 			return PyLong_FromLong(0);																		\
@@ -1476,11 +1118,12 @@ public:																										\
 					"%s::delTimer: args(id|int) error!",													\
 					pobj->scriptName());																	\
 																											\
-				PyErr_PrintEx(0);																			\
-				return PyLong_FromLong(-1);																	\
+				return nullptr;																	\
 			}																								\
 																											\
-			timerID = PyLong_AsLong(pyargobj);																\
+			timerID = PyLong_AsInt(pyargobj);                                                        \
+			if (PyErr_Occurred())                                                                    \
+				return nullptr;																\
 		}																									\
 																											\
 		if(!ScriptTimersUtil::delTimer(&pobj->scriptTimers(), timerID))										\
@@ -1506,7 +1149,7 @@ public:																										\
 		return PyUnicode_FromString(scriptName());															\
 	}																										\
 																											\
-	void CLASS::addPositionAndDirectionToStream(MemoryStream& s, bool useAliasID)							\
+	bool CLASS::tryAddPositionAndDirectionToStream(MemoryStream& s, bool useAliasID, bool persistentFrame)	\
 	{																										\
 		ENTITY_PROPERTY_UID posuid = ENTITY_BASE_PROPERTY_UTYPE_POSITION_XYZ;								\
 		ENTITY_PROPERTY_UID diruid = ENTITY_BASE_PROPERTY_UTYPE_DIRECTION_ROLL_PITCH_YAW;					\
@@ -1535,55 +1178,59 @@ public:																										\
 		{																									\
 			PyObject* cellDataDict = PyObject_GetAttrString(this, "cellData");								\
 			if(cellDataDict == NULL)																		\
+				return false;																				\
+			if (!PyDict_Check(cellDataDict))																\
 			{																								\
-				PyErr_Clear();																				\
-				return;																						\
+				Py_DECREF(cellDataDict);																	\
+				PyErr_SetString(PyExc_TypeError, "cellData must be a dict");								\
+				return false;																				\
 			}																								\
-			else																							\
-			{																								\
-				pyPos = PyDict_GetItemString(cellDataDict, "position");										\
-				pyDir = PyDict_GetItemString(cellDataDict, "direction");									\
-			}																								\
-																											\
-			Py_XDECREF(cellDataDict);																		\
-			if(pyPos == NULL && pyDir == NULL)																\
-			{																								\
-				PyErr_Clear();																				\
-				return;																						\
-			}																								\
+			pyPos = Py_XNewRef(PyDict_GetItemString(cellDataDict, "position"));								\
+			pyDir = Py_XNewRef(PyDict_GetItemString(cellDataDict, "direction"));							\
+			Py_DECREF(cellDataDict);																		\
 		}																									\
 		else																								\
 		{																									\
 			pyPos = PyObject_GetAttrString(this, "position");												\
-			pyDir = PyObject_GetAttrString(this, "direction");												\
+			if (pyPos)																						\
+				pyDir = PyObject_GetAttrString(this, "direction");											\
 		}																									\
 																											\
 																											\
 		Vector3 pos, dir;																					\
-		script::ScriptVector3::convertPyObjectToVector3(pos, pyPos);										\
-		script::ScriptVector3::convertPyObjectToVector3(dir, pyDir);										\
+		const bool valid = pyPos && pyDir && script::ScriptVector3::convertPyObjectToVector3(pos, pyPos) &&	\
+			script::ScriptVector3::convertPyObjectToVector3(dir, pyDir);									\
+		Py_XDECREF(pyPos);																					\
+		Py_XDECREF(pyDir);																					\
+		if (!valid)																							\
+		{																									\
+			if (!PyErr_Occurred())																			\
+				PyErr_SetString(PyExc_KeyError, "cellData requires position and direction");					\
+			return false;																					\
+		}																									\
 																											\
 		if(pScriptModule()->usePropertyDescrAlias() && useAliasID)											\
 		{																									\
 			ADD_POS_DIR_TO_STREAM_ALIASID(s, pos, dir)														\
 		}																									\
+		else if(persistentFrame)																				\
+		{																									\
+			ADD_POS_DIR_TO_PERSISTENT_STREAM(s, pos, dir)												\
+		}																									\
 		else																								\
 		{																									\
 			ADD_POS_DIR_TO_STREAM(s, pos, dir)																\
 		}																									\
-																											\
-		if(g_componentType != BASEAPP_TYPE)																	\
-		{																									\
-			Py_XDECREF(pyPos);																				\
-			Py_XDECREF(pyDir);																				\
-		}																									\
+		return true;																						\
 	}																										\
 																											\
 	void CLASS::initProperty(bool isReload)																	\
 	{																										\
+		/* 组件默认值会根据当前运行侧选择子属性集合，同时需要实体 ID 建立所有权。 */							\
+		/* Component defaults select child properties by the active runtime side and need the entity ID for ownership. */		\
 		EntityDef::context().currComponentType = g_componentType;											\
-		EntityDef::context().currEntityID = id();															\
-																											\
+		EntityDef::context().currEntityID = id();														\
+																									\
 		ScriptDefModule::PROPERTYDESCRIPTION_MAP* oldpropers = NULL;										\
 		if(isReload)																						\
 		{																									\
@@ -1591,11 +1238,9 @@ public:																										\
 										EntityDef::findOldScriptModule(pScriptModule_->getName());			\
 			if(!pOldScriptDefModule)																		\
 			{																								\
-				/* fullReload 需要旧模块描述用于属性差异比对；如果旧描述缺失，							\
-				   为了保留在线数据，跳过本次属性 reload，不再 assert 终止进程。 */						\
-				WARNING_MSG(fmt::format("{}::initProperty: not found old_module, skip property reload.\n",	\
+				ERROR_MSG(fmt::format("{}::initProperty: not found old_module!\n",							\
 					pScriptModule_->getName()));															\
-				return;																						\
+				KBE_ASSERT(false && "Entity::initProperty: not found old_module");							\
 			}																								\
 																											\
 			oldpropers =																					\
@@ -1624,59 +1269,37 @@ public:																										\
 			if(dataType)																					\
 			{																								\
 				PyObject* defObj = propertyDescription->newDefaultVal();									\
-																											\
-				if(dataType->type() == DATA_TYPE_ENTITY_COMPONENT)											\
-					((EntityComponent*)defObj)->updateOwner(id(), this);									\
-																											\
+				if(defObj == NULL)																	\
+				{																			\
+					ERROR_MSG(fmt::format(#CLASS"::initProperty: failed to create default value for {}.\n",	\
+						propertyDescription->getName()));										\
+					SCRIPT_ERROR_CHECK();													\
+					continue;																\
+				}																			\
+				/* 赋值会先校验组件并可能读取 owner；后续字典合并还依赖父属性区分同类型的多个组件实例。 */				\
+				/* Assignment validates the component and may read owner; later dictionary merges also need the parent property to distinguish same-type instances. */\
+				if(dataType->type() == DATA_TYPE_ENTITY_COMPONENT)										\
+				{																					\
+					EntityComponent* pEntityComponent = (EntityComponent*)defObj;						\
+					pEntityComponent->pPropertyDescription(propertyDescription);							\
+					pEntityComponent->updateOwner(id(), this);										\
+				}																					\
+																							\
 				PyObject_SetAttrString(static_cast<PyObject*>(this),										\
 							propertyDescription->getName(), defObj);										\
 				Py_DECREF(defObj);																			\
 																											\
-				/* DEBUG_MSG(fmt::format(#CLASS"::"#CLASS": added [{}] property ref={}.\n",					\
+				/* DEBUG_MSG(fmt::format(#CLASS"::"#CLASS": added [{}] property ref={}.\n",
 								propertyDescription->getName(), defObj->ob_refcnt));*/						\
 			}																								\
 			else																							\
 			{																								\
-				ERROR_MSG(fmt::format("{}::initProperty: {} dataType is NULL！ entityID={}\n",				\
-					scriptName(), propertyDescription->getName(), id()));									\
+				ERROR_MSG(fmt::format(#CLASS"::initProperty: {} dataType is NULL.\n",						\
+					propertyDescription->getName()));														\
 			}																								\
 		}																									\
 																											\
-		/* 由于组件初始化时会自动initProperty，所以只有重加载时需要显示的去调用组件的initProperty */				\
-		if(isReload)																						\
-		{																									\
-			const ScriptDefModule::COMPONENTDESCRIPTION_MAP* pComponentDescrs =								\
-				&pScriptModule_->getComponentDescrs();														\
-																											\
-			ScriptDefModule::COMPONENTDESCRIPTION_MAP::const_iterator iter1 = pComponentDescrs->begin();	\
-			for (; iter1 != pComponentDescrs->end(); ++iter1)												\
-			{																								\
-				PyObject* pComponentProperty = PyObject_GetAttrString(this, iter1->first.c_str());			\
-				if(pComponentProperty)																		\
-				{																							\
-					if(PyObject_TypeCheck(pComponentProperty, EntityComponent::getScriptType()))			\
-					{																						\
-						EntityComponent* pEntityComponent = static_cast<EntityComponent*>(pComponentProperty);\
-						pEntityComponent->initProperty();													\
-					}																						\
-					else																					\
-					{																						\
-						PyErr_Format(PyExc_AssertionError, "%s.%s is not property of EntityComponent!",		\
-							scriptName(), iter1->first.c_str());											\
-						PyErr_PrintEx(0);																	\
-					}																						\
-																											\
-					Py_DECREF(pComponentProperty);															\
-				}																							\
-				else																						\
-				{																							\
-					PyErr_Clear();																			\
-				}																							\
-			}																								\
-		}																									\
 	}																										\
-																											\
-
 
 
 #define ENTITY_CONSTRUCTION(CLASS)																			\
@@ -1687,7 +1310,6 @@ public:																										\
 	scriptTimers_(),																						\
 	pyCallbackMgr_(),																						\
 	isDestroyed_(false),																					\
-	isSpace_(false),																						\
 	flags_(ENTITY_FLAGS_INITING)																			\
 
 

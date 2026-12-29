@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #ifndef KBENGINE_DEF_METHOD_H
@@ -64,7 +82,16 @@ public:
 	/** 
 		检查一个call是否合法 
 	*/
-	bool checkArgs(PyObject* args);		
+	// 同一进程内的直调也必须遵守 DEF 的位置参数契约，不能因路由变化改变调用结果。
+	static bool checkRpcKeywords(PyObject* keywords)
+	{
+		if (!keywords || PyDict_GET_SIZE(keywords) == 0)
+			return true;
+		PyErr_SetString(PyExc_TypeError, "Entity RPC accepts positional arguments only");
+		return false;
+	}
+
+	bool checkArgs(PyObject* args);
 	
 	/** 
 		将每个参数打包添加到流， 
@@ -77,10 +104,13 @@ public:
 	*/
 	PyObject* createFromStream(MemoryStream* mstream);
 	
-	/** 
-		呼叫一个方法 
-	*/
-	PyObject* call(PyObject* func, PyObject* args);	
+	// 成功时将返回值的新引用交给调用者，异步调度只借用该引用。
+	[[nodiscard]] PyObject* call(PyObject* func, PyObject* args);
+
+	// 单向 RPC 无需把结果传回网络层，调度完成后即可释放调用方的引用。
+	void callAndDiscard(PyObject* func, PyObject* args);
+
+	INLINE void currCallerID(ENTITY_ID eid);
 
 	INLINE COMPONENT_ID domain() const;
 
@@ -107,6 +137,8 @@ protected:
 	std::vector<DataType*>					argTypes_;									// 这个属性的参数类别列表
 
 	EXPOSED_TYPE							exposedType_;								// 是否是一个暴露方法
+
+	ENTITY_ID								currCallerID_;								// 当前调用这个方法的调用者ID, 提供暴露方法调用时给脚本判断调用源防止作弊
 
 	int16									aliasID_;									// 别名id， 当暴露的方法或者广播的属性总个数小于255时， 我们不使用utype而使用1字节的aliasID来传输
 };

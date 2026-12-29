@@ -1,150 +1,151 @@
 #!/bin/sh
-set -e
+set -eu
 
+CONFIGURATION="${1:-Release}"
+ROOT_DIR="$(CDPATH= cd "$(dirname "$0")/.." && pwd)"
+SOURCE_DIR="$ROOT_DIR/kbe/src"
+VCPKG_ROOT="$ROOT_DIR/kbe/vcpkg"
+export VCPKG_ROOT
 
-# =========================================
-# Build type
-# =========================================
-KBE_CONFIG=${1:-Release}
-echo "[INFO] Using build type: $KBE_CONFIG"
-
-# =========================================
-# Basic tools and dependencies (macOS)
-# =========================================
-if ! command -v git >/dev/null 2>&1; then
-    echo "[ERROR] Git is not installed."
-    echo "[INFO] Please install Git first, then rerun this script."
-    echo "[INFO] Official site: https://git-scm.com/download/mac"
-    echo "[INFO] Tutorial: https://docs.github.com/en/get-started/git-basics/set-up-git"
+error() {
+    echo "[ERROR] $*" >&2
     exit 1
-fi
-
-if ! command -v brew >/dev/null 2>&1; then
-    echo "[ERROR] Homebrew is not installed."
-    echo "[INFO] Please install Homebrew first, then rerun this script."
-    echo "[INFO] Official site: https://brew.sh/"
-    echo "[INFO] Install guide: https://docs.brew.sh/Installation"
-    exit 1
-fi
-
-if ! command -v xcode-select >/dev/null 2>&1; then
-    echo "[ERROR] xcode-select is not available."
-    echo "[INFO] Please install Xcode Command Line Tools first, then rerun this script."
-    echo "[INFO] Run: xcode-select --install"
-    echo "[INFO] Apple docs: https://developer.apple.com/download/all/"
-    exit 1
-fi
-
-if ! xcode-select -p >/dev/null 2>&1; then
-    echo "[ERROR] Xcode Command Line Tools are not installed."
-    echo "[INFO] Please install them first, then rerun this script."
-    echo "[INFO] Run: xcode-select --install"
-    echo "[INFO] Apple docs: https://developer.apple.com/download/all/"
-    exit 1
-fi
-
-install_brew_dep() {
-    PKG="$1"
-    if brew list --formula "$PKG" >/dev/null 2>&1; then
-        echo "[INFO] $PKG is already installed"
-        return 0
-    fi
-
-    echo "[INFO] Installing $PKG via Homebrew..."
-    brew install "$PKG"
 }
 
-install_brew_dep cmake
-install_brew_dep ninja
-install_brew_dep autoconf
-install_brew_dep automake
-install_brew_dep libtool
-install_brew_dep pkg-config
-install_brew_dep libtirpc
-install_brew_dep zstd
+require_command() {
+    command -v "$1" >/dev/null 2>&1 || error "Required tool not found: $1"
+}
 
-BREW_PREFIX="$(brew --prefix)"
-ZSTD_PREFIX="$(brew --prefix zstd)"
-
-export LDFLAGS="-L$ZSTD_PREFIX/lib ${LDFLAGS:-}"
-export CPPFLAGS="-I$ZSTD_PREFIX/include ${CPPFLAGS:-}"
-
-check_required_tool() {
-    TOOL_NAME="$1"
-    if ! command -v "$TOOL_NAME" >/dev/null 2>&1; then
-        echo "[ERROR] $TOOL_NAME was not found in PATH after Homebrew installation."
-        echo "[INFO] Please ensure Homebrew bin directory is in PATH, then rerun."
-        echo "[INFO] Example for Apple Silicon: export PATH=\"/opt/homebrew/bin:$PATH\""
+ensure_xcode_command_line_tools() {
+    command -v xcode-select >/dev/null 2>&1 || error "xcode-select not found. Install Xcode Command Line Tools first."
+    if ! xcode-select -p >/dev/null 2>&1; then
+        echo "[INFO] Run xcode-select --install, then rerun this script after installation." >&2
         exit 1
     fi
+
+    require_command xcrun
+    xcrun --find clang >/dev/null 2>&1 || error "Xcode Command Line Tools is missing clang."
+    xcrun --find clang++ >/dev/null 2>&1 || error "Xcode Command Line Tools is missing clang++."
 }
 
-check_required_tool cmake
-check_required_tool ninja
-check_required_tool pkg-config
+install_brew_dependency() {
+    kbe_brew_formula="$1"
+    if brew list --formula "$kbe_brew_formula" >/dev/null 2>&1; then
+        echo "[INFO] $kbe_brew_formula is already installed."
+        return
+    fi
 
-# =========================================
-# Check GitHub accessibility
-# =========================================
-echo "[CHECK] Trying to access GitHub repository..."
-if ! git ls-remote https://github.com/microsoft/vcpkg.git >/dev/null 2>&1; then
-    echo "[ERROR] Cannot access GitHub repository, please check network or proxy"
-    echo "[INFO] You can also use the domestic proxy mirror, try running install/proxy/install_macos.sh."
-    exit 1
+    echo "[INFO] Installing $kbe_brew_formula via Homebrew."
+    brew install "$kbe_brew_formula"
+}
+
+install_system_dependencies() {
+    require_command brew
+
+    echo "[INFO] Checking host tools for KBEngine and vcpkg."
+    # vcpkg-make loads autoconf-archive macros through aclocal; autoconf/automake alone cannot build jemalloc.
+    for kbe_system_formula in cmake ninja autoconf autoconf-archive automake libtool pkg-config bison flex m4 perl libtirpc; do
+        install_brew_dependency "$kbe_system_formula"
+    done
+}
+
+configure_homebrew_environment() {
+    if ! command -v brew >/dev/null 2>&1; then
+        return
+    fi
+
+    # Some Homebrew build tools are keg-only; prepend them so vcpkg does not select older system tools.
+    for kbe_environment_formula in bison flex libtool m4 perl; do
+        if kbe_formula_prefix="$(brew --prefix "$kbe_environment_formula" 2>/dev/null)"; then
+            export PATH="$kbe_formula_prefix/bin:$PATH"
+        fi
+    done
+
+    if kbe_formula_prefix="$(brew --prefix libtirpc 2>/dev/null)"; then
+        export PKG_CONFIG_PATH="$kbe_formula_prefix/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+        export CPPFLAGS="-I$kbe_formula_prefix/include ${CPPFLAGS:-}"
+        export LDFLAGS="-L$kbe_formula_prefix/lib ${LDFLAGS:-}"
+    fi
+
+}
+
+verify_system_dependencies() {
+    for kbe_required_tool in git curl zip unzip tar patch file cmake ninja pkg-config make autoconf automake glibtoolize bison flex m4 perl; do
+        require_command "$kbe_required_tool"
+    done
+
+    pkg-config --exists libtirpc || error "pkg-config cannot find the Homebrew installation of libtirpc."
+}
+
+ensure_vcpkg() {
+    kbe_vcpkg_repository="${KBE_VCPKG_REPOSITORY:-https://github.com/microsoft/vcpkg.git}"
+    kbe_vcpkg_cloned=0
+
+    if [ ! -d "$VCPKG_ROOT/.git" ]; then
+        if [ -e "$VCPKG_ROOT" ]; then
+            error "$VCPKG_ROOT exists but is not a Git worktree. Move it aside and retry."
+        fi
+
+        echo "[INFO] Cloning vcpkg to $VCPKG_ROOT"
+        git clone "$kbe_vcpkg_repository" "$VCPKG_ROOT"
+        kbe_vcpkg_cloned=1
+    fi
+
+    # Checkout is limited to the initial clone so an existing vcpkg worktree is never overwritten.
+    if [ "$kbe_vcpkg_cloned" -eq 1 ] && [ -n "${KBE_VCPKG_REF:-}" ]; then
+        git -C "$VCPKG_ROOT" checkout "$KBE_VCPKG_REF"
+    fi
+
+    if [ ! -x "$VCPKG_ROOT/vcpkg" ]; then
+        [ -x "$VCPKG_ROOT/bootstrap-vcpkg.sh" ] || error "bootstrap-vcpkg.sh is missing or not executable."
+        "$VCPKG_ROOT/bootstrap-vcpkg.sh"
+    fi
+}
+
+cmake_meets_minimum_version() {
+    kbe_cmake_version="$("$1" --version | awk 'NR == 1 { print $3 }')"
+    awk -v version="$kbe_cmake_version" 'BEGIN {
+        count = split(version, parts, ".")
+        valid = count >= 2 && parts[1] ~ /^[0-9]+$/ && parts[2] ~ /^[0-9]+$/
+        supported = parts[1] > 3 || (parts[1] == 3 && parts[2] >= 25)
+        exit !(valid && supported)
+    }'
+}
+
+if [ "$(uname -s)" != "Darwin" ]; then
+    error "This script only supports macOS. On Linux, run install_linux.sh."
 fi
-echo "[SUCCESS] GitHub repository is accessible"
 
+if [ "$CONFIGURATION" != "Debug" ] && [ "$CONFIGURATION" != "Release" ]; then
+    error "Configuration must be Debug or Release."
+fi
 
-
-# =========================================
-# Install vcpkg
-# =========================================
-VCPKG_DIR="$HOME/kbe-vcpkg"
-VCPKG_REF="2825cdd8fe079a9538032fd78c3102d033195a2c"
-if [ ! -d "$VCPKG_DIR" ] || [ ! -f "$VCPKG_DIR/bootstrap-vcpkg.sh" ]; then
-    echo "[INFO] Cloning vcpkg"
-    git clone https://github.com/microsoft/vcpkg.git "$VCPKG_DIR"
+ensure_xcode_command_line_tools
+if [ "${KBE_SKIP_SYSTEM_DEPS:-0}" != "1" ]; then
+    if ! command -v brew >/dev/null 2>&1; then
+        error "Homebrew not found. Follow the instructions at https://brew.sh/ and retry."
+    fi
+    install_system_dependencies
 else
-    echo "[INFO] vcpkg already exists: $VCPKG_DIR"
+    echo "[INFO] Skipping Homebrew installation. Checking existing dependencies."
 fi
 
+configure_homebrew_environment
+verify_system_dependencies
+ensure_vcpkg
 
-git -C "$VCPKG_DIR" reset --hard HEAD
-git -C "$VCPKG_DIR" fetch origin "$VCPKG_REF"
-git -C "$VCPKG_DIR" checkout --detach "$VCPKG_REF"
+CMAKE_COMMAND="$(command -v cmake)"
+cmake_meets_minimum_version "$CMAKE_COMMAND" || error "CMake 3.25 or later is required."
 
+cd "$SOURCE_DIR"
+"$CMAKE_COMMAND" --fresh --preset macos-ninja
+"$CMAKE_COMMAND" --build "$SOURCE_DIR/out/build/macos-ninja" --config "$CONFIGURATION" \
+    --target kbe_servers kbe_tests --parallel
 
-NINJA_BIN=$(command -v ninja)
-export CMAKE_MAKE_PROGRAM="$NINJA_BIN"
-
-
-OLDPWD=$(pwd)
-cd "$VCPKG_DIR"
-./bootstrap-vcpkg.sh
-cd "$OLDPWD"
-
-
-export CMAKE_MAKE_PROGRAM="$NINJA_BIN"
-# =========================================
-# Build KBEngine-Nex
-# =========================================
-echo "[INFO] Entering ../kbe/src/"
-cd "$(dirname "$0")/../kbe/src/"
-
-# If the existing build dir was generated by another backend (e.g. Unix Makefiles),
-# clean it to avoid generator mismatch when switching to Ninja.
-if [ -f build/CMakeCache.txt ] && ! grep -q "CMAKE_GENERATOR:INTERNAL=Ninja" build/CMakeCache.txt; then
-    echo "[INFO] Existing build directory uses a non-Ninja generator, recreating build/"
-    rm -rf build
+echo "[SUCCESS] Task completed."
+echo "[OUTPUT] CMake build directory: kbe/src/out/build/macos-ninja"
+echo "[OUTPUT] Runtime directory: kbe/bin/server"
+if [ -z "${CI:-}" ] && [ -t 0 ] && [ -t 1 ]; then
+    printf "Press Enter to exit..."
+    IFS= read -r kbe_unused_input || true
 fi
-
-echo "[INFO] Configuring CMake"
-cmake -G Ninja -B build -S . \
-    -DCMAKE_MAKE_PROGRAM="$NINJA_BIN" \
-    -DCMAKE_TOOLCHAIN_FILE="$VCPKG_DIR/scripts/buildsystems/vcpkg.cmake" \
-    -DKBE_CONFIG="$KBE_CONFIG"
-
-echo "[INFO] Building KBEngine-Nex"
-cmake --build build --parallel
-
-echo "[INFO] Installation complete"

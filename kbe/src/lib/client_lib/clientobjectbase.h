@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #ifndef CLIENT_OBJECT_BASE_H
@@ -24,7 +42,61 @@ class Entity;
 }
 
 class EntityCall;
-class EntityCallAbstract;
+
+/**
+ * Low-overhead sampled timing for Bots client-side Tick stages.
+ * Bots客户端Tick阶段的低开销采样计时，用于区分脚本Timer饥饿与网络发送拥塞。
+ */
+class ClientTickStageMetrics
+{
+public:
+	explicit ClientTickStageMetrics(uint32 sampleRate) :
+		calls_(0), sampledCalls_(0), sampledTotalNanos_(0), sampledMaxNanos_(0),
+		slowSamplesOver1ms_(0), sampleRate_(sampleRate)
+	{
+		KBE_ASSERT(sampleRate_ > 0);
+	}
+
+	bool beginCall()
+	{
+		if (!g_performanceProbesEnabled)
+			return false;
+
+		++calls_;
+		return calls_ == 1 || calls_ % sampleRate_ == 0;
+	}
+
+	void recordSample(uint64 durationNanos)
+	{
+		++sampledCalls_;
+		sampledTotalNanos_ += durationNanos;
+		sampledMaxNanos_ = KBE_MAX(sampledMaxNanos_, durationNanos);
+		if (durationNanos >= 1000000)
+			++slowSamplesOver1ms_;
+	}
+
+	uint64 calls() const { return calls_; }
+	uint64 sampledCalls() const { return sampledCalls_; }
+	uint64 sampledTotalNanos() const { return sampledTotalNanos_; }
+	uint64 sampledMaxNanos() const { return sampledMaxNanos_; }
+	uint64 slowSamplesOver1ms() const { return slowSamplesOver1ms_; }
+	uint32 sampleRate() const { return sampleRate_; }
+	uint64 sampledAverageNanos() const
+	{
+		return sampledCalls_ == 0 ? 0 : sampledTotalNanos_ / sampledCalls_;
+	}
+
+private:
+	uint64 calls_;
+	uint64 sampledCalls_;
+	uint64 sampledTotalNanos_;
+	uint64 sampledMaxNanos_;
+	uint64 slowSamplesOver1ms_;
+	uint32 sampleRate_;
+};
+
+ClientTickStageMetrics& clientTickTimerMetrics();
+ClientTickStageMetrics& clientTickMovementSyncMetrics();
 
 namespace Network
 {
@@ -49,6 +121,8 @@ public:
 	virtual void canReset(bool v){ canReset_ = v; }
 
 	Entities<client::Entity>* pEntities() const{ return pEntities_; }
+	uint64 detachedEntityCount() const { return detachedEntityCount_; }
+	uint64 clearedEntityGarbageCount() const { return clearedEntityGarbageCount_; }
 
 	/**
 		创建一个entity 
@@ -105,13 +179,13 @@ public:
 
 	static PyObject* __py_getPlayer(PyObject *self, void *args);
 	
-	static PyObject* __py_callback(PyObject* self, PyObject* args);
-	static PyObject* __py_cancelCallback(PyObject* self, PyObject* args);
+	static PyObject* __py_callback(PyObject* self, const script::Args& args);
+	static PyObject* __py_cancelCallback(PyObject* self, const script::Args& args);
 
-	static PyObject* __py_getWatcher(PyObject* self, PyObject* args);
-	static PyObject* __py_getWatcherDir(PyObject* self, PyObject* args);
+	static PyObject* __py_getWatcher(PyObject* self, const script::Args& args);
+	static PyObject* __py_getWatcherDir(PyObject* self, const script::Args& args);
 
-	static PyObject* __py_disconnect(PyObject* self, PyObject* args);
+	static PyObject* __py_disconnect(PyObject* self, const script::Args& args);
 
 	/**
 		如果entitiessize小于256
@@ -121,12 +195,13 @@ public:
 	ENTITY_ID readEntityIDFromStream(MemoryStream& s);
 
 	/**
-		由entityCall来尝试获取一个channel的实例
+		由entitycall来尝试获取一个channel的实例
 	*/
-	virtual Network::Channel* findChannelByEntityCall(EntityCallAbstract& entityCall);
+	virtual Network::Channel* findChannelByEntityCall(EntityCall& entitycall);
 
 	/**
-		通过entity的ID尝试寻找它的实例
+		通过当前客户端实例查找实体，供实体组件绑定 owner。
+		Resolve an entity through this client instance so entity components can bind their owner.
 	*/
 	virtual PyObject* tryGetEntity(COMPONENT_ID componentID, ENTITY_ID entityID);
 
@@ -361,11 +436,6 @@ public:
 	virtual void onImportServerErrorsDescr(Network::Channel* pChannel, MemoryStream& s){}
 
 	/** 网络接口
-	接收导入sdk消息(通常是开发期使用，更新客户端sdk用)
-	*/
-	virtual void onImportClientSDK(Network::Channel* pChannel, MemoryStream& s) {}
-
-	/** 网络接口
 		重置账号密码请求返回
 	*/
 	virtual void onReqAccountResetPasswordCB(Network::Channel* pChannel, SERVER_ERROR_CODE failedcode){}
@@ -394,6 +464,7 @@ public:
 
 	ENTITY_ID getViewEntityID(ENTITY_ID id);
 	ENTITY_ID getViewEntityIDFromStream(MemoryStream& s);
+	uint64 staleViewMessageDrops() const { return staleViewMessageDrops_; }
 	ENTITY_ID getViewEntityIDByAliasID(uint8 id);
 
 	/** 
@@ -413,7 +484,7 @@ public:
 	virtual void delSpaceData(Network::Channel* pChannel, SPACE_ID spaceID, const std::string& key);
 	bool hasSpaceData(const std::string& key);
 	const std::string& getSpaceData(const std::string& key);
-	static PyObject* __py_GetSpaceData(PyObject* self, PyObject* args);
+	static PyObject* __py_GetSpaceData(PyObject* self, const script::Args& args);
 	void clearSpace(bool isAll);
 
 	Timers & timers() { return timers_; }
@@ -441,6 +512,12 @@ public:
 	static PyObject* __py_assert(PyObject* self, PyObject* args);
 
 protected:				
+	/**
+	 * 在 ClientObject 生命周期结束前断开 Entity 对 owner 的强引用，否则异常掉线时二者会形成 Python 引用环。
+	 * Break Entity strong references to their owner before ClientObject teardown; otherwise abnormal disconnects form a Python cycle.
+	 */
+	void releaseOwnedEntities();
+
 	int32													appID_;
 
 	// 服务端网络通道
@@ -449,6 +526,10 @@ protected:
 	// 存储所有的entity的容器
 	Entities<client::Entity>*								pEntities_;	
 	std::vector<ENTITY_ID>									pEntityIDAliasIDList_;
+	bool													playerEntityChanged_;
+	uint64													staleViewMessageDrops_;
+	uint64													detachedEntityCount_;
+	uint64													clearedEntityGarbageCount_;
 
 	PY_CALLBACKMGR											pyCallbackMgr_;
 

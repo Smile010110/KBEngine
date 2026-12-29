@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "threadpool.h"
@@ -8,6 +26,7 @@
 #endif
 
 #include "helper/watcher.h"
+#include <type_traits>
 
 namespace KBEngine
 { 
@@ -16,19 +35,26 @@ KBE_SINGLETON_INIT(KBEngine::thread::ThreadPool);
 
 namespace thread
 {
+
 namespace
 {
-#if KBE_PLATFORM == PLATFORM_WIN32
-inline uintptr_t threadIdToLogValue(THREAD_ID tid)
+
+// 各平台的线程 ID 可能是指针或整数，按实际类型选择转换可同时覆盖 Windows、macOS、Linux 与 BSD。
+// Platform thread IDs may be pointers or integers; selecting by the actual type covers Windows, macOS, Linux, and BSD without truncation.
+template<typename ThreadId>
+inline typename std::enable_if<std::is_pointer<ThreadId>::value, uintptr_t>::type
+threadIdToLogValue(ThreadId threadId)
 {
-	return reinterpret_cast<uintptr_t>(tid);
+	return reinterpret_cast<uintptr_t>(threadId);
 }
-#else
-inline uintptr_t threadIdToLogValue(THREAD_ID tid)
+
+template<typename ThreadId>
+inline typename std::enable_if<std::is_integral<ThreadId>::value, uintptr_t>::type
+threadIdToLogValue(ThreadId threadId)
 {
-	return reinterpret_cast<uintptr_t>(tid);
+	return static_cast<uintptr_t>(threadId);
 }
-#endif
+
 }
 
 int ThreadPool::timeout = 300;
@@ -44,6 +70,7 @@ THREAD_ID TPThread::createThread(void)
 		(void*)this)!= 0)
 	{
 		ERROR_MSG("createThread error!");
+		return THREAD_ID{};
 	}
 #endif
 	return tidp_;
@@ -112,6 +139,9 @@ extraNewAddThreadCount_(0),
 currentThreadCount_(0),
 currentFreeThreadCount_(0),
 normalThreadCount_(0),
+lastBacklogWarningTime_(0),
+suppressedBacklogWarnings_(0),
+peakBufferedTaskCount_(0),
 isDestroyed_(false)
 {		
 	THREAD_MUTEX_INIT(threadStateList_mutex_);	
@@ -186,7 +216,7 @@ void ThreadPool::destroy()
 		std::string taskaddrs = "";
 		THREAD_MUTEX_LOCK(threadStateList_mutex_);
 
-		int count = static_cast<int>(allThreadList_.size());
+		int count = (int)allThreadList_.size();
 		std::list<TPThread*>::iterator itr = allThreadList_.begin();
 		for(; itr != allThreadList_.end(); ++itr)
 		{
@@ -194,7 +224,8 @@ void ThreadPool::destroy()
 			{
 				if((*itr)->state() != TPThread::THREAD_STATE_END)
 				{
-					(*itr)->sendCondSignal();
+					// PENDING 线程归还任务时也需要列表锁，关停通知不能等它进入睡眠。
+					(*itr)->sendCondSignal(false);
 					taskaddrs += (fmt::format("{0:p},", (void*)(*itr)));
 				}
 				else
@@ -281,6 +312,9 @@ void ThreadPool::destroy()
 TPTask* ThreadPool::popbufferTask(void)
 {
 	TPTask* tptask = NULL;
+	bool reportBacklog = false;
+	uint64 suppressedWarnings = 0;
+	size_t peakBufferedTasks = 0;
 	THREAD_MUTEX_LOCK(bufferedTaskList_mutex_);
 
 	size_t size = bufferedTaskList_.size();
@@ -291,12 +325,31 @@ TPTask* ThreadPool::popbufferTask(void)
 	
 		if(size > THREAD_BUSY_SIZE)
 		{
-			WARNING_MSG(fmt::format("ThreadPool::popbufferTask: task buffered({0})!\n", 
-				size));
+			peakBufferedTaskCount_ = std::max(peakBufferedTaskCount_, size);
+			const uint64 now = timestamp();
+			if(lastBacklogWarningTime_ == 0 ||
+				now - lastBacklogWarningTime_ >= static_cast<uint64>(stampsPerSecondD()))
+			{
+				lastBacklogWarningTime_ = now;
+				suppressedWarnings = suppressedBacklogWarnings_;
+				peakBufferedTasks = peakBufferedTaskCount_;
+				suppressedBacklogWarnings_ = 0;
+				peakBufferedTaskCount_ = size;
+				reportBacklog = true;
+			}
+			else
+			{
+				++suppressedBacklogWarnings_;
+			}
 		}
 	}
 
-	THREAD_MUTEX_UNLOCK(bufferedTaskList_mutex_);	
+	THREAD_MUTEX_UNLOCK(bufferedTaskList_mutex_);
+	if(reportBacklog)
+	{
+		WARNING_MSG(fmt::format("ThreadPool::taskBacklog: buffered={}, peak={}, suppressed={}.\n",
+			size, peakBufferedTasks, suppressedWarnings));
+	}
 
 	return tptask;
 }
@@ -331,12 +384,18 @@ bool ThreadPool::createThreadPool(uint32 inewThreadCount,
 			return false;
 		}
 
-		currentFreeThreadCount_++;	
 		currentThreadCount_++;
-		
-		freeThreadList_.push_back(tptd);
 		allThreadList_.push_back(tptd);
 	}
+
+	// 先并行启动，再统一发布。失败时保留所有已启动线程，由 finalise 唤醒并回收。
+	for (auto* worker : allThreadList_)
+	{
+		if (!worker->waitForStartup())
+			return false;
+	}
+	freeThreadList_ = allThreadList_;
+	currentFreeThreadCount_ = currentThreadCount_;
 	
 	INFO_MSG(fmt::format("ThreadPool::createThreadPool: successfully({0}), "
 		"newThreadCount={1}, normalMaxThreadCount={2}, maxThreadCount={3}\n",
@@ -398,6 +457,9 @@ void ThreadPool::onMainThreadTick()
 //-------------------------------------------------------------------------------------
 void ThreadPool::bufferTask(TPTask* tptask)
 {
+	bool reportBacklog = false;
+	uint64 suppressedWarnings = 0;
+	size_t peakBufferedTasks = 0;
 	THREAD_MUTEX_LOCK(bufferedTaskList_mutex_);
 
 	bufferedTaskList_.push(tptask);
@@ -405,11 +467,30 @@ void ThreadPool::bufferTask(TPTask* tptask)
 	size_t size = bufferedTaskList_.size();
 	if(size > THREAD_BUSY_SIZE)
 	{
-		WARNING_MSG(fmt::format("ThreadPool::bufferTask: task buffered({0})!\n", 
-			size));
+		peakBufferedTaskCount_ = std::max(peakBufferedTaskCount_, size);
+		const uint64 now = timestamp();
+		if(lastBacklogWarningTime_ == 0 ||
+			now - lastBacklogWarningTime_ >= static_cast<uint64>(stampsPerSecondD()))
+		{
+			lastBacklogWarningTime_ = now;
+			suppressedWarnings = suppressedBacklogWarnings_;
+			peakBufferedTasks = peakBufferedTaskCount_;
+			suppressedBacklogWarnings_ = 0;
+			peakBufferedTaskCount_ = size;
+			reportBacklog = true;
+		}
+		else
+		{
+			++suppressedBacklogWarnings_;
+		}
 	}
 
 	THREAD_MUTEX_UNLOCK(bufferedTaskList_mutex_);
+	if(reportBacklog)
+	{
+		WARNING_MSG(fmt::format("ThreadPool::taskBacklog: buffered={}, peak={}, suppressed={}.\n",
+			size, peakBufferedTasks, suppressedWarnings));
+	}
 }
 
 //-------------------------------------------------------------------------------------
@@ -439,7 +520,7 @@ bool ThreadPool::addFreeThread(TPThread* tptd)
 		THREAD_MUTEX_UNLOCK(threadStateList_mutex_);
 
 		ERROR_MSG(fmt::format("ThreadPool::addFreeThread: busyThreadList_ not found thread.{0}\n",
-		 threadIdToLogValue(tptd->id())));
+			threadIdToLogValue(tptd->id())));
 		
 		delete tptd;
 		return false;
@@ -497,7 +578,7 @@ bool ThreadPool::removeHangThread(TPThread* tptd)
 
 		INFO_MSG(fmt::format("ThreadPool::removeHangThread: thread.{0} is destroy. "
 			"currentFreeThreadCount:{1}, currentThreadCount:{2}\n",
-		threadIdToLogValue(tptd->id()), currentFreeThreadCount_, currentThreadCount_));
+			threadIdToLogValue(tptd->id()), currentFreeThreadCount_, currentThreadCount_));
 		
 		SAFE_RELEASE(tptd);
 	}
@@ -655,7 +736,7 @@ void* TPThread::threadFunc(void* arg)
 
 	tptd->onStart();
 
-	while(isRun)
+	while(isRun && !pThreadPool->isDestroyed())
 	{
 		if(tptd->task() != NULL)
 		{
@@ -719,8 +800,8 @@ __THREAD_END__:
 		}
 
 		tptd->onEnd();
-		tptd->state_ = THREAD_STATE_END;
 		tptd->reset_done_tasks();
+		tptd->state_ = THREAD_STATE_END;
 	}
 
 #if KBE_PLATFORM == PLATFORM_WIN32

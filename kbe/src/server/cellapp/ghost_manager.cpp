@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "cellapp.h"
 #include "ghost_manager.h"
@@ -8,9 +26,21 @@
 
 namespace KBEngine{	
 
+namespace
+{
+// Internal component channels use a ten-minute inactivity window. A migration
+// route must survive that full interval so a valid RPC delayed behind transport
+// backpressure can still reach the current real Entity. Active lookups refresh
+// the deadline, while routes that outlive the channel's own liveness contract
+// are discarded to keep retained migration state bounded.
+// 内部组件 Channel 使用十分钟无活动窗口。迁移路由必须覆盖完整窗口，确保因
+// 传输背压延迟的合法 RPC 仍能到达当前 Real Entity；有效查询会刷新期限，超过
+// Channel 自身存活约定的旧路由则被清理，从而保持迁移状态有界。
+const uint64 GHOST_ROUTE_IDLE_TIMEOUT_SECONDS = 10 * 60;
+}
+
 //-------------------------------------------------------------------------------------
 GhostManager::GhostManager():
-realEntities_(),
 ghost_route_(),
 messages_(),
 pTimerHandle_(NULL),
@@ -115,6 +145,7 @@ COMPONENT_ID GhostManager::getRoute(ENTITY_ID entityID)
 	if(iter == ghost_route_.end())
 		return 0;
 
+	iter->second.lastTime = timestamp();
 	return iter->second.componentID;
 }
 
@@ -124,7 +155,8 @@ void GhostManager::checkRoute()
 	std::map<ENTITY_ID, ROUTE_INFO>::iterator iter = ghost_route_.begin();
 	for(; iter != ghost_route_.end(); )
 	{
-		if(timestamp() - iter->second.lastTime > uint64( 5 * stampsPerSecond() ))
+		if(timestamp() - iter->second.lastTime >
+			GHOST_ROUTE_IDLE_TIMEOUT_SECONDS * stampsPerSecond())
 		{
 			ghost_route_.erase(iter++);
 		}
@@ -168,40 +200,11 @@ void GhostManager::syncMessages()
 }
 
 //-------------------------------------------------------------------------------------
-void GhostManager::syncGhosts()
-{
-	std::map<ENTITY_ID, Entity*>::iterator iter = realEntities_.begin();
-	for(; iter != realEntities_.end(); )
-	{
-		COMPONENT_ID ghostCell = iter->second->ghostCell();
-		if(ghostCell > 0)
-		{
-			// 将位置等信息同步到ghost
-			Components::ComponentInfos* cinfos = Components::getSingleton().findComponent(ghostCell);
-			if(cinfos == NULL || cinfos->pChannel == NULL)
-			{
-				ERROR_MSG(fmt::format("GhostManager::syncGhosts: not found cellapp({})!\n", iter->first));
-				++iter;
-				continue;
-			}
-
-			++iter;
-		}
-		else
-		{
-			realEntities_.erase(iter++);
-		}
-	}
-}
-
-//-------------------------------------------------------------------------------------
 void GhostManager::handleTimeout(TimerHandle, void * arg)
 {
 	if(timestamp() - checkTime_ > uint64( stampsPerSecond() * 0.1 ))
 	{
-		if(messages_.size() == 0 && 
-			ghost_route_.size() == 0 && 
-			realEntities_.size() == 0)
+		if(messages_.empty() && ghost_route_.empty())
 		{
 			cancel();
 			return;
@@ -212,7 +215,6 @@ void GhostManager::handleTimeout(TimerHandle, void * arg)
 	}
 
 	syncMessages();
-	syncGhosts();
 }
 
 //-------------------------------------------------------------------------------------

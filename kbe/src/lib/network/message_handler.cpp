@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "message_handler.h"
@@ -10,6 +28,7 @@
 #include "helper/watcher.h"
 #include "xml/xml.h"
 #include "resmgr/resmgr.h"	
+#include <limits>
 
 namespace KBEngine { 
 namespace Network
@@ -19,12 +38,40 @@ std::vector<MessageHandlers*>* g_pMessageHandlers;
 
 static Network::FixedMessages* g_fm;
 
+namespace
+{
+// 消息摘要格式历史上固定写入int32，因此保留字节格式并在累加前拒绝溢出。
+// The message digest format historically serializes int32, so preserve its bytes and reject overflow before accumulation.
+bool addDigestCount(int32& total, size_t count)
+{
+	const size_t maxCount = static_cast<size_t>(std::numeric_limits<int32>::max());
+	if(total < 0 || count > maxCount - static_cast<size_t>(total))
+	{
+		ERROR_MSG(fmt::format("MessageHandlers::getDigestStr(): digest item count exceeds int32, total={}, count={}.\n",
+			total, count));
+		return false;
+	}
+
+	total += static_cast<int32>(count);
+	return true;
+}
+}
+
 //-------------------------------------------------------------------------------------
-MessageHandlers::MessageHandlers(const std::string& name):
+MessageHandlers::MessageHandlers(const std::string& name, Registration registration):
 msgHandlers_(),
 msgID_(1),
 exposedMessages_(),
 name_(name)
+{
+	if (registration == Registration::Deferred)
+		pending_ = std::make_unique<Pending>();
+	else
+		loadFixedMessages();
+	messageHandlers().push_back(this);
+}
+
+void MessageHandlers::loadFixedMessages()
 {
 	g_fm = Network::FixedMessages::getSingletonPtr();
 	if(g_fm == NULL)
@@ -32,7 +79,23 @@ name_(name)
 
 	Network::FixedMessages::getSingleton().loadConfig("server/messages_fixed_defaults.xml");
 	Network::FixedMessages::getSingleton().loadConfig("server/messages_fixed.xml", false);
-	messageHandlers().push_back(this);
+}
+
+void MessageHandlers::installDeferred()
+{
+	// 保持全局接口引用的地址和原注册顺序，只有用到消息表的命令才读取资源配置。
+	for (auto* handlers : messageHandlers())
+	{
+		if (!handlers->pending_)
+			continue;
+		handlers->loadFixedMessages();
+		auto pending = std::move(handlers->pending_);
+		for (auto& item : *pending)
+		{
+			handlers->add(item->name, item->pArgs, item->msgLen, item.get());
+			item.release();
+		}
+	}
 }
 
 //-------------------------------------------------------------------------------------
@@ -50,6 +113,7 @@ MessageHandlers::~MessageHandlers()
 MessageHandler::MessageHandler():
 pArgs(NULL),
 pMessageHandlers(NULL),
+processingCategory(MESSAGE_PROCESSING_OTHER),
 send_size(0),
 send_count(0),
 recv_size(0),
@@ -119,7 +183,7 @@ bool MessageHandlers::initializeWatcher()
 		WATCH_OBJECT(buf, iter->second, &MessageHandler::recvsize);
 
 		kbe_snprintf(buf, MAX_BUF * 2, "network/messages/%s/recvCount", sname.c_str());
-		WATCH_OBJECT(buf, iter->second, &MessageHandler::recvsize);
+		WATCH_OBJECT(buf, iter->second, &MessageHandler::recvcount);
 
 		kbe_snprintf(buf, MAX_BUF * 2, "network/messages/%s/recvAvgSize", sname.c_str());
 		WATCH_OBJECT(buf, iter->second, &MessageHandler::recvavgsize);
@@ -132,6 +196,15 @@ bool MessageHandlers::initializeWatcher()
 MessageHandler* MessageHandlers::add(std::string ihName, MessageArgs* args, 
 	int32 msgLen, MessageHandler* msgHandler)
 {
+	if (pending_)
+	{
+		msgHandler->pArgs = args;
+		pending_->emplace_back(msgHandler);
+		msgHandler->name = std::move(ihName);
+		msgHandler->msgLen = msgLen;
+		return msgHandler;
+	}
+
 	if(msgID_ == 1)
 	{
 		//printf("\n------------------------------------------------------------------\n");
@@ -166,7 +239,8 @@ MessageHandler* MessageHandlers::add(std::string ihName, MessageArgs* args,
 	if (g_packetAlwaysContainLength)
 		msgLen = NETWORK_VARIABLE_MESSAGE;
 
-	msgHandler->name = ihName;					
+	msgHandler->name = ihName;
+	msgHandler->processingCategory = MessageProcessingMetrics::classify(ihName);
 	msgHandler->pArgs = args;
 	msgHandler->msgLen = msgLen;	
 	msgHandler->exposed = false;
@@ -220,6 +294,17 @@ MessageHandler* MessageHandlers::add(std::string ihName, MessageArgs* args,
 	//	printf("\t\t!!!message is fixed.!!!\n");
 
 	return msgHandler;
+}
+
+//-------------------------------------------------------------------------------------
+MessageProcessingMetrics& MessageHandlers::processingMetrics()
+{
+	// Message dispatch and Watcher queries run on the component thread. Keeping the
+	// accumulator process-local and non-atomic avoids adding cache-line contention to
+	// every inbound message. / 消息分发和 Watcher 查询均在组件线程执行；使用进程内
+	// 非原子累计，避免给每条入站消息增加 cache line 竞争。
+	static MessageProcessingMetrics metrics;
+	return metrics;
 }
 
 //-------------------------------------------------------------------------------------
@@ -311,13 +396,17 @@ std::string MessageHandlers::getDigestStr()
 		}
 
 		std::vector<MessageHandlers*>& msgHandlers = messageHandlers();
-		isize += static_cast<int32>(msgHandlers.size());
+		if(!addDigestCount(isize, msgHandlers.size()))
+			return "";
+
 		md5.append((void*)&isize, sizeof(int32));
 
 		std::vector<MessageHandlers*>::const_iterator rootiter = msgHandlers.begin();
 		for(; rootiter != msgHandlers.end(); ++rootiter)
 		{
-			isize += static_cast<int32>((*rootiter)->msgHandlers().size());
+			if(!addDigestCount(isize, (*rootiter)->msgHandlers().size()))
+				return "";
+
 			md5.append((void*)&isize, sizeof(int32));
 
 			MessageHandlerMap::const_iterator iter = (*rootiter)->msgHandlers().begin();
@@ -330,7 +419,10 @@ std::string MessageHandlers::getDigestStr()
 				md5.append((void*)&pMessageHandler->msgLen, sizeof(int32));
 				md5.append((void*)&pMessageHandler->exposed, sizeof(bool));
 	 
-				int32 argsize = static_cast<int32>(pMessageHandler->pArgs->strArgsTypes.size());
+				int32 argsize = 0;
+				if(!addDigestCount(argsize, pMessageHandler->pArgs->strArgsTypes.size()))
+					return "";
+
 				md5.append((void*)&argsize, sizeof(int32));
 
 				int32 argstype = (int32)pMessageHandler->pArgs->type();

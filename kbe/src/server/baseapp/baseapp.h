@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #ifndef KBE_BASEAPP_H
@@ -12,6 +30,8 @@
 #include "server/pendingLoginmgr.h"
 #include "server/forward_messagebuffer.h"
 #include "network/endpoint.h"
+#include <deque>
+#include <set>
 
 //#define NDEBUG
 // windows include	
@@ -34,7 +54,7 @@ class TelnetServer;
 class RestoreEntityHandler;
 class InitProgressHandler;
 
-class Baseapp :	public EntityApp<Entity>,
+class Baseapp :	public EntityApp<Entity>, 
 				public Singleton<Baseapp>
 {
 public:
@@ -62,9 +82,31 @@ public:
 	*/
 	virtual void handleTimeout(TimerHandle handle, void * arg);
 	virtual void handleGameTick();
+	void trackCellHandoff(ENTITY_ID id, COMPONENT_ID source, COMPONENT_ID target);
+	void recoverLegacyTeleportSource(Entity& entity, const CellRecovery::LostReal& loss);
+	bool recoverPartitionReal(Entity& entity, const CellRecovery::LostReal& loss);
 	void handleCheckStatusTick();
+	void evaluateClientVolatileBackpressure(Proxy* pProxy, Network::Channel* pClientChannel);
+	void refreshClientVolatileBackpressure();
+	void setClientVolatileBackpressure(Proxy* pProxy, bool suppressed);
+	void notifyCellVolatileUpdates(Proxy* pProxy, bool enabled);
+	uint64 volatileBackpressuredClients() const;
+	uint64 volatileBackpressureSuppressions() const;
+	uint64 volatileBackpressureResumes() const;
+	uint64 volatileBackpressureEvaluations() const;
+	uint64 volatileBackpressureMaxPendingSegments() const;
+	uint64 volatileBackpressureMaxPendingBytes() const;
+	uint32 volatileBackpressureHighSegments() const;
+	uint32 volatileBackpressureLowSegments() const;
+	uint32 volatileBackpressureHighBytes() const;
+	uint32 volatileBackpressureLowBytes() const;
+	uint32 kcpWriteQueueMaxBytes() const;
+	uint64 staleClientInputNoCellDrops() const { return staleClientInputNoCellDrops_; }
 	void handleBackup();
 	void handleArchive();
+	CellArchive::RequestID trackCellArchive(uint64 session, ENTITY_ID id, uint64 deadline);
+	void untrackCellArchive(const CellArchive::Pending& archive, ENTITY_ID id);
+	void expireCellArchive(CellArchive::Pending& archive);
 
 	/** 
 		初始化相关接口 
@@ -86,6 +128,9 @@ public:
 	virtual void onUpdateLoad();
 
 	virtual void onChannelDeregister(Network::Channel * pChannel);
+	void onRegisterNewApp(Network::Channel* channel, int32 uid, std::string& username,
+		COMPONENT_TYPE type, COMPONENT_ID cid, COMPONENT_ORDER globalOrder, COMPONENT_ORDER groupOrder,
+		uint32 intIP, uint16 intPort, uint32 extIP, uint16 extPort, std::string& extAddress) override;
 
 	/**
 		一个cellapp死亡
@@ -112,11 +157,6 @@ public:
 	*/
 	void onEntityAutoLoadCBFromDBMgr(Network::Channel* pChannel, MemoryStream& s);
 
-	/** 网络接口
-		请求设置flags
-	*/
-	void reqSetFlags(Network::Channel* pChannel, MemoryStream& s);
-
 	/** 
 		创建了一个entity回调
 	*/
@@ -125,27 +165,27 @@ public:
 	/** 
 		创建一个entity 
 	*/
-	static PyObject* __py_createEntity(PyObject* self, PyObject* args);
-	static PyObject* __py_createEntityAnywhere(PyObject* self, PyObject* args);
-	static PyObject* __py_createEntityRemotely(PyObject* self, PyObject* args);
-	static PyObject* __py_createEntityFromDBID(PyObject* self, PyObject* args);
-	static PyObject* __py_createEntityAnywhereFromDBID(PyObject* self, PyObject* args);
-	static PyObject* __py_createEntityRemotelyFromDBID(PyObject* self, PyObject* args);
+	static PyObject* __py_createEntity(PyObject* self, const script::Args& args);
+	static PyObject* __py_createEntityAnywhere(PyObject* self, const script::Args& args);
+	static PyObject* __py_createEntityRemotely(PyObject* self, const script::Args& args);
+	static PyObject* __py_createEntityFromDBID(PyObject* self, const script::Args& args);
+	static PyObject* __py_createEntityAnywhereFromDBID(PyObject* self, const script::Args& args);
+	static PyObject* __py_createEntityRemotelyFromDBID(PyObject* self, const script::Args& args);
 	
 	/**
 		创建一个新的space 
 	*/
-	void createCellEntityInNewSpace(Entity* pEntity, PyObject* pyCellappIndex);
+	bool createCellEntityInNewSpace(Entity* pEntity, uint32 cellappIndex);
 
 	/**
 		恢复一个space 
 	*/
-	void restoreSpaceInCell(Entity* pEntity);
+	void restoreSpaceInCell(Entity* pEntity, COMPONENT_ID lostCell);
 
 	/** 
 		在一个负载较低的baseapp上创建一个baseEntity 
 	*/
-	void createEntityAnywhere(const char* entityType, PyObject* params, PyObject* pyCallback);
+	bool createEntityAnywhere(const char* entityType, PyObject* params, PyObject* pyCallback);
 
 	/** 收到baseappmgr决定将某个baseapp要求createEntityAnywhere的请求在本baseapp上执行 
 		@param entityType	: entity的类别， entities.xml中的定义的。
@@ -164,7 +204,7 @@ public:
 	/**
 	在一个负载较低的baseapp上创建一个baseEntity
 	*/
-	void createEntityRemotely(const char* entityType, COMPONENT_ID componentID, PyObject* params, PyObject* pyCallback);
+	bool createEntityRemotely(const char* entityType, COMPONENT_ID componentID, PyObject* params, PyObject* pyCallback);
 
 	/** 收到baseappmgr决定将某个baseapp要求createEntityAnywhere的请求在本baseapp上执行
 	@param entityType	: entity的类别， entities.xml中的定义的。
@@ -183,7 +223,7 @@ public:
 	/** 
 		从db获取信息创建一个entity
 	*/
-	void createEntityFromDBID(const char* entityType, DBID dbid, PyObject* pyCallback, const std::string& dbInterfaceName);
+	bool createEntityFromDBID(const char* entityType, DBID dbid, PyObject* pyCallback, const std::string& dbInterfaceName);
 
 	/** 网络接口
 		createEntityFromDBID的回调。
@@ -193,7 +233,7 @@ public:
 	/** 
 		从db获取信息创建一个entity
 	*/
-	void createEntityAnywhereFromDBID(const char* entityType, DBID dbid, PyObject* pyCallback, const std::string& dbInterfaceName);
+	bool createEntityAnywhereFromDBID(const char* entityType, DBID dbid, PyObject* pyCallback, const std::string& dbInterfaceName);
 
 	/** 网络接口
 		createEntityAnywhereFromDBID的回调。
@@ -206,6 +246,7 @@ public:
 	*/
 	// 从数据库来的回调
 	void onCreateEntityAnywhereFromDBIDCallback(Network::Channel* pChannel, KBEngine::MemoryStream& s);
+	void onDBIDCreationForwardFailed(Network::Channel* pChannel, ENTITY_ID entityID, DBID dbid, CALLBACK_ID callbackID);
 
 	// 请求在这个进程上创建这个entity
 	void createEntityAnywhereFromDBIDOtherBaseapp(Network::Channel* pChannel, KBEngine::MemoryStream& s);
@@ -217,7 +258,7 @@ public:
 	/**
 	从db获取信息创建一个entity
 	*/
-	void createEntityRemotelyFromDBID(const char* entityType, DBID dbid, COMPONENT_ID createToComponentID, 
+	bool createEntityRemotelyFromDBID(const char* entityType, DBID dbid, COMPONENT_ID createToComponentID,
 		PyObject* pyCallback, const std::string& dbInterfaceName);
 
 	/** 网络接口
@@ -243,31 +284,30 @@ public:
 	*/
 	void onCreateCellFailure(Network::Channel* pChannel, ENTITY_ID entityID);
 
-	/** 
-		转发createCellEntity请求到Space所在的baseapp（支持 CELL_VIA_BASE）
+	/**
+		通过 Space 所在 BaseApp 转发 createCellEntity 请求。
+		Forward createCellEntity through the BaseApp that owns the target Space.
 	*/
 	void forwardCreateCellEntityToOtherBaseapp(EntityCallAbstract* createToCellEntityCall, Entity* pEntity);
-	
-	/** 网络接口
-		收到来自其他baseapp转发的createCellEntity请求
-	*/
 	void onForwardCreateCellEntity(Network::Channel* pChannel, MemoryStream& s);
 
 	/** 网络接口
 		createCellEntity的cell实体创建成功回调。
 	*/
-	void onEntityGetCell(Network::Channel* pChannel, ENTITY_ID id, COMPONENT_ID componentID, SPACE_ID spaceID);
+	void onEntityGetCell(Network::Channel* channel, MemoryStream& stream);
 
 	/** 
 		通知客户端创建一个proxy对应的实体 
 	*/
-	bool createClientProxies(Proxy* pEntity, bool reload = false);
+	bool createClientProxies(Proxy* pEntity, Network::Channel* pChannel, bool reload = false,
+		ENTITY_ID expectedPreviousProxyID = 0);
 
 	/** 
 		向dbmgr请求执行一个数据库命令
 	*/
-	static PyObject* __py_executeRawDatabaseCommand(PyObject* self, PyObject* args);
-	void executeRawDatabaseCommand(const char* datas, uint32 size, PyObject* pycallback, ENTITY_ID eid, const std::string& dbInterfaceName);
+	static PyObject* __py_executeRawDatabaseCommand(PyObject* self, const script::Args& args);
+	static Components::ComponentInfos* availableDBMgr();
+	static Components::ComponentInfos* requireDBMgr();
 	void onExecuteRawDatabaseCommandCB(Network::Channel* pChannel, KBEngine::MemoryStream& s);
 
 	/** 网络接口
@@ -405,14 +445,14 @@ public:
 	/** 
 		请求充值
 	*/
-	static PyObject* __py_charge(PyObject* self, PyObject* args);
-	void charge(std::string chargeID, DBID dbid, const std::string& datas, PyObject* pycallback);
+	static PyObject* __py_charge(PyObject* self, const script::Args& args);
+	bool charge(std::string chargeID, DBID dbid, const std::string& datas, PyObject* pycallback);
 	void onChargeCB(Network::Channel* pChannel, KBEngine::MemoryStream& s);
 
 	/**
-		hook entitycallcall
+		hook entitycall call
 	*/
-	RemoteEntityMethod* createEntityCallCallEntityRemoteMethod(MethodDescription* pMethodDescription, EntityCallAbstract* pEntityCall);
+	RemoteEntityMethod* createEntityCallCallEntityRemoteMethod(MethodDescription* pMethodDescription, EntityCall* pEntityCall);
 
 	virtual void onHello(Network::Channel* pChannel, 
 		const std::string& verInfo, 
@@ -429,6 +469,13 @@ public:
 		请求在其他APP灾难恢复返回结果
 	*/
 	void onRequestRestoreCB(Network::Channel* pChannel, KBEngine::MemoryStream& s);
+	void onCellRecoveryScope(Network::Channel* channel, MemoryStream& stream);
+	void onCellProcessExit(Network::Channel* channel, COMPONENT_ID cid, uint64 process, uint32 ip, uint16 port);
+	void onCellRunRevoked(Network::Channel* channel, COMPONENT_ID cid, uint64 process);
+	void onCellRecoveryPeerProcess(Network::Channel* channel, uint64 process);
+	bool hasConfirmedCellProcessExit(COMPONENT_ID cid, uint64 process) const;
+	void onRecoveryCellBackup(Network::Channel* channel, MemoryStream& stream);
+	void onStageRecoveryCellBackup(Network::Channel* channel, MemoryStream& stream);
 
 	/**
 		一个cell的entity都恢复完毕
@@ -458,7 +505,7 @@ public:
 	/**
 		重新导入所有的脚本
 	*/
-	static PyObject* __py_reloadScript(PyObject* self, PyObject* args);
+	static PyObject* __py_reloadScript(PyObject* self, const script::Args& args);
 	virtual void reloadScript(bool fullReload);
 	virtual void onReloadScript(bool fullReload);
 
@@ -475,9 +522,9 @@ public:
 	/**
 		通过dbid从数据库中删除一个实体
 
-		从数据库删除实体， 如果实体不在线则可以直接删除回调返回true， 如果在线则回调返回的是entity的entityCall， 其他任何原因都返回false.
+		从数据库删除实体， 如果实体不在线则可以直接删除回调返回true， 如果在线则回调返回的是entity的entitycall， 其他任何原因都返回false.
 	*/
-	static PyObject* __py_deleteEntityByDBID(PyObject* self, PyObject* args);
+	static PyObject* __py_deleteEntityByDBID(PyObject* self, const script::Args& args);
 
 	/** 网络接口
 		通过dbid从数据库中删除一个实体的回调
@@ -489,7 +536,7 @@ public:
 
 		如果实体在线回调返回baseentitycall，如果实体不在线则回调返回true，其他任何原因都返回false.
 	*/
-	static PyObject* __py_lookUpEntityByDBID(PyObject* self, PyObject* args);
+	static PyObject* __py_lookUpEntityByDBID(PyObject* self, const script::Args& args);
 
 	/** 网络接口
 		如果实体在线回调返回baseentitycall，如果实体不在线则回调返回true，其他任何原因都返回false.
@@ -523,10 +570,19 @@ public:
 
 	uint32 flags() const { return flags_; }
 	void flags(uint32 v) { flags_ = v; }
-	static PyObject* __py_setFlags(PyObject* self, PyObject* args);
+	void reqSetFlags(Network::Channel* pChannel, MemoryStream& s);
+	static PyObject* __py_setFlags(PyObject* self, const script::Args& args);
 	static PyObject* __py_getFlags(PyObject* self, PyObject* args);
 	
 protected:
+	void handleDBIDQuery(Network::Channel* channel, MemoryStream& stream, const Network::MessageHandler* forward);
+	void createFromForwardedDBID(Network::Channel* channel, MemoryStream& stream, const Network::MessageHandler& reply);
+
+	using CellHandoffPeers = std::pair<COMPONENT_ID, COMPONENT_ID>;
+	std::map<ENTITY_ID, CellHandoffPeers> cellHandoffs_;
+	std::map<COMPONENT_ID, std::set<ENTITY_ID>> cellHandoffsByPeer_;
+	void untrackCellHandoffPeers(ENTITY_ID id, const CellHandoffPeers& peers);
+	uint64 nextCellHandoffRetry_ = 0;
 	TimerHandle												loopCheckTimerHandle_;
 
 	// globalBases
@@ -546,6 +602,166 @@ protected:
 	TelnetServer*											pTelnetServer_;
 
 	std::vector< KBEShared_ptr< RestoreEntityHandler > >	pRestoreEntityHandlers_;
+	struct CellLossSpace
+	{
+		std::vector<ENTITY_ID> routed;
+		std::vector<ENTITY_ID> handoffs;
+		bool managed = false;
+	};
+	struct LegacySpaceResult
+	{
+		COMPONENT_ID cellapp;
+		ENTITY_ID entity;
+		ENTITY_SCRIPT_UID type;
+		bool destroyed;
+	};
+	struct CellLoss
+	{
+		uint64 session = 0;
+		uint64 process = 0;
+		uint64 managerSession = 0;
+		SPACE_ID lastQueried = 0;
+		std::map<SPACE_ID, CellLossSpace> pending;
+		std::vector<std::pair<SPACE_ID, ENTITY_ID>> legacy;
+		std::map<SPACE_ID, LegacySpaceResult> legacySpaces;
+	};
+	struct ConfirmedCellLoss
+	{
+		COMPONENT_ID lost;
+		uint64 session;
+		uint64 process;
+		uint64 managerSession;
+		SPACE_ID space;
+		uint64 version;
+		std::vector<ENTITY_ID> handoffs;
+		std::vector<ENTITY_ID> routed;
+		size_t lostReals = 0;
+	};
+	std::map<std::pair<COMPONENT_ID, uint64>, CellLoss> cellLosses_;
+	std::map<std::pair<COMPONENT_ID, uint64>, uint64> recentCellProcessExits_;
+	std::deque<ConfirmedCellLoss> confirmedCellLosses_;
+	struct CellRecoveryStaging
+	{
+		CellRecovery::LostReal loss;
+		std::vector<ENTITY_ID> entities;
+		COMPONENT_ID target = 0;
+		uint64 version = 0;
+		uint64 targetProcess = 0;
+		uint64 nextQuery = 0;
+		size_t nextEntity = 0;
+		size_t activating = 0;
+		COMPONENT_ID lastTarget = 0;
+		bool committed = false;
+		bool mayInstall = false;
+		bool replanning = false;
+		enum class Retirement { None, Discard, Gone };
+		Retirement retirement = Retirement::None;
+		std::optional<CellRecovery::ShrinkPlan> shrink;
+		struct Pending
+		{
+			uint64 session;
+			uint64 retryAt;
+			bool discarding = false;
+		};
+		struct Target
+		{
+			uint64 process = 0;
+			bool unavailable = false;
+			std::deque<ENTITY_ID> queued;
+			std::map<ENTITY_ID, Pending> awaiting;
+		};
+		std::map<COMPONENT_ID, Target> targets;
+
+		bool hasTarget(COMPONENT_ID cid) const { return shrink ? shrink->processes.count(cid) != 0 : target == cid; }
+		void confirmTargetUnavailable(Target& queue)
+		{
+			queue.unavailable = true;
+			if (committed && retirement == Retirement::None)
+			{
+				replanning = true;
+				mayInstall = false;
+			}
+		}
+		bool hasPendingInstall() const
+		{
+			return std::any_of(targets.begin(), targets.end(), [](const auto& peer) { return !peer.second.awaiting.empty(); });
+		}
+		void retire(Retirement state)
+		{
+			if (retirement == Retirement::None)
+				nextEntity = 0;
+			if (retirement != Retirement::Gone)
+				retirement = state;
+		}
+	};
+	using CellRecoveryGroup = std::pair<COMPONENT_ID, SPACE_ID>;
+	std::map<CellRecoveryGroup, CellRecoveryStaging> cellRecoveryStaging_;
+	CellRecoveryGroup lastStagingGroup_{};
+	struct RecoveryActivation
+	{
+		CellRecovery::StageKey key;
+		COMPONENT_ID target;
+		uint64 targetProcess;
+		uint64 session;
+		uint64 managerSession;
+		uint64 retryAt;
+		bool discarding = false;
+		bool resumingTeleport = false;
+		bool spaceRemoved = false;
+		bool targetExited = false;
+	};
+	std::map<ENTITY_ID, RecoveryActivation> recoveryActivations_;
+	ENTITY_ID lastRecoveryActivation_ = 0;
+	struct RecoveryPeer
+	{
+		Components::ComponentInfos component;
+		uint64 process = 0;
+	};
+	struct CellProcess
+	{
+		uint64 session;
+		uint64 instance;
+		std::map<SPACE_ID, LegacySpaceResult> legacySpaces;
+	};
+	std::map<COMPONENT_ID, CellProcess> cellProcesses_;
+	std::set<std::pair<COMPONENT_ID, uint64>> revokedCellApps_;
+	std::map<COMPONENT_ID, RecoveryPeer> recoveryPeers_;
+	std::map<uint64, std::set<ENTITY_ID>> pendingCellArchives_;
+	std::map<std::pair<uint64, CellArchive::RequestID>, std::pair<uint64, ENTITY_ID>> cellArchiveDeadlines_;
+	IDAllocate<CellArchive::RequestID> cellArchiveRequests_;
+	std::unique_ptr<Network::EndPoint, void(*)(Network::EndPoint*)> recoveryEndpoint_{
+		nullptr, Network::EndPoint::reclaimPoolObject};
+	Network::Channel* recoveryChannel_ = nullptr;
+	COMPONENT_ID recoveryPeer_ = 0;
+	uint64 nextRecoveryConnect_ = 0;
+	uint64 recoveryConnectDeadline_ = 0;
+	std::pair<COMPONENT_ID, uint64> lastQueriedCellLoss_{};
+	uint64 nextCellLossQuery_ = 0;
+	uint64 heldCellRecoveryScopes_ = 0;
+	uint64 confirmedRealLosses_ = 0;
+	uint64 confirmedLossesWithBackup_ = 0;
+	uint64 stagedCellRecoveryReceipts_ = 0;
+	uint64 heldCellRecoveryScopes() const { return heldCellRecoveryScopes_; }
+	uint64 confirmedRealLosses() const { return confirmedRealLosses_; }
+	uint64 confirmedLossesWithBackup() const { return confirmedLossesWithBackup_; }
+	uint64 pendingCellRecoveryPeers() const { return cellLosses_.size(); }
+	uint64 stagedCellRecoveryReceipts() const { return stagedCellRecoveryReceipts_; }
+	uint64 pendingRecoveryActivations() const { return recoveryActivations_.size(); }
+	void queryCellRecoveryScopes();
+	void processConfirmedCellLosses();
+	void processCellRecoveryStaging();
+	void processRecoveryActivations();
+	void releaseRecoveryActivation(const CellRecovery::StageKey& key);
+	void queueRecoveryPeer(COMPONENT_ID cid, const SpaceLayout::CellPeerRoute& address, uint64 process);
+	uint64 cellProcessOn(const Network::Channel& channel) const;
+	void reconnectRecoveryPeer();
+	void cancelRecoveryConnection();
+	void forgetRecoveryPeer(COMPONENT_ID cid);
+	void deferCellLoss(Network::Channel& channel);
+	void notifyCellAppDeath(const Network::Address& address);
+	void restoreLegacyCellEntities(CellRecovery::LegacyRestoreSource source, const std::vector<ENTITY_ID>& ids,
+		bool excludeTransfers, const std::map<SPACE_ID, LegacySpaceResult>& spaces = {});
+	RestoreEntityHandler& legacyRestoreHandler(CellRecovery::LegacyRestoreSource source);
 
 	TimerHandle												pResmgrTimerHandle_;
 
@@ -556,6 +772,16 @@ protected:
 
 	// 用于客户端动态导入entitydef协议
 	Network::Bundle*										pBundleImportEntityDefDatas_;
+
+	// 只扫描当前受背压的 Proxy，正常运行时不为所有客户端增加周期遍历成本。
+	// Scan only currently backpressured proxies so healthy clients add no periodic traversal cost.
+	std::set<ENTITY_ID>								volatileBackpressuredProxies_;
+	uint64										volatileBackpressureSuppressions_;
+	uint64										volatileBackpressureResumes_;
+	uint64										volatileBackpressureEvaluations_;
+	uint64										volatileBackpressureMaxPendingSegments_;
+	uint64										volatileBackpressureMaxPendingBytes_;
+	uint64										staleClientInputNoCellDrops_;
 };
 
 }

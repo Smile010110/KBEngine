@@ -1,7 +1,27 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "cellapp.h"
 #include "initprogress_handler.h"
+#include "server/plugin_runtime.h"
+#include "server/asyncio_helper.h"
 #include "network/bundle.h"
 #include "network/channel.h"
 
@@ -60,7 +80,8 @@ bool InitProgressHandler::sendRegisterNewApps()
 	{
 		if (++appInfos.count > 10)
 		{
-			ERROR_MSG(fmt::format("InitProgressHandler::sendRegisterNewApps(): connect to {}({}) error!\n"));
+			ERROR_MSG(fmt::format("InitProgressHandler::sendRegisterNewApps(): connect to {}({}) error!\n",
+				COMPONENT_NAME_EX(appInfos.componentType), appInfos.componentID));
 			Cellapp::getSingleton().dispatcher().breakProcessing();
 			return false;
 		}
@@ -77,16 +98,16 @@ bool InitProgressHandler::sendRegisterNewApps()
 	case BASEAPP_TYPE:
 		(*pBundle).newMessage(BaseappInterface::onRegisterNewApp);
 		BaseappInterface::onRegisterNewAppArgs11::staticAddToBundle((*pBundle),
-			getUserUID(), getUsername(), BASEAPP_TYPE, componentID_, startGlobalOrder_, startGroupOrder_,
-			networkInterface_.intTcpAddr().ip, networkInterface_.intTcpAddr().port,
-			networkInterface_.extTcpAddr().ip, networkInterface_.extTcpAddr().port, g_kbeSrvConfig.getConfig().externalAddress);
+			getUserUID(), getUsername(), CELLAPP_TYPE, componentID_, startGlobalOrder_, startGroupOrder_,
+			networkInterface_.intaddr().ip, networkInterface_.intaddr().port,
+			networkInterface_.extaddr().ip, networkInterface_.extaddr().port, g_kbeSrvConfig.getConfig().externalAddress);
 		break;
 	case CELLAPP_TYPE:
 		(*pBundle).newMessage(CellappInterface::onRegisterNewApp);
 		CellappInterface::onRegisterNewAppArgs11::staticAddToBundle((*pBundle),
-			getUserUID(), getUsername(), BASEAPP_TYPE, componentID_, startGlobalOrder_, startGroupOrder_,
-			networkInterface_.intTcpAddr().ip, networkInterface_.intTcpAddr().port,
-			networkInterface_.extTcpAddr().ip, networkInterface_.extTcpAddr().port, g_kbeSrvConfig.getConfig().externalAddress);
+			getUserUID(), getUsername(), CELLAPP_TYPE, componentID_, startGlobalOrder_, startGroupOrder_,
+			networkInterface_.intaddr().ip, networkInterface_.intaddr().port,
+			networkInterface_.extaddr().ip, networkInterface_.extaddr().port, g_kbeSrvConfig.getConfig().externalAddress);
 		break;
 	default:
 		KBE_ASSERT(false && "no support!\n");
@@ -116,6 +137,9 @@ bool InitProgressHandler::process()
 	if(pChannel == NULL)
 		return true;
 
+	if (!Cellapp::getSingleton().confirmSpacePartitioningMode(pChannel))
+		return true;
+
 	if(Cellapp::getSingleton().idClient().size() == 0)
 		return true;
 
@@ -139,15 +163,16 @@ bool InitProgressHandler::process()
 			const_cast<char*>("i"),
 			0);
 
-		if (pyResult != NULL) {
+		if (pyResult != NULL)
+		{
 			AsyncioHelper::submitCoroutine(pyResult);
 			Py_DECREF(pyResult);
 		}
 		else
 			SCRIPT_ERROR_CHECK();
 
-		Cellapp::getSingleton().dispatchPluginEvent("onInit", false);
-		Cellapp::getSingleton().dispatchPluginEvent("onComponentReady", (g_componentGroupOrder == 1));
+		if (!PluginRuntime::instance().onComponentReady(g_componentGroupOrder == 1))
+			return false;
 
 		return true;
 	}
@@ -210,6 +235,7 @@ bool InitProgressHandler::process()
 
 	if(completed)
 	{
+		Cellapp::getSingleton().markReadyForRestore();
 		delete this;
 		return false;
 	}

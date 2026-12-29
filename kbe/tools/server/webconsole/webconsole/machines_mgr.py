@@ -163,4 +163,3 @@ class MachinesMgr(object):
 
 # 全局变量
 machinesmgr = MachinesMgr()
-

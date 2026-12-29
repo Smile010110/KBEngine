@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "datatypes.h"
@@ -29,12 +47,12 @@ DataTypes::~DataTypes()
 void DataTypes::finalise(void)
 {
 	//DATATYPE_MAP::iterator iter = dataTypes_.begin();
-	//for (; iter != dataTypes_.end(); ++iter)
+	//for (; iter != dataTypes_.end(); ++iter) 
 	//	iter->second->decRef();
 
 	uid_dataTypes_.clear();
-	dataTypeSourceLowerName_.clear();
 	dataTypesLowerName_.clear();
+	dataTypeSourceLowerName_.clear();
 	dataTypes_.clear();
 	dataTypesOrders_.clear();
 
@@ -51,7 +69,8 @@ bool DataTypes::validTypeName(const std::string& typeName)
 	return true;
 }
 
-//-------------------------------------------------------------------------------------
+// 插件类型必须以插件前缀开头并使用大写或下划线分隔，避免污染全局类型命名空间。
+// Plugin types must start with the plugin prefix and use an uppercase or underscore boundary to avoid global name collisions.
 bool DataTypes::validTypeNameWithPrefix(const std::string& typeName, const std::string& prefix)
 {
 	if (typeName.size() <= prefix.size() || typeName.compare(0, prefix.size(), prefix) != 0)
@@ -62,13 +81,15 @@ bool DataTypes::validTypeNameWithPrefix(const std::string& typeName, const std::
 }
 
 //-------------------------------------------------------------------------------------
-bool DataTypes::initialize(const std::string& file)
+bool DataTypes::initialize(std::string file)
 {
 	return initialize(file, "", "");
 }
 
-//-------------------------------------------------------------------------------------
-bool DataTypes::initialize(const std::string& file, const std::string& requiredPrefix, const std::string& sourceName)
+// 使用可选前缀加载类型，普通 1.x assets 继续走空前缀兼容路径。
+// Load types with an optional prefix while keeping ordinary 1.x assets on the empty-prefix path.
+bool DataTypes::initialize(const std::string& file, const std::string& requiredPrefix,
+	const std::string& sourceName)
 {
 	// 初始化一些基础类别
 	addDataType("UINT8",		new IntType<uint8>);
@@ -109,18 +130,15 @@ std::vector< std::string > DataTypes::getBaseTypeNames()
 }
 
 //-------------------------------------------------------------------------------------
-bool DataTypes::loadTypes(const std::string& file)
+bool DataTypes::loadTypes(std::string& file)
 {
 	return loadTypes(file, "", "");
 }
 
 //-------------------------------------------------------------------------------------
-bool DataTypes::loadTypes(const std::string& file, const std::string& requiredPrefix, const std::string& sourceName)
+bool DataTypes::loadTypes(const std::string& file, const std::string& requiredPrefix,
+	const std::string& sourceName)
 {
-	// 允许纯脚本定义，则可能没有这个文件
-	if (access(file.c_str(), 0) != 0)
-		return true;
-
 	SmartPointer<XML> xml(new XML(Resmgr::getSingleton().matchRes(file).c_str()));
 	return loadTypes(xml, requiredPrefix, sourceName.empty() ? file : sourceName);
 }
@@ -132,7 +150,8 @@ bool DataTypes::loadTypes(SmartPointer<XML>& xml)
 }
 
 //-------------------------------------------------------------------------------------
-bool DataTypes::loadTypes(SmartPointer<XML>& xml, const std::string& requiredPrefix, const std::string& sourceName)
+bool DataTypes::loadTypes(SmartPointer<XML>& xml, const std::string& requiredPrefix,
+	const std::string& sourceName)
 {
 	if (xml == NULL || !xml->isGood())
 		return false;
@@ -159,12 +178,10 @@ bool DataTypes::loadTypes(SmartPointer<XML>& xml, const std::string& requiredPre
 			return false;
 		}
 
-		// 插件 types.xml 会传入 requiredPrefix。这里做强约束：插件自定义 Type 必须在命名上归属该插件，
-		// 避免插件类型污染全局 DataTypes 命名空间，也方便 SDK 和日志定位类型来源。
 		if (!requiredPrefix.empty() && !DataTypes::validTypeNameWithPrefix(aliasName, requiredPrefix))
 		{
-			ERROR_MSG(fmt::format("DataTypes::loadTypes: plugin type alias [{}] must be prefix [{}] plus a non-empty suffix, valid examples: [{}ItemData], [{}_ItemData], invalid: [{}], file [{}]\n",
-				aliasName, requiredPrefix, requiredPrefix, requiredPrefix, requiredPrefix, sourceName));
+			ERROR_MSG(fmt::format("DataTypes::loadTypes: plugin type alias [{}] must use prefix [{}], file [{}].\n",
+				aliasName, requiredPrefix, sourceName));
 			return false;
 		}
 
@@ -174,11 +191,9 @@ bool DataTypes::loadTypes(SmartPointer<XML>& xml, const std::string& requiredPre
 			if(type == "FIXED_DICT")
 			{
 				FixedDictType* fixedDict = new FixedDictType;
-
+				
 				if(fixedDict->initialize(xml.get(), childNode, aliasName))
 				{
-					// 插件 Type 会比 assets Type 更早注册；这里必须把重复注册当作加载失败处理，
-					// 否则后续 EntityDef/SDK 可能在已经报错的类型表上继续运行。
 					if (!addDataType(aliasName, fixedDict, sourceName))
 					{
 						delete fixedDict;
@@ -187,9 +202,9 @@ bool DataTypes::loadTypes(SmartPointer<XML>& xml, const std::string& requiredPre
 				}
 				else
 				{
-					ERROR_MSG(fmt::format("DataTypes::loadTypes: parse FIXED_DICT [{}] error!\n",
+					ERROR_MSG(fmt::format("DataTypes::loadTypes: parse FIXED_DICT [{}] error!\n", 
 						aliasName.c_str()));
-
+					
 					delete fixedDict;
 					return false;
 				}
@@ -197,10 +212,9 @@ bool DataTypes::loadTypes(SmartPointer<XML>& xml, const std::string& requiredPre
 			else if(type == "ARRAY")
 			{
 				FixedArrayType* fixedArray = new FixedArrayType;
-
+				
 				if(fixedArray->initialize(xml.get(), childNode, aliasName))
 				{
-					// FIXED_ARRAY 同样需要强制失败，避免插件与 assets 共用别名时静默保留旧定义。
 					if (!addDataType(aliasName, fixedArray, sourceName))
 					{
 						delete fixedArray;
@@ -209,9 +223,9 @@ bool DataTypes::loadTypes(SmartPointer<XML>& xml, const std::string& requiredPre
 				}
 				else
 				{
-					ERROR_MSG(fmt::format("DataTypes::loadTypes: parse ARRAY [{}] error!\n",
+					ERROR_MSG(fmt::format("DataTypes::loadTypes: parse ARRAY [{}] error!\n", 
 						aliasName.c_str()));
-
+					
 					delete fixedArray;
 					return false;
 				}
@@ -221,20 +235,19 @@ bool DataTypes::loadTypes(SmartPointer<XML>& xml, const std::string& requiredPre
 				DataType* dataType = getDataType(type);
 				if(dataType == NULL)
 				{
-					ERROR_MSG(fmt::format("DataTypes::loadTypes: can't fount type {} by alias[{}].\n",
+					ERROR_MSG(fmt::format("DataTypes::loadTypes: can't fount type {} by alias[{}].\n", 
 						type.c_str(), aliasName.c_str()));
-
+					
 					return false;
 				}
 
-				// 普通别名不会新建 DataType 对象，失败时不能 delete dataType，只需要中止加载。
 				if (!addDataType(aliasName, dataType, sourceName))
 					return false;
 			}
 		}
 	}
 	XML_FOR_END(node);
-
+	
 	return true;
 }
 
@@ -244,20 +257,18 @@ bool DataTypes::addDataType(std::string name, DataType* dataType)
 	return addDataType(name, dataType, "");
 }
 
-//-------------------------------------------------------------------------------------
+// 注册类型别名时记录来源并在重复名称时原子失败，避免插件 schema 污染后继续生成协议。
+// Record the type source and fail atomically on duplicate aliases so plugin schemas cannot continue with a corrupted protocol table.
 bool DataTypes::addDataType(std::string name, DataType* dataType, const std::string& sourceName)
 {
 	std::string lowername = name;
-	std::transform(lowername.begin(), lowername.end(), lowername.begin(), tolower);
+	std::transform(lowername.begin(), lowername.end(), lowername.begin(), tolower);	
 
 	DATATYPE_MAP::iterator iter = dataTypesLowerName_.find(lowername);
 	if (iter != dataTypesLowerName_.end())
-	{
-		std::map<std::string, std::string>::iterator sourceIter = dataTypeSourceLowerName_.find(lowername);
-		std::string oldSource = sourceIter == dataTypeSourceLowerName_.end() || sourceIter->second.empty() ? "unknown" : sourceIter->second;
-		std::string newSource = sourceName.empty() ? "unknown" : sourceName;
-		ERROR_MSG(fmt::format("DataTypes::addDataType(name): type [{}] already exists, oldSource=[{}], newSource=[{}].\n",
-			name, oldSource, newSource));
+	{ 
+		ERROR_MSG(fmt::format("DataTypes::addDataType(name): type [{}] already exists, source=[{}].\n",
+			name, sourceName.empty() ? "unknown" : sourceName));
 		return false;
 	}
 
@@ -272,8 +283,8 @@ bool DataTypes::addDataType(std::string name, DataType* dataType, const std::str
 
 	if(g_debugEntity)
 	{
-		DEBUG_MSG(fmt::format("DataTypes::addDataType(name): {:p} name={}, aliasName={}, uid={}.\n",
-			(void*)dataType, name, dataType->aliasName(), dataType->id()));
+		DEBUG_MSG(fmt::format("DataTypes::addDataType(name): {:p} name={}, aliasName={}, uid={}, source={}.\n",
+			(void*)dataType, name, dataType->aliasName(), dataType->id(), sourceName));
 	}
 
 	return true;
@@ -293,7 +304,7 @@ bool DataTypes::addDataType(DATATYPE_UID uid, DataType* dataType)
 
 	if(g_debugEntity)
 	{
-		DEBUG_MSG(fmt::format("DataTypes::addDataType(uid): {:p} aliasName={}, uid={}.\n",
+		DEBUG_MSG(fmt::format("DataTypes::addDataType(uid): {:p} aliasName={}, uid={}.\n", 
 			(void*)dataType, dataType->aliasName(), uid));
 	}
 
@@ -325,14 +336,11 @@ void DataTypes::delDataType(std::string name)
 DataType* DataTypes::getDataType(std::string name, bool notFoundOutError)
 {
 	DATATYPE_MAP::iterator iter = dataTypes_.find(name);
-	if (iter != dataTypes_.end())
+	if (iter != dataTypes_.end()) 
 		return iter->second.get();
 
 	if (notFoundOutError)
-	{
 		ERROR_MSG(fmt::format("DataTypes::getDataType:not found type {}.\n", name.c_str()));
-	}
-
 	return NULL;
 }
 
@@ -340,14 +348,11 @@ DataType* DataTypes::getDataType(std::string name, bool notFoundOutError)
 DataType* DataTypes::getDataType(const char* name, bool notFoundOutError)
 {
 	DATATYPE_MAP::iterator iter = dataTypes_.find(name);
-	if (iter != dataTypes_.end())
+	if (iter != dataTypes_.end()) 
 		return iter->second.get();
 
 	if (notFoundOutError)
-	{
 		ERROR_MSG(fmt::format("DataTypes::getDataType:not found type {}.\n", name));
-	}
-
 	return NULL;
 }
 
@@ -355,7 +360,7 @@ DataType* DataTypes::getDataType(const char* name, bool notFoundOutError)
 DataType* DataTypes::getDataType(DATATYPE_UID uid)
 {
 	UID_DATATYPE_MAP::iterator iter = uid_dataTypes_.find(uid);
-	if (iter != uid_dataTypes_.end())
+	if (iter != uid_dataTypes_.end()) 
 		return iter->second;
 
 	ERROR_MSG(fmt::format("DataTypes::getDataType:not found type {}.\n", uid));

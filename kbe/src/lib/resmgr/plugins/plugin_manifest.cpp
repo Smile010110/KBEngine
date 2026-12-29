@@ -1,5 +1,3 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved.
-
 #include "resmgr/plugins/plugin_manifest.h"
 #include "helper/debug_helper.h"
 

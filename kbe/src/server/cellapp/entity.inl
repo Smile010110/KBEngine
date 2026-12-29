@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 namespace KBEngine{
@@ -6,7 +24,7 @@ namespace KBEngine{
 //-------------------------------------------------------------------------------------
 INLINE bool Entity::isWitnessed(void) const
 { 
-	return witnesses_count_ > 0; 
+	return witnesses_count_ > 0 || boundaryWitnessed_;
 }
 
 //-------------------------------------------------------------------------------------
@@ -16,7 +34,7 @@ INLINE bool Entity::hasWitness(void) const
 }
 
 //-------------------------------------------------------------------------------------
-INLINE const std::list<ENTITY_ID>&	Entity::witnesses()
+INLINE const Entity::WITNESS_IDS& Entity::witnesses()
 {
 	return witnesses_;
 }
@@ -46,11 +64,18 @@ INLINE void Entity::topSpeed(float speed)
 }
 
 //-------------------------------------------------------------------------------------
-INLINE void Entity::position(const Position3D& pos)
-{ 
+INLINE bool Entity::isSamePosition(const Position3D& pos, bool exact) const
+{
+	if (exact)
+		return pos == position_;
 	Vector3 movement = pos - position_;
+	// 脚本整组赋值和移动控制器共用阈值，热路径只比较距离平方。
+	return KBEVec3LengthSq(&movement) < 0.0004f * 0.0004f;
+}
 
-	if(KBEVec3Length(&movement) < 0.0004f)
+INLINE void Entity::position(const Position3D& pos, bool exact)
+{
+	if (isSamePosition(pos, exact))
 		return;
 		
 	position_ = pos; 
@@ -86,15 +111,15 @@ INLINE EntityCall* Entity::baseEntityCall() const
 }
 
 //-------------------------------------------------------------------------------------
-INLINE void Entity::baseEntityCall(EntityCall* entityCall)
+INLINE void Entity::baseEntityCall(EntityCall* entitycall)
 { 
-	baseEntityCall_ = entityCall; 
+	baseEntityCall_ = entitycall; 
 }
 
 //-------------------------------------------------------------------------------------
-INLINE void Entity::clientEntityCall(EntityCall* entityCall)
+INLINE void Entity::clientEntityCall(EntityCall* entitycall)
 {
-	clientEntityCall_ = entityCall; 
+	clientEntityCall_ = entitycall; 
 }
 
 //-------------------------------------------------------------------------------------
@@ -163,6 +188,23 @@ INLINE void Entity::ghostCell(COMPONENT_ID cellID)
 	ghostCell_ = cellID; 
 }
 
+INLINE uint64 Entity::routingEpoch(void) const
+{
+	return routingEpoch_;
+}
+
+//-------------------------------------------------------------------------------------
+INLINE COMPONENT_ID Entity::migrationRelayCell(void) const
+{
+	return migrationRelayCell_;
+}
+
+//-------------------------------------------------------------------------------------
+INLINE void Entity::migrationRelayCell(COMPONENT_ID cellID)
+{
+	migrationRelayCell_ = cellID;
+}
+
 //-------------------------------------------------------------------------------------
 INLINE SPACE_ENTITIES::size_type Entity::spaceEntityIdx() const
 {
@@ -216,7 +258,6 @@ INLINE bool Entity::isOnGround() const
 {
 	return isOnGround_;
 }
-
 
 //-------------------------------------------------------------------------------------
 INLINE void Entity::isOnNavigate(bool v)
@@ -292,10 +333,10 @@ INLINE void Entity::setDirty(uint32* digest)
 //-------------------------------------------------------------------------------------
 INLINE bool Entity::isDirty() const
 {
-	return persistentDigest_[0] == 0 && 
-		persistentDigest_[1] == 0 && 
-		persistentDigest_[2] == 0 && 
-		persistentDigest_[3] == 0 && 
+	return persistentDigest_[0] == 0 &&
+		persistentDigest_[1] == 0 &&
+		persistentDigest_[2] == 0 &&
+		persistentDigest_[3] == 0 &&
 		persistentDigest_[4] == 0;
 }
 

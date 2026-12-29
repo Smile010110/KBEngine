@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #if defined(DEFINE_IN_INTERFACE)
@@ -100,11 +118,17 @@ NETWORK_INTERFACE_DECLARE_BEGIN(MachineInterface)
 	// 关闭服务器
 	MACHINE_MESSAGE_DECLARE_STREAM(killserver,						NETWORK_VARIABLE_MESSAGE)
 
-	// 设置flags
+	// 设置 BaseApp/CellApp 运行标志
 	MACHINE_MESSAGE_DECLARE_STREAM(setflags,						NETWORK_VARIABLE_MESSAGE)
 
 	// 请求强制杀死当前app
 	MACHINE_MESSAGE_DECLARE_STREAM(reqKillServer,					NETWORK_VARIABLE_MESSAGE)
+
+	// 请求查询 Watcher 数据，与其他 ServerApp 组件共用内部控制面协议。
+	// Query Watcher data through the same internal control-plane protocol as other ServerApp components.
+	MACHINE_MESSAGE_DECLARE_STREAM(queryWatcher,					NETWORK_VARIABLE_MESSAGE)
+
+	MACHINE_MESSAGE_DECLARE_STREAM(checkCellProcess, NETWORK_VARIABLE_MESSAGE)
 
 NETWORK_INTERFACE_DECLARE_END()
 

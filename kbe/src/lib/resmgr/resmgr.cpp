@@ -1,8 +1,31 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "resmgr.h"
 #include "helper/watcher.h"
 #include "thread/threadguard.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <filesystem>
 
 #if KBE_PLATFORM != PLATFORM_WIN32
 #include <unistd.h>
@@ -132,6 +155,33 @@ void Resmgr::updatePaths()
 }
 
 //-------------------------------------------------------------------------------------
+void Resmgr::detectPythonVenv()
+{
+	if (!kb_env_.venv_path.empty())
+		return;
+
+	/*
+		只在已解析的资产根目录中检查两个约定名称，避免递归扫描选中缓存或无关工作区。
+		Check only the two conventional names under the resolved asset root so recursive scanning cannot select caches or unrelated workspaces.
+	*/
+	std::string assetRoot = getPyUserAssetsPath();
+	strutil::kbe_replace(assetRoot, "\\", "/");
+	if (!assetRoot.empty() && assetRoot[assetRoot.size() - 1] != '/')
+		assetRoot += "/";
+
+	const char* candidateNames[] = { ".venv", "venv" };
+	for (size_t index = 0; index < sizeof(candidateNames) / sizeof(candidateNames[0]); ++index)
+	{
+		const std::string candidate = assetRoot + candidateNames[index];
+		if (access((candidate + "/pyvenv.cfg").c_str(), 0) == 0)
+		{
+			kb_env_.venv_path = candidate;
+			return;
+		}
+	}
+}
+
+//-------------------------------------------------------------------------------------
 bool Resmgr::initialize()
 {
 	//if(isInit())
@@ -141,7 +191,7 @@ bool Resmgr::initialize()
 	kb_env_.root_path		= getenv("KBE_ROOT") == NULL ? "" : getenv("KBE_ROOT");
 	kb_env_.res_path		= getenv("KBE_RES_PATH") == NULL ? "" : getenv("KBE_RES_PATH"); 
 	kb_env_.bin_path		= getenv("KBE_BIN_PATH") == NULL ? "" : getenv("KBE_BIN_PATH"); 
-	kb_env_.venv_path		= getenv("KBE_VENV_PATH") == NULL ? "" : getenv("KBE_VENV_PATH"); 
+	kb_env_.venv_path		= getenv("KBE_VENV_PATH") == NULL ? "" : getenv("KBE_VENV_PATH");
 
 	//kb_env_.root			= "/home/kbengine/";
 	//kb_env_.res_path		= "/home/kbengine/kbe/res/;/home/kbengine/assets/;/home/kbengine/assets/scripts/;/home/kbengine/assets/res/"; 
@@ -152,6 +202,7 @@ bool Resmgr::initialize()
 		autoSetPaths();
 
 	updatePaths();
+	detectPythonVenv();
 
 	if(getPySysResPath() == "" || getPyUserResPath() == "" || getPyUserScriptsPath() == "")
 	{
@@ -296,7 +347,7 @@ bool Resmgr::listPathRes(std::wstring path, const std::wstring& extendName, std:
 
 		struct stat s;
 		char pathstrtmp[MAX_PATH * 2];
-		sprintf(pathstrtmp, "%s%s", pathstr, filename->d_name);
+		std::snprintf(pathstrtmp, sizeof(pathstrtmp), "%s%s", pathstr, filename->d_name);
 		lstat(pathstrtmp, &s);
 
 		if (S_ISDIR(s.st_mode))
@@ -496,12 +547,35 @@ std::string Resmgr::getPyUserScriptsPath()
 
 	if (path == "")
 	{
-		path = getPyUserResPath();
+		if (isKBEngineNexAssets())
+		{
+			// Nex 脚本根目录以实际命中的 entities.xml 为准，避免依赖 KBE_RES_PATH 中 res 目录的排列顺序。
+			// Resolve the Nex script root from the matched entities.xml so it does not depend on res-directory ordering in KBE_RES_PATH.
+			path = matchRes("entities.xml");
+			strutil::kbe_replace(path, "\\", "/");
+			std::string::size_type separator = path.rfind('/');
+			path = separator == std::string::npos ? "" : path.substr(0, separator + 1);
+		}
+		else
+		{
+			// 1.x 资源从用户 res 目录回到 assets 根目录，再进入 scripts；找不到标准 res 后缀时保留兼容回退。
+			// Legacy 1.x assets step from the user res directory to the asset root and then scripts, with a compatibility fallback for nonstandard paths.
+			path = getPyUserResPath();
+			strutil::kbe_replace(path, "\\", "/");
+			while (!path.empty() && path[path.size() - 1] == '/')
+				path.erase(path.size() - 1);
 
-		std::string::size_type pos = path.rfind("res");
-		path.erase(pos, path.size() - pos);
-		// path += "scripts/";
-		if(!isKBEngineNexAssets()) {
+			const std::string resSuffix = "/res";
+			if (path.size() >= resSuffix.size() &&
+				path.compare(path.size() - resSuffix.size(), resSuffix.size(), resSuffix) == 0)
+			{
+				path.erase(path.size() - resSuffix.size() + 1);
+			}
+			else if (!path.empty())
+			{
+				path += "/";
+			}
+
 			path += "scripts/";
 		}
 	}
@@ -575,12 +649,34 @@ std::string Resmgr::getPyUserAssetsPath()
 	return path;
 }
 
+// Nex 资源把 entities.xml 和 entity_defs 直接放在资源根目录，1.x 资源则放在 scripts 子目录。
+// Nex resources place entities.xml and entity_defs at the asset root, while 1.x resources keep them below scripts.
+bool Resmgr::isKBEngineNexAssets()
+{
+	std::string entityPath = matchRes("entities.xml");
+	if (entityPath == "entities.xml")
+		return false;
+
+	std::transform(entityPath.begin(), entityPath.end(), entityPath.begin(),
+		[](unsigned char value) { return static_cast<char>(std::tolower(value)); });
+
+	const std::string legacySuffix = "scripts/entities.xml";
+	if (entityPath.size() >= legacySuffix.size() &&
+		entityPath.compare(entityPath.size() - legacySuffix.size(),
+			legacySuffix.size(), legacySuffix) == 0)
+	{
+		return false;
+	}
+
+	return true;
+}
+
 //-------------------------------------------------------------------------------------
 ResourceObjectPtr Resmgr::openResource(const char* res, const char* model, uint32 flags)
 {
 	std::string respath = matchRes(res);
 
-	if(Resmgr::respool_checktick == 0)
+	if (respool_checktick == 0 || respool_timeout == 0 || respool_buffersize == 0)
 	{
 		return new FileObject(respath.c_str(), flags, model);
 	}
@@ -589,9 +685,15 @@ ResourceObjectPtr Resmgr::openResource(const char* res, const char* model, uint3
 	KBEUnordered_map< std::string, ResourceObjectPtr >::iterator iter = respool_.find(respath);
 	if(iter == respool_.end())
 	{
-		FileObject* fobj = new FileObject(respath.c_str(), flags, model);
-		respool_[respath] = fobj;
-		fobj->update();
+		ResourceObjectPtr fobj = new FileObject(respath.c_str(), flags, model);
+		if (!fobj->valid())
+			return fobj;
+
+		// 只在首次入池时检查大小，无法取得大小或超限的文件仍可由本次调用使用。
+		std::error_code error;
+		const auto size = std::filesystem::file_size(respath, error);
+		if (!error && size <= uint64(respool_buffersize) * 1024)
+			respool_[respath] = fobj;
 		return fobj;
 	}
 
@@ -624,31 +726,4 @@ void Resmgr::handleTimeout(TimerHandle handle, void * arg)
 }
 
 //-------------------------------------------------------------------------------------		
-
-
-bool Resmgr::isKBEngineNexAssets()
-{
-	// 1. 获取 entities.xml 的路径
-	std::string respath = matchRes("entities.xml");
-
-	// 2. 转小写，方便忽略大小写比较
-	std::string lowerRespath = respath;
-	std::transform(lowerRespath.begin(), lowerRespath.end(), lowerRespath.begin(),
-		[](unsigned char c) { return std::tolower(c); });
-
-	// 3. 需要判断的后缀
-	const std::string suffix = "scripts/entities.xml";
-
-	// 4. 如果是以 scripts/entities.xml 结尾 → 返回 false
-	if (lowerRespath.size() >= suffix.size() &&
-		lowerRespath.compare(lowerRespath.size() - suffix.size(), suffix.size(), suffix) == 0)
-	{
-		return false;
-	}
-
-	// 5. 否则返回 true
-	return true;
-}
-
-
 }

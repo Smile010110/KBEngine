@@ -3,7 +3,7 @@
 {% block extrastyle %}
 <link href="{% static 'css/admin_style.css' %}" rel="stylesheet">
 {% endblock %}
-  
+
 {% block content %}
 
 <div class="row placeholders machines-all-block">
@@ -20,7 +20,7 @@
       </tr>
     </thead>
     <tbody>
-    
+
     {% for machine in KBEMachines %}
     <tr>
       <td><a href="?target={{ machine.intaddr }}">{{ machine.intaddr }}</a></td>
@@ -33,7 +33,7 @@
     </tr>
     {% endfor %}
       </tbody>
-    
+
   </table>
   <div></div>
 </div>

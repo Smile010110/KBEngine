@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_ENTITYGARBAGES_H
 #define KBE_ENTITYGARBAGES_H
@@ -60,13 +78,12 @@ public:
 	/** 
 		暴露一些字典方法给python 
 	*/
-	DECLARE_PY_MOTHOD_ARG1(pyHas_key, ENTITY_ID);
-	DECLARE_PY_MOTHOD_ARG0(pyKeys);
-	DECLARE_PY_MOTHOD_ARG0(pyValues);
-	DECLARE_PY_MOTHOD_ARG0(pyItems);
+	PyObject* pyHas_key(ENTITY_ID);
+	PyObject* pyKeys();
+	PyObject* pyValues();
+	PyObject* pyItems();
 	
-	static PyObject* __py_pyGet(PyObject * self, 
-		PyObject * args, PyObject* kwds);
+	static PyObject* __py_pyGet(PyObject * self, const script::Args& args);
 
 	/** 
 		map操作函数相关 
@@ -122,11 +139,11 @@ PySequenceMethods EntityGarbages<T>::mappingSequenceMethods =
 };
 
 TEMPLATE_SCRIPT_METHOD_DECLARE_BEGIN(template<typename T>, EntityGarbages<T>, EntityGarbages)
-SCRIPT_METHOD_DECLARE("has_key",			pyHas_key,		METH_VARARGS,		0)
-SCRIPT_METHOD_DECLARE("keys",				pyKeys,			METH_VARARGS,		0)
-SCRIPT_METHOD_DECLARE("values",				pyValues,		METH_VARARGS,		0)
-SCRIPT_METHOD_DECLARE("items",				pyItems,		METH_VARARGS,		0)
-SCRIPT_METHOD_DECLARE("get",				pyGet,			METH_VARARGS,		0)
+SCRIPT_TYPED_METHOD("has_key", pyHas_key, has_key)
+SCRIPT_NOARGS_METHOD("keys", pyKeys)
+SCRIPT_NOARGS_METHOD("values", pyValues)
+SCRIPT_NOARGS_METHOD("items", pyItems)
+SCRIPT_FAST_METHOD("get", __py_pyGet)
 SCRIPT_METHOD_DECLARE_END()
 
 TEMPLATE_SCRIPT_MEMBER_DECLARE_BEGIN(template<typename T>, EntityGarbages<T>, EntityGarbages)
@@ -140,7 +157,7 @@ TEMPLATE_SCRIPT_INIT(template<typename T>, EntityGarbages<T>, EntityGarbages, 0,
 template<typename T>
 int EntityGarbages<T>::mp_length(PyObject * self)
 {
-	return static_cast<int>(static_cast<EntityGarbages*>(self)->getEntities().size());
+	return (int)static_cast<EntityGarbages*>(self)->getEntities().size();
 }
 	
 //-------------------------------------------------------------------------------------
@@ -247,15 +264,13 @@ PyObject* EntityGarbages<T>::pyItems()
 
 //-------------------------------------------------------------------------------------
 template<typename T>
-PyObject* EntityGarbages<T>::__py_pyGet(PyObject* self, PyObject * args, PyObject* kwds)
+PyObject* EntityGarbages<T>::__py_pyGet(PyObject* self, const script::Args& args)
 {
 	EntityGarbages* lpEntities = static_cast<EntityGarbages*>(self);
 	PyObject * pDefault = Py_None;
 	ENTITY_ID id = 0;
-	if (!PyArg_ParseTuple( args, "i|O", &id, &pDefault))
-	{
-		return NULL;
-	}
+	if (!args.parse(script::sig::get, &id, &pDefault))
+		return nullptr;
 
 	PyObject* pEntity = lpEntities->find(id);
 
@@ -275,7 +290,13 @@ void EntityGarbages<T>::add(ENTITY_ID id, T* entity)
 	ENTITYS_MAP::const_iterator iter = _entities.find(id);
 	if(iter != _entities.end())
 	{
-		ERROR_MSG(fmt::format("EntityGarbages::add: entityID:{} has exist\n.", id));
+		// This container is leak diagnostics, not entity ownership. A new generation may reuse
+		// an ID while Python still retains the older destroyed object; keep tracking the oldest
+		// generation without replacing its pointer, and report the diagnostic limitation once.
+		// 该容器只用于泄漏诊断，不拥有 Entity。同一 ID 的新一代对象可能在旧销毁对象仍被
+		// Python 引用时出现；保留最老一代指针，避免覆盖后被旧析构误删，并仅提示诊断局限。
+		WARNING_MSG(fmt::format(
+			"EntityGarbages::add: entityID:{} already tracks an older generation.\n", id));
 		return;
 	}
 

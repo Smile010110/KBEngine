@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #ifndef KBE_CLIENT_APP_H
@@ -63,15 +81,25 @@ public:
 	virtual bool initializeBegin();
 	virtual bool inInitialize(){ return true; }
 	virtual bool initializeEnd();
-	virtual void finalise();
+	virtual void finalise() override;
 	virtual bool run();
 	
-	virtual void reset(void);
+	virtual void reset(void) override;
 
 	virtual int processOnce(bool shouldIdle = false);
 
 	virtual bool installPyModules();
 	virtual void onInstallPyModules(){};
+	virtual void recordPythonPerformanceLatency(uint64 startNs, uint64 endNs);
+	virtual void recordPythonPerformanceTransaction(
+		uint64 requestID,
+		uint64 clientStartedNs,
+		uint64 baseReceivedNs,
+		uint64 cellReceivedNs,
+		uint64 baseReturnedNs,
+		uint64 clientCompletedNs);
+	virtual void recordPythonPerformanceProbeTimeout(uint64 requestID);
+	virtual void recordPythonPerformanceProbeInvalidResponse(uint64 requestID);
 	virtual bool uninstallPyModules();
 	virtual bool uninstallPyScript();
 	virtual bool installEntityDef();
@@ -84,7 +112,7 @@ public:
 
 	const char* name(){return COMPONENT_NAME_EX(componentType_);}
 	
-	virtual void handleTimeout(TimerHandle, void * pUser);
+	virtual void handleTimeout(TimerHandle, void * pUser) override;
 	virtual void handleGameTick();
 
 	void shutDown();
@@ -103,6 +131,7 @@ public:
 
 	Network::EventDispatcher & dispatcher()				{ return dispatcher_; }
 	Network::NetworkInterface & networkInterface()		{ return networkInterface_; }
+	const Network::NetworkInterface & networkInterface() const { return networkInterface_; }
 
 	COMPONENT_ID componentID() const	{ return componentID_; }
 	COMPONENT_TYPE componentType() const	{ return componentType_; }
@@ -112,38 +141,42 @@ public:
 
 	static PyObject* __py_getAppPublish(PyObject* self, PyObject* args);
 	static PyObject* __py_getPlayer(PyObject* self, PyObject* args);
-	static PyObject* __py_fireEvent(PyObject* self, PyObject* args);
+	static PyObject* __py_fireEvent(PyObject* self, const script::Args& args);
+	static PyObject* __py_recordPerformanceLatency(PyObject* self, const script::Args& args);
+	static PyObject* __py_recordPerformanceTransaction(PyObject* self, const script::Args& args);
+	static PyObject* __py_recordPerformanceProbeTimeout(PyObject* self, const script::Args& args);
+	static PyObject* __py_recordPerformanceProbeInvalidResponse(PyObject* self, const script::Args& args);
 
-	virtual void onServerClosed();
+	virtual void onServerClosed() override;
 
 	/**
 		设置脚本输出类型前缀
 	*/
-	static PyObject* __py_setScriptLogType(PyObject* self, PyObject* args);
+	static PyObject* __py_setScriptLogType(PyObject* self, const script::Args& args);
 
-	virtual void onChannelTimeOut(Network::Channel * pChannel);
-	virtual void onChannelDeregister(Network::Channel * pChannel);
+	virtual void onChannelTimeOut(Network::Channel * pChannel) override;
+	virtual void onChannelDeregister(Network::Channel * pChannel) override;
 
 	virtual void onHelloCB_(Network::Channel* pChannel, const std::string& verInfo,
 		const std::string& scriptVerInfo, const std::string& protocolMD5, 
-		const std::string& entityDefMD5, COMPONENT_TYPE componentType);
+		const std::string& entityDefMD5, COMPONENT_TYPE componentType) override;
 
 	/** 网络接口
 		和服务端的版本不匹配
 	*/
-	virtual void onVersionNotMatch(Network::Channel* pChannel, MemoryStream& s);
+	virtual void onVersionNotMatch(Network::Channel* pChannel, MemoryStream& s) override;
 
 	/** 网络接口
 		和服务端的脚本层版本不匹配
 	*/
-	virtual void onScriptVersionNotMatch(Network::Channel* pChannel, MemoryStream& s);
+	virtual void onScriptVersionNotMatch(Network::Channel* pChannel, MemoryStream& s) override;
 
 	/** 网络接口
 	   登录成功
 	   @ip: 服务器ip地址
 	   @port: 服务器端口
 	*/
-	virtual void onLoginSuccessfully(Network::Channel * pChannel, MemoryStream& s);
+	virtual void onLoginSuccessfully(Network::Channel * pChannel, MemoryStream& s) override;
 
 	/** 网络接口
 	   登录失败回调
@@ -151,7 +184,7 @@ public:
 									NETWORK_ERR_SRV_OVERLOAD:服务器负载过重, 
 									NETWORK_ERR_NAME_PASSWORD:用户名或者密码不正确
 	*/
-	virtual void onLoginFailed(Network::Channel * pChannel, MemoryStream& s);
+	virtual void onLoginFailed(Network::Channel * pChannel, MemoryStream& s) override;
 
 	/** 网络接口
 	   登录失败回调
@@ -159,47 +192,47 @@ public:
 									NETWORK_ERR_ILLEGAL_LOGIN:非法登录, 
 									NETWORK_ERR_NAME_PASSWORD:用户名或者密码不正确
 	*/
-	virtual void onLoginBaseappFailed(Network::Channel * pChannel, SERVER_ERROR_CODE failedcode);
-	virtual void onReloginBaseappFailed(Network::Channel * pChannel, SERVER_ERROR_CODE failedcode);
+	virtual void onLoginBaseappFailed(Network::Channel * pChannel, SERVER_ERROR_CODE failedcode) override;
+	virtual void onReloginBaseappFailed(Network::Channel * pChannel, SERVER_ERROR_CODE failedcode) override;
 
 	/** 网络接口
 	   重登陆baseapp成功
 	*/
-	virtual void onReloginBaseappSuccessfully(Network::Channel * pChannel, MemoryStream& s);
+	virtual void onReloginBaseappSuccessfully(Network::Channel * pChannel, MemoryStream& s) override;
 
-	virtual void onTargetChanged();
+	virtual void onTargetChanged() override;
 
 	/** 
 		服务端添加了某个space的几何映射
 	*/
-	virtual void onAddSpaceGeometryMapping(SPACE_ID spaceID, std::string& respath);
+	virtual void onAddSpaceGeometryMapping(SPACE_ID spaceID, const std::string& respath) override;
 
-	static PyObject* __py_GetSpaceData(PyObject *self, PyObject* args)
+	static PyObject* __py_GetSpaceData(PyObject *self, const script::Args& args)
 	{
 		return ClientObjectBase::__py_GetSpaceData(&ClientApp::getSingleton(), args);	
 	}
 
-	static PyObject* __py_callback(PyObject *self, PyObject* args)
+	static PyObject* __py_callback(PyObject *self, const script::Args& args)
 	{
 		return ClientObjectBase::__py_callback(&ClientApp::getSingleton(), args);	
 	}
 
-	static PyObject* __py_cancelCallback(PyObject *self, PyObject* args)
+	static PyObject* __py_cancelCallback(PyObject *self, const script::Args& args)
 	{
 		return ClientObjectBase::__py_cancelCallback(&ClientApp::getSingleton(), args);	
 	}
 
-	static PyObject* __py_getWatcher(PyObject *self, PyObject* args)
+	static PyObject* __py_getWatcher(PyObject *self, const script::Args& args)
 	{
 		return ClientObjectBase::__py_getWatcher(&ClientApp::getSingleton(), args);	
 	}
 
-	static PyObject* __py_getWatcherDir(PyObject *self, PyObject* args)
+	static PyObject* __py_getWatcherDir(PyObject *self, const script::Args& args)
 	{
 		return ClientObjectBase::__py_getWatcherDir(&ClientApp::getSingleton(), args);	
 	}
 
-	static PyObject* __py_disconnect(PyObject *self, PyObject* args)
+	static PyObject* __py_disconnect(PyObject *self, const script::Args& args)
 	{
 		return ClientObjectBase::__py_disconnect(&ClientApp::getSingleton(), args);	
 	}
@@ -207,29 +240,32 @@ public:
 	/**
 		通过相对路径获取资源的全路径
 	*/
-	static PyObject* __py_getResFullPath(PyObject* self, PyObject* args);
+	static PyObject* __py_getResFullPath(PyObject* self, const script::Args& args);
 
 	/**
 		通过相对路径判断资源是否存在
 	*/
-	static PyObject* __py_hasRes(PyObject* self, PyObject* args);
+	static PyObject* __py_hasRes(PyObject* self, const script::Args& args);
 
 	/**
 		open文件
 	*/
-	static PyObject* __py_kbeOpen(PyObject* self, PyObject* args);
+	static PyObject* __py_kbeOpen(PyObject* self, const script::Args& args);
 
 	/**
 		列出目录下所有文件
 	*/
-	static PyObject* __py_listPathRes(PyObject* self, PyObject* args);
+	static PyObject* __py_listPathRes(PyObject* self, const script::Args& args);
 
 	/**
 		匹配相对路径获得全路径
 	*/
-	static PyObject* __py_matchPath(PyObject* self, PyObject* args);
+	static PyObject* __py_matchPath(PyObject* self, const script::Args& args);
 
 protected:
+	// Bots 需要先通知脚本，再释放各客户端；共用资源释放不重复调用 onFinish。
+	void finaliseClientResources();
+
 	KBEngine::script::Script*								pScript_;
 	std::vector<PyTypeObject*>								scriptBaseTypes_;
 

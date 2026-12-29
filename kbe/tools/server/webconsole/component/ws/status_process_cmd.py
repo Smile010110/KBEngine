@@ -29,12 +29,12 @@ class CSData(object):
             self.Component_Status.clearCSData()
             self.Component_Status.requireQueryCS()
 
-    def close(self): 
-        if self.wsInst: 
+    def close(self):
+        if self.wsInst:
             self.wsInst.close()
         self.wsInst = None
-        
-        
+
+
 class StatusProcessCmdConsumer(AsyncWebsocketConsumer):
     def __init__(self, *args, **kwargs):
         super().__init__(args, kwargs)
@@ -67,11 +67,11 @@ class StatusProcessCmdConsumer(AsyncWebsocketConsumer):
 
 
     async def disconnect(self, close_code):
-        
+
         if hasattr(self, "console"):
             if self.console:
                 await self.console.close()
-            
+
         # 取消后台任务
         if hasattr(self, "console_task"):
             self.console_task.cancel()

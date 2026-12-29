@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "script.h"
 #include "pyurl.h"
@@ -10,7 +28,42 @@
 namespace KBEngine{ namespace script {
 
 bool PyUrl::isInit = false;
-std::map<PyObject*, PyObjectPtr> PyUrl::pyCallbacks;
+std::map<const Network::Http::Request*, PyObjectPtr> PyUrl::pyCallbacks;
+
+namespace
+{
+bool parseHeaders(PyObject* pyHeaders, std::map<std::string, std::string>& headers)
+{
+	if (!PyDict_Check(pyHeaders))
+	{
+		PyErr_SetString(PyExc_TypeError, "KBEngine.urlopen: headers must be a dict[str, str]");
+		return false;
+	}
+
+	PyObject* key = NULL;
+	PyObject* value = NULL;
+	Py_ssize_t pos = 0;
+	while (PyDict_Next(pyHeaders, &pos, &key, &value))
+	{
+		if (!PyUnicode_Check(key) || !PyUnicode_Check(value))
+		{
+			PyErr_SetString(PyExc_TypeError, "KBEngine.urlopen: header names and values must be str");
+			return false;
+		}
+
+		// UTF-8转换仍可能因内存错误失败，不能把NULL传给std::string构造函数。
+		// UTF-8 conversion can still fail on allocation, so NULL must never reach a std::string constructor.
+		const char* headerName = PyUnicode_AsUTF8(key);
+		const char* headerValue = PyUnicode_AsUTF8(value);
+		if (!headerName || !headerValue)
+			return false;
+
+		headers[headerName] = headerValue;
+	}
+
+	return true;
+}
+}
 
 //-------------------------------------------------------------------------------------
 bool PyUrl::initialize(Script* pScript)
@@ -21,7 +74,7 @@ bool PyUrl::initialize(Script* pScript)
 	isInit = true;
 
 	// 注册产生uuid方法到py
-	APPEND_SCRIPT_MODULE_METHOD(pScript->getModule(),	urlopen,	__py_urlopen,	METH_VARARGS,	0);
+	APPEND_SCRIPT_FAST_METHOD(pScript->getModule(), urlopen, __py_urlopen);
 	return isInit;
 }
 
@@ -41,7 +94,18 @@ void PyUrl::onHttpCallback(bool success, const Network::Http::Request& pRequest,
 	if (!isInit)
 		return;
 
-	KBE_ASSERT(pRequest.getUserargs());
+	std::map<const Network::Http::Request*, PyObjectPtr>::iterator callbackIter =
+		pyCallbacks.find(&pRequest);
+	if (callbackIter == pyCallbacks.end())
+	{
+		ERROR_MSG("PyUrl::onHttpCallback: request callback is no longer registered.\n");
+		return;
+	}
+
+	// 本地强引用覆盖Python回调重入finalise()的情况，注册项可在调用前安全移除。
+	// A local strong reference covers reentrant finalise() calls, allowing the registry entry to be removed before invocation.
+	PyObjectPtr pyCallback = callbackIter->second;
+	pyCallbacks.erase(callbackIter);
 
 	// httpcode, data, headers, opt_success, url 
 	PyObject* pyargs = PyTuple_New(5);
@@ -52,7 +116,7 @@ void PyUrl::onHttpCallback(bool success, const Network::Http::Request& pRequest,
 	PyTuple_SET_ITEM(pyargs, 3, PyBool_FromLong(success));
 	PyTuple_SET_ITEM(pyargs, 4, PyUnicode_FromString(pRequest.url()));
 
-	PyObject* pyRet = PyObject_CallObject((PyObject*)pRequest.getUserargs(), pyargs);
+	PyObject* pyRet = PyObject_CallObject(pyCallback.get(), pyargs);
 	if (pyRet == NULL)
 	{
 		SCRIPT_ERROR_CHECK();
@@ -63,145 +127,49 @@ void PyUrl::onHttpCallback(bool success, const Network::Http::Request& pRequest,
 	}
 
 	Py_DECREF(pyargs);
-	pyCallbacks.erase((PyObject*)pRequest.getUserargs());
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* PyUrl::__py_urlopen(PyObject* self, PyObject* args)
+PyObject* PyUrl::__py_urlopen(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t argCount = PyTuple_Size(args);
-	PyObject* pyCallback = NULL;
-	char* surl = NULL;
-	int ret = 0;
-	char* postData = NULL;
+	PyObject* pyCallback = nullptr;
+	const char* surl = nullptr;
+	char* postData = nullptr;
 	Py_ssize_t postDataLength = 0;
 	std::map<std::string, std::string> map_headers;
-
-	if (argCount == 2)
+	PyObject* post = nullptr;
+	PyObject* headers = nullptr;
+	if (!args.parse(sig::urlopen, &surl, &pyCallback, &post, &headers))
+		return nullptr;
+	// 旧版第三个位置参数也可以是 headers；命名 postData 时只接受 bytes。
+	if (args.count == 3 && !headers && PyDict_Check(post))
 	{
-		ret = PyArg_ParseTuple(args, "s|O", &surl, &pyCallback);
+		headers = post;
+		post = nullptr;
 	}
-	else if (argCount == 3)
-	{
-		PyObject* pyobj = NULL;
-		ret = PyArg_ParseTuple(args, "s|O|O", &surl, &pyCallback, &pyobj);
-		if (!ret)
-		{
-			PyErr_Format(PyExc_AssertionError, "KBEngine::urlopen: args error!");
-			PyErr_PrintEx(0);
-			return NULL;
-		}
-
-		// 检查是headers还是post data
-		if (PyDict_Check(pyobj))
-		{
-			PyObject *key, *value;
-			Py_ssize_t pos = 0;
-
-			while (PyDict_Next(pyobj, &pos, &key, &value))
-			{
-				if (!PyUnicode_Check(key) || !PyUnicode_Check(value))
-				{
-					PyErr_Format(PyExc_AssertionError, "KBEngine::urlopen: headers should be dict(keystr : valstr)!");
-					PyErr_PrintEx(0);
-					return NULL;
-				}
-
-				map_headers[PyUnicode_AsUTF8AndSize(key, NULL)] = PyUnicode_AsUTF8AndSize(value, NULL);
-			}
-		}
-		else if (PyBytes_Check(pyobj))
-		{
-			if (PyBytes_AsStringAndSize(pyobj, &postData, &postDataLength) < 0)
-			{
-				SCRIPT_ERROR_CHECK();
-				return NULL;
-			}
-		}
-		else
-		{
-			PyErr_Format(PyExc_AssertionError, "KBEngine::urlopen: args3 is not postData(bytes) or callback(method)!");
-			PyErr_PrintEx(0);
-			return NULL;
-		}
-	}
-	else if (argCount == 4)
-	{
-		PyObject* pypost = NULL;
-		PyObject* pyheaders = NULL;
-		ret = PyArg_ParseTuple(args, "s|O|O|O", &surl, &pyCallback, &pypost, &pyheaders);
-		if (!ret)
-		{
-			PyErr_Format(PyExc_AssertionError, "KBEngine::urlopen: args error!");
-			PyErr_PrintEx(0);
-			return NULL;
-		}
-
-		// 检查是headers还是post data
-		if (PyDict_Check(pyheaders))
-		{
-			PyObject *key, *value;
-			Py_ssize_t pos = 0;
-
-			while (PyDict_Next(pyheaders, &pos, &key, &value))
-			{
-				if (!PyUnicode_Check(key) || !PyUnicode_Check(value))
-				{
-					PyErr_Format(PyExc_AssertionError, "KBEngine::urlopen: headers should be dict(keystr : valstr)!");
-					PyErr_PrintEx(0);
-					return NULL;
-				}
-
-				map_headers[PyUnicode_AsUTF8AndSize(key, NULL)] = PyUnicode_AsUTF8AndSize(value, NULL);
-			}
-		}
-		else
-		{
-			PyErr_Format(PyExc_AssertionError, "KBEngine::urlopen: headers should be dict(keystr : valstr)!");
-			PyErr_PrintEx(0);
-			return NULL;
-		}
-
-		if (PyBytes_Check(pypost))
-		{
-			if (PyBytes_AsStringAndSize(pypost, &postData, &postDataLength) < 0)
-			{
-				SCRIPT_ERROR_CHECK();
-				return NULL;
-			}
-		}
-		else
-		{
-			PyErr_Format(PyExc_AssertionError, "KBEngine::urlopen: POST data should be bytes!");
-			PyErr_PrintEx(0);
-			return NULL;
-		}
-	}
-	else
-	{
-		ret = PyArg_ParseTuple(args, "s", &surl);
-	}
+	if (headers && !parseHeaders(headers, map_headers))
+		return nullptr;
+	if (post && PyBytes_AsStringAndSize(post, &postData, &postDataLength) < 0)
+		return nullptr;
 
 	if (pyCallback && !PyCallable_Check(pyCallback))
 	{
-		PyErr_Format(PyExc_AssertionError, "KBEngine::urlopen: invalid callback!");
-		PyErr_PrintEx(0);
+		PyErr_SetString(PyExc_TypeError, "KBEngine.urlopen: callback must be callable");
 		return NULL;
 	}
 
-	if (surl == NULL || !ret)
+	// HTTP层使用32位长度，拒绝无法完整表达的数据，避免静默截断请求体。
+	// The HTTP layer uses a 32-bit length, so reject unrepresentable data instead of silently truncating the request body.
+	if (static_cast<uint64>(postDataLength) > std::numeric_limits<unsigned int>::max())
 	{
-		PyErr_Format(PyExc_AssertionError, "KBEngine::urlopen: args error!");
-		PyErr_PrintEx(0);
+		PyErr_SetString(PyExc_OverflowError, "KBEngine.urlopen: POST data exceeds the HTTP request size limit");
 		return NULL;
 	}
 
 	Network::Http::Request* pRequest = new Network::Http::Request();
-
 	if (pyCallback)
 	{
-		pyCallbacks[pyCallback] = PyObjectPtr(pyCallback);
-		pRequest->setUserargs(pyCallback);
+		pyCallbacks[pRequest] = PyObjectPtr(pyCallback);
 		pRequest->setCallback(onHttpCallback);
 	}
 
@@ -217,15 +185,8 @@ PyObject* PyUrl::__py_urlopen(PyObject* self, PyObject* args)
 
 	if (postDataLength > 0 && postData)
 	{
-		if (postDataLength > static_cast<Py_ssize_t>(std::numeric_limits<unsigned int>::max()))
-		{
-			delete pRequest;
-			PyErr_Format(PyExc_OverflowError, "KBEngine::urlopen: postData is too large!");
-			PyErr_PrintEx(0);
-			return NULL;
-		}
-
-		Network::Http::Request::Status result = pRequest->setPostData(postData, static_cast<unsigned int>(postDataLength));
+		Network::Http::Request::Status result = pRequest->setPostData(
+			postData, static_cast<unsigned int>(postDataLength));
 		if (Network::Http::Request::OK != result)
 		{
 			delete pRequest;

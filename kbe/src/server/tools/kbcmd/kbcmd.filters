@@ -27,10 +27,26 @@
     <ClCompile Include="kbcmd.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+<<<<<<<< HEAD:kbe/src/server/cellappmgr/cellappmgr.vcxproj.filters
+    <ClCompile Include="space_viewer.cpp">
+========
     <ClCompile Include="profile.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="..\..\..\lib\python\Modules\getbuildinfo.c">
+    <ClCompile Include="client_sdk.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="client_sdk_csharp.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="client_sdk_cxx.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="client_sdk_gdscript.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="client_sdk_typescript.cpp">
+>>>>>>>> master:kbe/src/server/tools/kbcmd/kbcmd.filters
       <Filter>Source Files</Filter>
     </ClCompile>
   </ItemGroup>
@@ -45,6 +61,21 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="profile.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="client_sdk.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="client_sdk_csharp.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="client_sdk_cxx.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="client_sdk_gdscript.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="client_sdk_typescript.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>

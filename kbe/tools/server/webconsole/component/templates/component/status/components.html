@@ -57,11 +57,11 @@ function {{comp.fullname}}_connect_to()
   var end_num = 100;
   {{comp.fullname}}_cp_arr = { {% for comp2 in KBEComps %}{% if comp.componentType == 3 %}{% if comp2.componentType == 6 %}{{ comp2.componentID }}:new Array(),{% endif %}{% elif comp.componentType == 4 %}{% if comp2.componentType == 5 %}{{ comp2.componentID }}:new Array(),{% endif %}{% endif %}{% endfor %}}
   var myChart = echarts.init(document.getElementById('{{comp.fullname}}-chart'));
-  
+
   var {{comp.fullname}}_socket = new WebSocket("ws://{{ http_host }}/ws/status/process_cmd/?cp={{ comp.componentType }}&host={{ comp.intaddr }}&port={{ comp.intport }}");
   {{comp.fullname}}_socket.onopen = function(evt)
-  { 
-    
+  {
+
     var option = {
       tooltip : {
           trigger: 'axis'
@@ -111,7 +111,7 @@ function {{comp.fullname}}_connect_to()
               data:[]
           },
           {% endif %}{% endif %}{% endfor %}
-        
+
       ]
     };
 
@@ -149,21 +149,21 @@ function {{comp.fullname}}_connect_to()
 
       myChart.setOption(option);
       }, 500);
-    }; 
-    {{comp.fullname}}_socket.onclose = function(evt) { }; 
+    };
+    {{comp.fullname}}_socket.onclose = function(evt) { };
     {{comp.fullname}}_socket.onmessage = function(evt) {
-      
+
       {{comp.fullname}}_data = JSON.parse(evt.data.replace(/'/g,'\"'));
       for (i = 0; i < {{comp.fullname}}_data["componentID"].length; i++) {
         {{comp.fullname}}_cp_arr[{{comp.fullname}}_data["componentID"][i]].push({{comp.fullname}}_data["load"][i])
         arr_x = {{comp.fullname}}_cp_arr[{{comp.fullname}}_data["componentID"][i]]
       }
-    }; 
-    {{comp.fullname}}_socket.onerror = function(evt) { }; 
+    };
+    {{comp.fullname}}_socket.onerror = function(evt) { };
     window.{{comp.fullname}}_socket = {{comp.fullname}}_socket;
 }
   {% endif %}
 {% endfor %}
 </script>
-    
+
 {% endblock extrabody%}

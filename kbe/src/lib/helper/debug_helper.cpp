@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "debug_helper.h"
@@ -16,9 +34,14 @@
 
 #include <errno.h>
 #include <fstream>
+#include <atomic>
 #include <sys/stat.h>
 
-#if KBE_PLATFORM_UNIX_FAMILY
+#if KBE_PLATFORM == PLATFORM_WIN32
+#include <cstdlib>
+#endif
+
+#if KBE_PLATFORM != PLATFORM_WIN32
 #include <unistd.h>
 #include <syslog.h>
 #else
@@ -28,7 +51,6 @@
 #ifndef NO_USE_LOG4CXX
 #include "log4cxx/logger.h"
 #include "log4cxx/logmanager.h"
-//#include "log4cxx/net/socketappender.h"
 #include "log4cxx/fileappender.h"
 #include "log4cxx/helpers/inetaddress.h"
 #include "log4cxx/propertyconfigurator.h"
@@ -51,37 +73,40 @@ KBE_SINGLETON_INIT(DebugHelper);
 DebugHelper dbghelper;
 ProfileVal g_syncLogProfile("syncLog");
 
+namespace
+{
+std::atomic<bool> g_logToConsoleEnabled(false);
+}
+
 #ifndef NO_USE_LOG4CXX
 log4cxx::LoggerPtr g_logger(log4cxx::Logger::getLogger(""));
 
 namespace
 {
 
+// 目录创建必须幂等，因为多个 appender 可能共享父目录，且服务重启时目录通常已经存在。
+// Directory creation must be idempotent because appenders may share a parent and service restarts usually find it already present.
 bool createDirectoryIfMissing(const std::string& path)
 {
 	if (path.empty())
-	{
 		return true;
-	}
 
-#if KBE_PLATFORM_UNIX_FAMILY
+#if KBE_PLATFORM != PLATFORM_WIN32
 	if (::mkdir(path.c_str(), 0755) == 0)
 #else
 	if (::_mkdir(path.c_str()) == 0)
 #endif
-	{
 		return true;
-	}
 
 	return errno == EEXIST;
 }
 
+// 逐段创建目录以兼容 1.x 的 C++ 工具链，同时保留 Unix 根路径和 Windows 盘符语义。
+// Create directories segment by segment for the 1.x C++ toolchain while preserving Unix roots and Windows drive prefixes.
 void createDirectories(const std::string& path)
 {
 	if (path.empty())
-	{
 		return;
-	}
 
 	std::string normalized = path;
 	strutil::kbe_replace(normalized, "\\", "/");
@@ -108,27 +133,26 @@ void createDirectories(const std::string& path)
 	while (start <= normalized.size())
 	{
 		size_t next = normalized.find('/', start);
-		std::string part = normalized.substr(start, next == std::string::npos ? std::string::npos : next - start);
+		std::string part = normalized.substr(start,
+			next == std::string::npos ? std::string::npos : next - start);
 		if (!part.empty())
 		{
 			if (!current.empty() && current[current.size() - 1] != '/')
-			{
 				current += "/";
-			}
 
 			current += part;
 			createDirectoryIfMissing(current);
 		}
 
 		if (next == std::string::npos)
-		{
 			break;
-		}
 
 		start = next + 1;
 	}
 }
 
+// properties 值可能带引号；先规范化再取父目录，避免把文件名或引号传给 mkdir。
+// Property values may be quoted; normalize them before extracting the parent so mkdir never receives a filename or quote.
 std::string parentDirectory(const std::string& filePath)
 {
 	std::string normalized = strutil::kbe_trim(filePath);
@@ -142,42 +166,36 @@ std::string parentDirectory(const std::string& filePath)
 	strutil::kbe_replace(normalized, "\\", "/");
 	size_t pos = normalized.find_last_of('/');
 	if (pos == std::string::npos)
-	{
 		return "";
-	}
 
 	return normalized.substr(0, pos);
 }
 
+// 只处理明确的 appender File 键，日期后缀和其他 log4cxx 选项不代表实际目录。
+// Process only explicit appender File keys because date suffixes and other log4cxx options are not filesystem paths.
 void ensureLog4cxxAppenderDirectories(const std::string& configPath)
 {
 	std::ifstream file(configPath.c_str());
 	if (!file.is_open())
-	{
 		return;
-	}
 
 	std::string line;
 	while (std::getline(file, line))
 	{
 		line = strutil::kbe_trim(line);
 		if (line.empty() || line[0] == '#')
-		{
 			continue;
-		}
 
 		size_t splitPos = line.find('=');
 		if (splitPos == std::string::npos)
-		{
 			continue;
-		}
 
 		std::string key = strutil::kbe_trim(line.substr(0, splitPos));
 		if (key.find("log4j.appender.") != 0 || key.rfind(".File") != key.size() - 5)
-		{
 			continue;
-		}
 
+		// 日志目录必须在 log4cxx 打开文件前存在，否则首次部署会静默丢失文件 appender。
+		// Log directories must exist before log4cxx opens files, otherwise first-run deployments silently lose file appenders.
 		createDirectories(parentDirectory(line.substr(splitPos + 1)));
 	}
 }
@@ -266,7 +284,14 @@ void myassert(const char * exp, const char * func, const char * file, unsigned i
 {
 	DebugHelper::getSingleton().backtrace_msg();
 	std::string s = (fmt::format("assertion failed: {}, file {}, line {}, at: {}\n", exp, file, line, func));
-	printf("%s%02d: %s", COMPONENT_NAME_EX_2(g_componentType), g_componentGroupOrder, (std::string("[ASSERT]: ") + s).c_str());
+	std::string message = std::string("[ASSERT]: ") + s;
+	if (!DebugHelper::logToConsoleEnabled())
+	{
+		printf("%s%02d: %s", COMPONENT_NAME_EX_2(g_componentType), g_componentGroupOrder, message.c_str());
+		fprintf(stderr, "%s%02d: %s", COMPONENT_NAME_EX_2(g_componentType), g_componentGroupOrder, message.c_str());
+		fflush(stdout);
+		fflush(stderr);
+	}
 
 	dbghelper.print_msg(s);
     abort();
@@ -285,6 +310,7 @@ void myassert(const char * exp, const char * func, const char * file, unsigned i
 			printf("Logging(changed) to: %s/logs/" NAME "%s.*.log\n\n", ccattr, COMPONENT_NAME_EX(g_componentType));\
 		else													\
 			printf("Logging to: %s/logs/" NAME "%s.*.log\n\n", ccattr, COMPONENT_NAME_EX(g_componentType));\
+		fflush(stdout);										\
 		free(ccattr);											\
 	}															\
 
@@ -367,7 +393,6 @@ DebugHelperSyncHandler* g_pDebugHelperSyncHandler = NULL;
 
 //-------------------------------------------------------------------------------------
 DebugHelper::DebugHelper() :
-_logfile(NULL),
 _currFile(),
 _currFuncName(),
 _currLine(0),
@@ -403,6 +428,36 @@ DebugHelper::~DebugHelper()
 void DebugHelper::shouldWriteToSyslog(bool v)
 {
 	g_shouldWriteToSyslog = v;
+}
+
+//-------------------------------------------------------------------------------------
+void DebugHelper::setLogToConsoleEnabled(bool enabled)
+{
+	g_logToConsoleEnabled.store(enabled);
+}
+
+//-------------------------------------------------------------------------------------
+bool DebugHelper::logToConsoleEnabled()
+{
+	return g_logToConsoleEnabled.load();
+}
+
+//-------------------------------------------------------------------------------------
+void DebugHelper::writeConsoleLog(uint32 logType, const std::string& s)
+{
+	if (!logToConsoleEnabled())
+		return;
+
+	FILE* output = (logType == KBELOG_ERROR || logType == KBELOG_CRITICAL ||
+		logType == KBELOG_SCRIPT_ERROR) ? stderr : stdout;
+	const std::string prefix = fmt::format("{}({}) [{}] ",
+		COMPONENT_NAME_EX(g_componentType), g_componentID, KBELOG_TYPE_NAME_EX(logType));
+	std::fwrite(prefix.data(), 1, prefix.size(), output);
+	if (!s.empty())
+		std::fwrite(s.data(), 1, s.size(), output);
+	if (s.empty() || s.back() != '\n')
+		std::fputc('\n', output);
+	std::fflush(output);
 }
 
 //-------------------------------------------------------------------------------------
@@ -503,6 +558,14 @@ void DebugHelper::unlockthread()
 //-------------------------------------------------------------------------------------
 void DebugHelper::initialize(COMPONENT_TYPE componentType)
 {
+#if KBE_PLATFORM == PLATFORM_WIN32
+	// 集成测试必须把 abort 转换为可捕获的进程退出，避免 Debug CRT 对话框阻塞控制器。
+	// Integration tests must turn abort into an observable process exit instead of a blocking Debug CRT dialog.
+	if (std::getenv("KBE_TEST_MODE") != NULL)
+	{
+		_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+	}
+#endif
 #ifndef NO_USE_LOG4CXX
 	
 	char helpConfig[MAX_PATH];
@@ -624,11 +687,10 @@ void DebugHelper::clearBufferedLog(bool destroy)
 	Network::g_trace_packet = v;
 
 	hasBufferedLogPackets_ = 0;
-	noSyncLog_ = true;
+	// 运行时丢弃积压后仍需接收新日志，只有退出时才永久停止同步。
+	if (destroy)
+		noSyncLog_ = true;
 	canLogFile_ = true;
-
-	if(!destroy)
-		g_pDebugHelperSyncHandler->cancel();
 }
 
 //-------------------------------------------------------------------------------------
@@ -658,7 +720,7 @@ void DebugHelper::sync()
 
 		// 将他们的内存交换进去
 		pBundle->pCurrPacket()->swap(*pMemoryStream);
-		pBundle->currMsgLength(static_cast<Network::MessageLength1>(pBundle->currMsgLength() + pBundle->pCurrPacket()->length()));
+		pBundle->currMsgLength(pBundle->currMsgLength() + pBundle->pCurrPacket()->length());
 
 		// 将所有对象交还给对象池
 		memoryStreamPool_.reclaimObject(pMemoryStream);
@@ -933,7 +995,7 @@ void DebugHelper::printBufferedLogs()
 
 		// 将他们的内存交换进去
 		pBundle->pCurrPacket()->swap(*pMemoryStream);
-		pBundle->currMsgLength(static_cast<Network::MessageLength1>(pBundle->currMsgLength() + pBundle->pCurrPacket()->length()));
+		pBundle->currMsgLength(pBundle->currMsgLength() + pBundle->pCurrPacket()->length());
 
 		// 将所有对象交还给对象池
 		memoryStreamPool_.reclaimObject(pMemoryStream);
@@ -1064,7 +1126,25 @@ void DebugHelper::print_msg(const std::string& s)
 		KBE_LOG4CXX_PRINT(g_logger, s);
 #endif
 
+	writeConsoleLog(KBELOG_PRINT, s);
+
 	onMessage(KBELOG_PRINT, s.c_str(), (uint32)s.size());
+}
+
+//-------------------------------------------------------------------------------------
+namespace
+{
+// 关闭持续控制台日志后，错误仍走原有的 stdout 格式。接收端不会按行刷新，
+// 必须在错误记录结束时送出，否则插件可能直到进程退出才收到，强杀时还会丢失。
+void printFallbackError(DebugHelper& helper, const char* level, const std::string& message)
+{
+	helper.set_errorcolor();
+	printf("%s%02d: [%s]: %s", COMPONENT_NAME_EX_2(g_componentType), g_componentGroupOrder, level, message.c_str());
+	if (message.empty() || message.back() != '\n')
+		std::fputc('\n', stdout);
+	std::fflush(stdout);
+	helper.set_normalcolor();
+}
 }
 
 //-------------------------------------------------------------------------------------
@@ -1079,9 +1159,14 @@ void DebugHelper::error_msg(const std::string& s)
 
 	onMessage(KBELOG_ERROR, s.c_str(), (uint32)s.size());
 
-	set_errorcolor();
-	printf("%s%02d: [ERROR]: %s", COMPONENT_NAME_EX_2(g_componentType), g_componentGroupOrder, s.c_str());
-	set_normalcolor();
+	if (logToConsoleEnabled())
+	{
+		writeConsoleLog(KBELOG_ERROR, s);
+	}
+	else
+	{
+		printFallbackError(*this, "ERROR", s);
+	}
 }
 
 //-------------------------------------------------------------------------------------
@@ -1094,6 +1179,9 @@ void DebugHelper::info_msg(const std::string& s)
 	if(canLogFile_)
 		KBE_LOG4CXX_INFO(g_logger, s);
 #endif
+
+	if (canLog(KBELOG_INFO))
+		writeConsoleLog(KBELOG_INFO, s);
 
 	onMessage(KBELOG_INFO, s.c_str(), (uint32)s.size());
 }
@@ -1133,35 +1221,44 @@ void DebugHelper::script_info_msg(const std::string& s)
 		KBE_LOG4CXX_LOG(g_logger,  log4cxx::ScriptLevel::toLevel(scriptMsgType_), s);
 #endif
 
-	onMessage(KBELOG_TYPE_MAPPING(scriptMsgType_), s.c_str(), (uint32)s.size());
+	const uint32 logType = KBELOG_TYPE_MAPPING(scriptMsgType_);
+	if (logType == KBELOG_SCRIPT_ERROR || canLog(logType))
+		writeConsoleLog(logType, s);
+
+	onMessage(logType, s.c_str(), (uint32)s.size());
 
 	// 如果是用户手动设置的也输出为错误信息
-	if(log4cxx::ScriptLevel::SCRIPT_ERR == scriptMsgType_)
+	if(!logToConsoleEnabled() && log4cxx::ScriptLevel::SCRIPT_ERR == scriptMsgType_)
 	{
-		set_errorcolor();
-		printf("%s%02d: [S_ERROR]: %s", COMPONENT_NAME_EX_2(g_componentType), g_componentGroupOrder, s.c_str());
-		set_normalcolor();
+		printFallbackError(*this, "S_ERROR", s);
 	}
 }
 
 //-------------------------------------------------------------------------------------
 void DebugHelper::script_error_msg(const std::string& s)
 {
-	KBEngine::thread::ThreadGuard tg(&this->logMutex); 
-
-	setScriptMsgType(log4cxx::ScriptLevel::SCRIPT_ERR);
+	KBEngine::thread::ThreadGuard tg(&this->logMutex);
 
 #ifdef NO_USE_LOG4CXX
 #else
+	/*
+		stderr 只影响当前记录，不能覆盖用户为后续 stdout 显式选择的脚本日志级别。
+		stderr affects only the current record and must not overwrite the script log level explicitly selected for subsequent stdout.
+	*/
 	if(canLogFile_)
-		KBE_LOG4CXX_LOG(g_logger,  log4cxx::ScriptLevel::toLevel(scriptMsgType_), s);
+		KBE_LOG4CXX_LOG(g_logger, log4cxx::ScriptLevel::toLevel(log4cxx::ScriptLevel::SCRIPT_ERR), s);
 #endif
 
 	onMessage(KBELOG_SCRIPT_ERROR, s.c_str(), (uint32)s.size());
 
-	set_errorcolor();
-	printf("%s%02d: [S_ERROR]: %s", COMPONENT_NAME_EX_2(g_componentType), g_componentGroupOrder, s.c_str());
-	set_normalcolor();
+	if (logToConsoleEnabled())
+	{
+		writeConsoleLog(KBELOG_SCRIPT_ERROR, s);
+	}
+	else
+	{
+		printFallbackError(*this, "S_ERROR", s);
+	}
 }
 
 //-------------------------------------------------------------------------------------
@@ -1187,6 +1284,9 @@ void DebugHelper::debug_msg(const std::string& s)
 		KBE_LOG4CXX_DEBUG(g_logger, s);
 #endif
 
+	if (canLog(KBELOG_DEBUG))
+		writeConsoleLog(KBELOG_DEBUG, s);
+
 	onMessage(KBELOG_DEBUG, s.c_str(), (uint32)s.size());
 }
 
@@ -1200,6 +1300,9 @@ void DebugHelper::warning_msg(const std::string& s)
 	if(canLogFile_)
 		KBE_LOG4CXX_WARN(g_logger, s);
 #endif
+
+	if (canLog(KBELOG_WARNING))
+		writeConsoleLog(KBELOG_WARNING, s);
 
 	onMessage(KBELOG_WARNING, s.c_str(), (uint32)s.size());
 
@@ -1223,10 +1326,14 @@ void DebugHelper::critical_msg(const std::string& s)
 	KBE_LOG4CXX_FATAL(g_logger, std::string(buf));
 #endif
 
+	if (logToConsoleEnabled())
+		writeConsoleLog(KBELOG_CRITICAL, buf);
+
 #if KBE_PLATFORM == PLATFORM_WIN32
-	set_errorcolor();
-	printf("%s%02d: [FATAL]: %s", COMPONENT_NAME_EX_2(g_componentType), g_componentGroupOrder, s.c_str());
-	set_normalcolor();
+	if (!logToConsoleEnabled())
+	{
+		printFallbackError(*this, "FATAL", s);
+	}
 #endif
 
 	onMessage(KBELOG_CRITICAL, buf, (uint32)strlen(buf));
@@ -1316,6 +1423,8 @@ void DebugHelper::backtrace_msg()
 			KBE_LOG4CXX_INFO(g_logger, ss);
 #endif
 
+			writeConsoleLog(KBELOG_PRINT, ss);
+
 			onMessage(KBELOG_PRINT, ss.c_str(), ss.size());
 
 	}
@@ -1333,9 +1442,10 @@ void DebugHelper::backtrace_msg()
 //-------------------------------------------------------------------------------------
 void DebugHelper::closeLogger()
 {
-	// close logger for fork + execv
+	// 在 fork + execv 前释放当前 logger 所有权，避免子进程继承仍打开的 appender。
+	// Release logger ownership before fork + execv so the child cannot inherit appenders that remain open.
 #ifndef NO_USE_LOG4CXX
-	g_logger = nullptr;
+	g_logger.reset();
 	log4cxx::LogManager::shutdown();
 #endif
 }

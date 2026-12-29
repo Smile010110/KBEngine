@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "telnet_handler.h"
@@ -105,9 +123,7 @@ const int TERMINAL_XTERM						= 3;
 
 //telnet协议
 const unsigned char IAC							= 255;					//数据字节255
-const unsigned char DONT						= 254;					//选项协商，发送方想让接收端去禁止选项
 const unsigned char DO							= 253;					//选项协商,发送方想叫接收端激活选项
-const unsigned char WONT						= 252;					//选项协商,发送方本身想禁止选项
 const unsigned char WILL						= 251;					//选项协商,发送方本身将激活选项
 const unsigned char SB							= 250;					//子选项开始
 const unsigned char SE							= 240;					//子选项结束
@@ -137,6 +153,14 @@ TelnetHandler::~TelnetHandler(void)
 	if(pProfileHandler_) {
 		pProfileHandler_->destroy();
 		pProfileHandler_ = NULL;
+	}
+
+	if(pEndPoint_)
+	{
+		// handler 独占已接受的 endpoint，由析构统一关闭并归还对象池，确保主动退出和远端断开使用相同的资源释放路径。
+		// The handler exclusively owns the accepted endpoint; reclaim it here so active quit and remote disconnect share one release path.
+		Network::EndPoint::reclaimPoolObject(pEndPoint_);
+		pEndPoint_ = NULL;
 	}
 }
 
@@ -192,25 +216,29 @@ void TelnetHandler::historyCommandCheck()
 	if(historyCommand_.size() > 50)
 		historyCommand_.pop_front();
 
-	if(historyCommandIndex_ < 0)
-		historyCommandIndex_ = static_cast<int8>(historyCommand_.size() - 1);
+	if(historyCommand_.empty())
+	{
+		historyCommandIndex_ = 0;
+		return;
+	}
 
-	if(historyCommandIndex_ > static_cast<int>(historyCommand_.size()) - 1)
-		historyCommandIndex_ = 0; 
+	if(historyCommandIndex_ >= historyCommand_.size())
+		historyCommandIndex_ = 0;
 }
 
 //-------------------------------------------------------------------------------------
 std::string TelnetHandler::getHistoryCommand(bool isNextCommand)
 {
+	if(historyCommand_.empty())
+		return "";
+
+	// 历史索引与容器长度使用同一无符号宽度，向前浏览时显式环回以避免负数哨兵值。
 	if(isNextCommand)
-		historyCommandIndex_++;
+		historyCommandIndex_ = (historyCommandIndex_ + 1) % historyCommand_.size();
 	else
-		historyCommandIndex_--;
+		historyCommandIndex_ = historyCommandIndex_ == 0 ? historyCommand_.size() - 1 : historyCommandIndex_ - 1;
 
 	historyCommandCheck();
-
-	if(historyCommand_.size() == 0)
-		return "";
 
 	return historyCommand_[historyCommandIndex_];
 }
@@ -221,7 +249,7 @@ Network::Reason TelnetHandler::checkLastErrors()
 	int err;
 	Network::Reason reason;
 
-#if KBE_PLATFORM_UNIX_FAMILY
+#if KBE_PLATFORM != PLATFORM_WIN32
 	err = errno;
 
 	switch (err)
@@ -256,51 +284,44 @@ Network::Reason TelnetHandler::checkLastErrors()
 }
 
 //-------------------------------------------------------------------------------------
-int	TelnetHandler::handleInputNotification(int fd)
+int	TelnetHandler::handleInputNotification(KBESOCKET fd)
 {
 	KBE_ASSERT((*pEndPoint_) == fd);
 
 	char data[1024] = {0};
-
 	Network::EventPoller* pPoller = pNetworkInterface_->dispatcher().pPoller();
-	if (pPoller != NULL && pPoller->supportsCompletion())
+	if(pPoller != NULL && pPoller->supportsCompletion())
 	{
-		// completion 模式下数据已经由 poller 读入队列。
-		// 这里不能再调用同步 recv，否则会读到 WSAEWOULDBLOCK，表现为 telnet
-		// 能连接但命令永远进不到 TelnetHandler。
-		// kqueue/io_uring 一次唤醒可能已经投递了多段数据。如果这里只取一段，
-		// 后续命令会留在队列里等不到新的 triggerRead。
-		while (true)
+		// completion poller 已经拥有 recv 生命周期，handler 只能消费 handoff 队列。
+		// The completion poller owns the recv lifecycle, so the handler must consume only its handoff queue.
+		while(true)
 		{
 			std::vector<char> recvData;
 			bool disconnected = false;
 			int errorCode = 0;
-			if (!pPoller->takeTcpReceivedData(fd, recvData, disconnected, errorCode))
-			{
+			if(!pPoller->takeTcpReceivedData(fd, recvData, disconnected, errorCode))
 				break;
-			}
 
-			if (errorCode != 0 || disconnected)
+			if(errorCode != 0 || disconnected)
 			{
 				pTelnetServer_->onTelnetHandlerClosed(fd, this);
 				return 0;
 			}
 
-			if (recvData.empty() || state_ == TELNET_STATE_READONLY)
-			{
+			if(recvData.empty() || state_ == TELNET_STATE_READONLY)
 				continue;
-			}
 
+			// 单个 completion 可能大于命令解析缓冲区，分块输入但保持原始字节顺序。
+			// One completion may exceed the command parser buffer, so feed it in ordered chunks.
 			size_t offset = 0;
-			while (offset < recvData.size())
+			while(offset < recvData.size())
 			{
 				memset(data, 0, sizeof(data));
 				const size_t chunkSize = std::min(sizeof(data), recvData.size() - offset);
 				memcpy(data, recvData.data() + offset, chunkSize);
-				if (!onRecvInput(data, static_cast<int>(chunkSize)))
-				{
+				if(!onRecvInput(data, static_cast<int>(chunkSize)))
 					return 0;
-				}
+
 				offset += chunkSize;
 			}
 		}
@@ -338,6 +359,7 @@ bool TelnetHandler::onRecvInput(const char *buffer, int size)
 	while (idx < size)
 	{
 		char c = buffer[idx++];
+
 		switch (c)
 		{
 		case '\r':
@@ -362,6 +384,7 @@ bool TelnetHandler::onRecvInput(const char *buffer, int size)
 			{
 				return false;
 			}
+
 			break;
 		}
 		case 8:		// 退格
@@ -412,17 +435,17 @@ bool TelnetHandler::onRecvInput(const char *buffer, int size)
 				// 以避免客户端触发命令操作
 				vt100cmd[0] = '^';
 				command_.insert(currPos_, vt100cmd);
-				currPos_ += static_cast<int32>(vt100cmd.length());
+				currPos_ += vt100cmd.length();
 
-				if (currPos_ == (int32)command_.length())
+				if (currPos_ == command_.length())
 				{
-					pEndPoint_->send(vt100cmd.c_str(), static_cast<int>(vt100cmd.size()));
+					pEndPoint_->send(vt100cmd.c_str(), vt100cmd.size());
 				}
 				else
 				{
 					std::string s = command_.substr(currPos_ - vt100cmd.length(), command_.size() - currPos_ + vt100cmd.length());
 					s += fmt::format("\33[{}D", command_.size() - currPos_);
-					pEndPoint_->send(s.c_str(), static_cast<int>(s.size()));
+					pEndPoint_->send(s.c_str(), s.size());
 				}
 			}
 			break;
@@ -447,7 +470,7 @@ bool TelnetHandler::onRecvInput(const char *buffer, int size)
 				//作回显
 				if (state_ != TELNET_STATE_PASSWD)
 				{
-					pEndPoint_->send(s.c_str(), static_cast<int>(s.size()));
+					pEndPoint_->send(s.c_str(), s.size());
 				}
 				
 				command_.insert(currPos_, s);
@@ -464,12 +487,12 @@ bool TelnetHandler::onRecvInput(const char *buffer, int size)
 //-------------------------------------------------------------------------------------
 void TelnetHandler::checkAfterStr()
 {
-	if(currPos_ != (int32)command_.size())
+	if(currPos_ != command_.size())
 	{
 		std::string s = "";
 		s = command_.substr(currPos_, command_.size() - currPos_);
 		s += fmt::format("\33[{}D", s.size());
-		pEndPoint_->send(s.c_str(), static_cast<int>(s.size()));
+		pEndPoint_->send(s.c_str(), s.size());
 	}
 }
 
@@ -478,10 +501,10 @@ bool TelnetHandler::checkUDLR(const std::string &cmd)
 {
 	if (cmd.find(TELNET_CMD_UP) != std::string::npos)		// 上 
 	{
-		pEndPoint_->send(TELNET_CMD_MOVE_FOCUS_LEFT_MAX, static_cast<int>(strlen(TELNET_CMD_MOVE_FOCUS_LEFT_MAX)));
+		pEndPoint_->send(TELNET_CMD_MOVE_FOCUS_LEFT_MAX, strlen(TELNET_CMD_MOVE_FOCUS_LEFT_MAX));
 		sendDelChar();
 		std::string startstr = getInputStartString();
-		pEndPoint_->send(startstr.c_str(), static_cast<int>(startstr.size()));
+		pEndPoint_->send(startstr.c_str(), startstr.size());
 		resetStartPosition();
 
 		if(!getingHistroyCmd_)
@@ -491,17 +514,17 @@ bool TelnetHandler::checkUDLR(const std::string &cmd)
 		}
 
 		std::string s = getHistoryCommand(false);
-		pEndPoint_->send(s.c_str(), static_cast<int>(s.size()));
+		pEndPoint_->send(s.c_str(), s.size());
 		command_ = s;
-		currPos_ = static_cast<int32>(s.size());
+		currPos_ = s.size();
 		return true;
 	}
 	else if (cmd.find(TELNET_CMD_DOWN) != std::string::npos)	// 下
 	{
-		pEndPoint_->send(TELNET_CMD_MOVE_FOCUS_LEFT_MAX, static_cast<int>(strlen(TELNET_CMD_MOVE_FOCUS_LEFT_MAX)));
+		pEndPoint_->send(TELNET_CMD_MOVE_FOCUS_LEFT_MAX, strlen(TELNET_CMD_MOVE_FOCUS_LEFT_MAX));
 		sendDelChar();
 		std::string startstr = getInputStartString();
-		pEndPoint_->send(startstr.c_str(), static_cast<int>(startstr.size()));
+		pEndPoint_->send(startstr.c_str(), startstr.size());
 		resetStartPosition();
 
 		if(!getingHistroyCmd_)
@@ -511,15 +534,15 @@ bool TelnetHandler::checkUDLR(const std::string &cmd)
 		}
 
 		std::string s = getHistoryCommand(true);
-		pEndPoint_->send(s.c_str(), static_cast<int>(s.size()));
+		pEndPoint_->send(s.c_str(), s.size());
 		command_ = s;
-		currPos_ = static_cast<int32>(s.size());
+		currPos_ = s.size();
 		return true;
 	}
 	else if (cmd.find(TELNET_CMD_RIGHT) != std::string::npos)	// 右
 	{
-		int cmdlen = static_cast<int>(strlen(TELNET_CMD_RIGHT));
-		if(currPos_ < static_cast<int>(command_.size()))
+		size_t cmdlen = strlen(TELNET_CMD_RIGHT);
+		if(currPos_ < command_.size())
 		{
 			currPos_++;
 			pEndPoint_->send(TELNET_CMD_RIGHT, cmdlen);
@@ -528,7 +551,7 @@ bool TelnetHandler::checkUDLR(const std::string &cmd)
 	}
 	else if (cmd.find(TELNET_CMD_LEFT) != std::string::npos)	// 左 
 	{
-		int cmdlen = static_cast<int>(strlen(TELNET_CMD_LEFT));
+		size_t cmdlen = strlen(TELNET_CMD_LEFT);
 		if(currPos_ > 0)
 		{
 			currPos_--;
@@ -541,18 +564,18 @@ bool TelnetHandler::checkUDLR(const std::string &cmd)
 		if (currPos_ > 0)
 		{
 			std::string cmdstr = fmt::format("\033[{}D", currPos_);
-			pEndPoint_->send(cmdstr.c_str(), static_cast<int>(cmdstr.length()));
+			pEndPoint_->send(cmdstr.c_str(), cmdstr.length());
 			currPos_ = 0;
 		}
 		return true;
 	}
 	else if (cmd.find(TELNET_CMD_END) != std::string::npos)	    // 移动到行尾
 	{
-		if (currPos_ != (int32)command_.length())
+		if (currPos_ != command_.length())
 		{
 			std::string cmdstr = fmt::format("\033[{}C", command_.length() - currPos_);
-			pEndPoint_->send(cmdstr.c_str(), static_cast<int>(cmdstr.length()));
-			currPos_ = static_cast<int32>(command_.length());
+			pEndPoint_->send(cmdstr.c_str(), cmdstr.length());
+			currPos_ = command_.length();
 		}
 		return true;
 	}
@@ -600,7 +623,7 @@ bool TelnetHandler::processCommand()
 			state_ = (TELNET_STATE)pTelnetServer_->deflayer();
 			
 			std::string s = getWelcome();
-			pEndPoint_->send(s.c_str(), static_cast<int>(s.size()));
+			pEndPoint_->send(s.c_str(), s.size());
 			command_ = "";
 
 			sendEnter();
@@ -637,7 +660,7 @@ bool TelnetHandler::processCommand()
 	{
 		historyCommand_.push_back(command_);
 		historyCommandCheck();
-		historyCommandIndex_ = static_cast<int8>(historyCommand_.size() - 1);
+		historyCommandIndex_ = historyCommand_.size() - 1;
 	}
 
 	std::string cmd = command_;
@@ -656,7 +679,7 @@ bool TelnetHandler::processCommand()
 	else if(cmd == ":help")
 	{
 		std::string str = help();
-		pEndPoint_->send(str.c_str(), static_cast<int>(str.size()));
+		pEndPoint_->send(str.c_str(), str.size());
 		sendNewLine();
 		return true;
 	}
@@ -671,7 +694,7 @@ bool TelnetHandler::processCommand()
 	{
 		state_ = TELNET_STATE_QUIT;
 		
-		pTelnetServer_->closeHandler(static_cast<int>((*pEndPoint_)), this);
+		pTelnetServer_->closeHandler((*pEndPoint_), this);
 		return false;
 	}
 	else if(cmd.find(":cprofile") == 0)
@@ -694,7 +717,7 @@ bool TelnetHandler::processCommand()
 				timelen = 10;
 		}
 		std::string str = fmt::format("\r\nWaiting for {} secs.\r\n", timelen);
-		pEndPoint_->send(str.c_str(), static_cast<int>(str.size()));
+		pEndPoint_->send(str.c_str(), str.size());
 		
 		std::string profileName = KBEngine::StringConv::val2str(KBEngine::genUUID64());
 
@@ -725,7 +748,7 @@ bool TelnetHandler::processCommand()
 				timelen = 10;
 		}
 		std::string str = fmt::format("\r\nWaiting for {} secs.\r\n", timelen);
-		pEndPoint_->send(str.c_str(), static_cast<int>(str.size()));
+		pEndPoint_->send(str.c_str(), str.size());
 
 		std::string profileName = KBEngine::StringConv::val2str(KBEngine::genUUID64());
 
@@ -785,7 +808,7 @@ bool TelnetHandler::processCommand()
 				timelen = 10;
 		}
 		std::string str = fmt::format("\r\nWaiting for {} secs.\r\n", timelen);
-		pEndPoint_->send(str.c_str(), static_cast<int>(str.size()));
+		pEndPoint_->send(str.c_str(), str.size());
 
 		std::string profileName = KBEngine::StringConv::val2str(KBEngine::genUUID64());
 
@@ -817,7 +840,7 @@ bool TelnetHandler::processCommand()
 		}
 
 		std::string str = fmt::format("\r\nWaiting for {} secs.\r\n", timelen);
-		pEndPoint_->send(str.c_str(), static_cast<int>(str.size()));
+		pEndPoint_->send(str.c_str(), str.size());
 
 		std::string profileName = KBEngine::StringConv::val2str(KBEngine::genUUID64());
 
@@ -853,7 +876,7 @@ void TelnetHandler::processPythonCommand(std::string command)
 		return;
 	}
 
-	DEBUG_MSG(fmt::format("TelnetHandler::processPythonCommand: size({}), command={}\n", 
+	DEBUG_MSG(fmt::format("TelnetHandler::processPythonCommand: size({}), command={}.\n", 
 		command.size(), command));
 
 	std::string retbuf = "";
@@ -865,7 +888,8 @@ void TelnetHandler::processPythonCommand(std::string command)
 	std::string::size_type pos = 0;
 	while ((pos = retbuf.find('\n', pos)) != std::string::npos)
 	{
-		if (retbuf[pos - 1] != '\r')
+		// Python 输出可以直接以换行开头，此时没有前一个字符，不能读取 pos - 1。
+		if (pos == 0 || retbuf[pos - 1] != '\r')
 		{
 			retbuf.insert(pos, "\r");
 			pos++;
@@ -903,7 +927,7 @@ void TelnetHandler::processBackSpace()
 //-------------------------------------------------------------------------------------
 void TelnetHandler::sendEnter()
 {
-	pEndPoint_->send(TELNET_CMD_NEWLINE, static_cast<int>(strlen(TELNET_CMD_NEWLINE)));
+	pEndPoint_->send(TELNET_CMD_NEWLINE, strlen(TELNET_CMD_NEWLINE));
 }
 
 //-------------------------------------------------------------------------------------
@@ -915,7 +939,7 @@ void TelnetHandler::sendDelChar()
 		{
 			command_.erase(currPos_ - 1, 1);
 			currPos_--;
-			pEndPoint_->send(TELNET_CMD_DEL, static_cast<int>(strlen(TELNET_CMD_DEL)));
+			pEndPoint_->send(TELNET_CMD_DEL, strlen(TELNET_CMD_DEL));
 		}
 	}
 }
@@ -924,7 +948,7 @@ void TelnetHandler::sendDelChar()
 void TelnetHandler::sendNewLine()
 {
 	std::string startstr = getInputStartString();
-	pEndPoint_->send(startstr.c_str(), static_cast<int>(startstr.size()));
+	pEndPoint_->send(startstr.c_str(), startstr.size());
 	resetStartPosition();
 	currPos_ = 0;
 }
@@ -970,7 +994,7 @@ void TelnetHandler::sendBackSpace()
 
 			char cmd[] = { 8, '\0' };
 			pEndPoint_->send(cmd, sizeof(cmd));
-			pEndPoint_->send(TELNET_CMD_DEL, static_cast<int>(strlen(TELNET_CMD_DEL)));
+			pEndPoint_->send(TELNET_CMD_DEL, strlen(TELNET_CMD_DEL));
 		}
 	}
 }
@@ -978,10 +1002,10 @@ void TelnetHandler::sendBackSpace()
 //-------------------------------------------------------------------------------------
 void TelnetHandler::resetStartPosition()
 {
-	pEndPoint_->send(TELNET_CMD_MOVE_FOCUS_LEFT_MAX, static_cast<int>(strlen(TELNET_CMD_MOVE_FOCUS_LEFT_MAX)));
+	pEndPoint_->send(TELNET_CMD_MOVE_FOCUS_LEFT_MAX, strlen(TELNET_CMD_MOVE_FOCUS_LEFT_MAX));
 	std::string startstr = getInputStartString();
 	std::string backcmd = fmt::format("\33[{}C", startstr.size());
-	pEndPoint_->send(backcmd.c_str(), static_cast<int>(backcmd.size()));
+	pEndPoint_->send(backcmd.c_str(), backcmd.size());
 }
 
 //-------------------------------------------------------------------------------------
@@ -1002,7 +1026,7 @@ void TelnetHandler::onProfileEnd(const std::string& datas)
 	if (datas.size() > 0)
 	{
 		sendEnter();
-		pEndPoint()->send(datas.c_str(), static_cast<int>(datas.size()));
+		pEndPoint()->send(datas.c_str(), datas.size());
 	}
 	setReadWrite();
 	sendEnter();
@@ -1055,7 +1079,7 @@ void TelnetPyTickProfileHandler::sendStream(MemoryStream* s)
 	}
 
 	pTelnetHandler_->sendEnter();
-	pTelnetHandler_->pEndPoint()->send(datas.c_str(), static_cast<int>(datas.size()));
+	pTelnetHandler_->pEndPoint()->send(datas.c_str(), datas.size());
 	//pTelnetHandler_->onProfileEnd(datas);
 }
 
@@ -1259,4 +1283,3 @@ void TelnetNetworkProfileHandler::sendStream(MemoryStream* s)
 
 //-------------------------------------------------------------------------------------
 }
-

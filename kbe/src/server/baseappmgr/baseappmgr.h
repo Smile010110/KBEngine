@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #ifndef KBE_BASEAPPMGR_H
@@ -35,6 +53,12 @@ public:
 	
 	virtual void onChannelDeregister(Network::Channel * pChannel);
 	virtual void onAddComponent(const Components::ComponentInfos* pInfos);
+	virtual void onRegisterNewApp(Network::Channel* pChannel,
+		int32 uid, std::string& username,
+		COMPONENT_TYPE componentType, COMPONENT_ID componentID,
+		COMPONENT_ORDER globalorderID, COMPONENT_ORDER grouporderID,
+		uint32 intaddr, uint16 intport, uint32 extaddr, uint16 extport,
+		std::string& extaddrEx);
 
 	void handleTimeout(TimerHandle handle, void * arg);
 	void handleGameTick();
@@ -43,6 +67,7 @@ public:
 	bool initializeBegin();
 	bool inInitialize();
 	bool initializeEnd();
+	bool initializeWatcher();
 	void finalise();
 
 	COMPONENT_ID findFreeBaseapp();
@@ -109,7 +134,8 @@ public:
 		更新baseapp情况。
 	*/
 	void updateBaseapp(Network::Channel* pChannel, COMPONENT_ID componentID,
-								ENTITY_ID numEntitys, ENTITY_ID numProxices, float load, uint32 flags);
+								ENTITY_ID numEntitys, ENTITY_ID numProxices, ENTITY_ID numClients,
+								float load, uint32 flags);
 
 	/** 网络接口
 		baseapp同步自己的初始化信息
@@ -129,6 +155,15 @@ public:
 	bool componentReady(COMPONENT_ID cid);
 
 	std::map< COMPONENT_ID, Baseapp >& baseapps();
+	uint32 readyForLoginApps();
+	uint32 totalReadyForLoginApps();
+	float minReadyForLoginProgress();
+	bool readyForLogin();
+	uint64 confirmedProxyCount() const;
+	uint64 confirmedClientCount() const;
+	uint64 pendingLoginCount() const;
+	uint64 minAssignedClientCount() const;
+	uint64 maxAssignedClientCount() const;
 
 	uint32 numLoadBalancingApp();
 
@@ -150,6 +185,20 @@ public:
 		SERVER_ERROR_CODE failedcode, std::string& code, std::string& loginappCBHost, uint16 loginappCBPort);
 
 protected:
+	void forwardDBIDCreation(Network::Channel* channel, MemoryStream& stream, const Network::MessageHandler& message);
+
+	struct PendingLogin
+	{
+		PendingLogin(COMPONENT_ID loginapp = 0, COMPONENT_ID baseapp = 0) :
+			loginappID(loginapp),
+			baseappID(baseapp)
+		{
+		}
+
+		COMPONENT_ID loginappID;
+		COMPONENT_ID baseappID;
+	};
+
 	TimerHandle													gameTimer_;
 
 	ForwardAnywhere_MessageBuffer								forward_anywhere_baseapp_messagebuffer_;
@@ -159,7 +208,7 @@ protected:
 
 	std::map< COMPONENT_ID, Baseapp >							baseapps_;
 
-	KBEUnordered_map< std::string, COMPONENT_ID >				pending_logins_;
+	KBEUnordered_map< std::string, PendingLogin >				pending_logins_;
 
 	float														baseappsInitProgress_;
 };

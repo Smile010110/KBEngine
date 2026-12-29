@@ -41,11 +41,11 @@ class ProfileProcessCmdConsumer(AsyncWebsocketConsumer):
 
 
     async def disconnect(self, close_code):
-        
+
         if hasattr(self, "console"):
             if self.console:
                 await self.console.close()
-            
+
         # 取消后台任务
         if hasattr(self, "console_task"):
             self.console_task.cancel()

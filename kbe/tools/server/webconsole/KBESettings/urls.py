@@ -26,5 +26,3 @@ urlpatterns = [
     path('cluster/', include('cluster.urls' )),
     path('component/', include('component.urls' )),
 ] + static(settings.STATIC_URL, document_root=settings.STATIC_ROOT)
-
-

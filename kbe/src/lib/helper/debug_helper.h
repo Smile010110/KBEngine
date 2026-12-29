@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #ifndef KBE_DEBUG_H
@@ -64,7 +82,7 @@ const char KBELOG_TYPE_NAME[][255] = {
 
 inline const char* KBELOG_TYPE_NAME_EX(uint32 CTYPE)
 {									
-	if(CTYPE < 0 || ((CTYPE) & (KBELOG_TYPES)) <= 0)
+	if(((CTYPE) & (KBELOG_TYPES)) == 0)
 	{
 		return " UNKNOWN";
 	}
@@ -111,6 +129,8 @@ public:
 
 	static void initialize(COMPONENT_TYPE componentType);
 	static void finalise(bool destroy = false);
+	static void setLogToConsoleEnabled(bool enabled);
+	static bool logToConsoleEnabled();
 
 	void setFile(std::string funcname, std::string file, uint32 line){
 		_currFile = file;
@@ -174,7 +194,8 @@ public:
 	bool canLog(int level);
 
 private:
-	FILE* _logfile;
+	void writeConsoleLog(uint32 logType, const std::string& s);
+
 	std::string _currFile, _currFuncName;
 	uint32 _currLine;
 

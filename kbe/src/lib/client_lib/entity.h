@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_CLIENTAPP_ENTITY_H
 #define KBE_CLIENTAPP_ENTITY_H
@@ -9,19 +27,18 @@
 #include "common/common.h"
 #include "helper/debug_helper.h"
 #include "entitydef/entity_call.h"
-#include "entitydef/entity_component.h"
 #include "pyscript/math.h"
 #include "pyscript/scriptobject.h"
 #include "entitydef/datatypes.h"	
 #include "entitydef/entitydef.h"	
 #include "entitydef/scriptdef_module.h"
-#include "entitydef/entity_macro.h"	
+#include "entitydef/entity_macro.h"
+#include "entitydef/entity_component.h"
 #include "server/script_timers.h"	
 	
 namespace KBEngine{
 class EntityCall;
 class ClientObjectBase;
-class EntityComponent;
 
 namespace Network
 {
@@ -41,22 +58,23 @@ public:
 	Entity(ENTITY_ID id, const ScriptDefModule* pScriptModule, EntityCall* base, EntityCall* cell);
 	~Entity();
 	
-	/** 
-		定义属性数据被改变了 
+	/**
+		定义属性数据被改变，组件属性通过 pEntityComponent 标识所属父属性。
+		A def property changed; pEntityComponent identifies the parent for component properties.
 	*/
 	void onDefDataChanged(EntityComponent* pEntityComponent, const PropertyDescription* propertyDescription,
 			PyObject* pyData);
 	
 	/** 
-		entityCall section
+		entitycall section
 	*/
 	INLINE EntityCall* baseEntityCall() const;
 	DECLARE_PY_GET_MOTHOD(pyGetBaseEntityCall);
-	INLINE void baseEntityCall(EntityCall* entityCall);
+	INLINE void baseEntityCall(EntityCall* entitycall);
 	
 	INLINE EntityCall* cellEntityCall() const;
 	DECLARE_PY_GET_MOTHOD(pyGetCellEntityCall);
-	INLINE void cellEntityCall(EntityCall* entityCall);
+	INLINE void cellEntityCall(EntityCall* entitycall);
 
 	/** 
 		脚本获取和设置entity的position 
@@ -110,7 +128,7 @@ public:
 	uint32 moveToPoint(const Position3D& destination, float velocity, float distance,
 			PyObject* userData, bool faceMovement, bool moveVertically);
 	
-	DECLARE_PY_MOTHOD_ARG6(pyMoveToPoint, PyObject_ptr, float, float, PyObject_ptr, int32, int32);
+	PyObject* pyMoveToPoint(PyObject*, float, float, PyObject*, int32, int32);
 
 	/** 
 		停止任何移动行为
@@ -136,7 +154,7 @@ public:
 		删除一个控制器  
 	*/
 	void cancelController(uint32 id);
-	static PyObject* __py_pyCancelController(PyObject* self, PyObject* args);
+	static PyObject* __py_pyCancelController(PyObject* self, const script::Args& args);
 
 	/** 
 		销毁这个entity 
@@ -179,14 +197,25 @@ public:
     void onControlled(bool p_controlled);
 
 	bool isPlayer();
-	DECLARE_PY_MOTHOD_ARG0(pyIsPlayer);
+	PyObject* pyIsPlayer();
 
 protected:
-	EntityCall*								cellEntityCall_;					// 这个entity的cell-entityCall
-	EntityCall*								baseEntityCall_;					// 这个entity的base-entityCall
+	EntityCall*								cellEntityCall_;					// 这个entity的cell-entitycall
+	EntityCall*								baseEntityCall_;					// 这个entity的base-entitycall
 
 	Position3D								position_, serverPosition_;			// entity的当前位置
 	Direction3D								direction_;							// entity的当前方向
+
+	// 只有脚本访问过的位置和朝向才需要引用包装，避免为每个远端实体预分配 Python 对象。
+	struct VectorView
+	{
+		VectorView(Vector3& value, script::ScriptVector3::PYVector3ChangedCallback changed);
+		~VectorView();
+		script::ScriptVector3::PYVector3ChangedCallback callback;
+		script::ScriptVector3* vector;
+	};
+	std::unique_ptr<VectorView> positionView_;
+	std::unique_ptr<VectorView> directionView_;
 
 	Position3D								clientPos_;							// 客户端位置，如果实体被客户端控制用于向服务器同步位置
 	Direction3D								clientDir_;							// 客户端朝向，如果实体被客户端控制用于向服务器同步朝向

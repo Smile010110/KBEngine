@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "range_trigger.h"
 #include "coordinate_system.h"
@@ -28,6 +46,27 @@ RangeTrigger::~RangeTrigger()
 	uninstall();
 }
 
+void RangeTrigger::forEachEntityNode(const std::function<void(CoordinateNode*)>& accept) const
+{
+	if (!isInstalled())
+		return;
+
+	// 规则变化不移动坐标节点；沿已安装的边界找出原地受影响的候选。
+	const float x = origin_->xx();
+	const auto acceptIfInside = [&](CoordinateNode* node)
+	{
+		if (node->hasFlags(COORDINATE_NODE_FLAG_ENTITY) &&
+			!node->hasFlags(COORDINATE_NODE_FLAG_HIDE_OR_REMOVED | COORDINATE_NODE_FLAG_REMOVING) &&
+			positiveBoundary_->isInZRange(node) &&
+			(!CoordinateSystem::hasY || positiveBoundary_->isInYRange(node)))
+			accept(node);
+	};
+	for (auto* node = origin_->pPrevX(); node && node->xx() >= x - range_xz_; node = node->pPrevX())
+		acceptIfInside(node);
+	for (auto* node = origin_->pNextX(); node && node->xx() <= x + range_xz_; node = node->pNextX())
+		acceptIfInside(node);
+}
+
 //-------------------------------------------------------------------------------------
 bool RangeTrigger::reinstall(CoordinateNode* pCoordinateNode)
 {
@@ -52,8 +91,31 @@ bool RangeTrigger::install()
 	positiveBoundary_->addFlags(COORDINATE_NODE_FLAG_INSTALLING);
 	negativeBoundary_->addFlags(COORDINATE_NODE_FLAG_INSTALLING);
 
-	origin_->pCoordinateSystem()->insert(positiveBoundary_);
-	origin_->pCoordinateSystem()->insert(negativeBoundary_);
+	CoordinateSystem* pCoordinateSystem = origin_->pCoordinateSystem();
+	if (!pCoordinateSystem || !pCoordinateSystem->insertNear(positiveBoundary_, origin_))
+	{
+		positiveBoundary_->onTriggerUninstall();
+		negativeBoundary_->onTriggerUninstall();
+		delete positiveBoundary_;
+		delete negativeBoundary_;
+		positiveBoundary_ = NULL;
+		negativeBoundary_ = NULL;
+		return false;
+	}
+
+	if (!pCoordinateSystem->insertNear(negativeBoundary_, origin_))
+	{
+		// 第二条边界失败时，先解除未入链节点的 origin 引用，再由统一卸载
+		// 路径延迟回收已入链节点，避免留下 watcher 悬挂引用。
+		// If the second boundary fails, detach its origin reference first. The
+		// normal uninstall path then defers reclamation of the linked boundary and
+		// cannot leave a dangling watcher reference behind.
+		negativeBoundary_->onTriggerUninstall();
+		delete negativeBoundary_;
+		negativeBoundary_ = NULL;
+		uninstall();
+		return false;
+	}
 	
 	/*
 	注意：此处必须是先安装negativeBoundary_再安装positiveBoundary_，如果调换顺序则会导致View的BUG，例如：在一个实体enterView触发时销毁了进入View的实体

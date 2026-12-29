@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 namespace KBEngine { 
@@ -148,28 +166,52 @@ INLINE const char* ScriptDefModule::getName()
 	return name_.c_str(); 
 }
 
-//-------------------------------------------------------------------------------------
+// 返回定义模块的来源文件，供多语言 SDK 生成器保留真实路径。
+// Return the definition source file so multilingual SDK generators preserve the real path.
 INLINE const std::string& ScriptDefModule::getDefSourceFile() const
 {
 	return defSourceFile_;
 }
 
-//-------------------------------------------------------------------------------------
+// 由 EntityDef 加载器写入来源文件，生成器只读该元数据。
+// The EntityDef loader writes the source file and generators consume this metadata read-only.
 INLINE void ScriptDefModule::setDefSourceFile(const std::string& file)
 {
 	defSourceFile_ = file;
 }
 
-//-------------------------------------------------------------------------------------
-INLINE bool ScriptDefModule::isPersistent() const
+// 返回当前模块声明的组件描述索引。
+// Return the component descriptor index declared by this module.
+INLINE ScriptDefModule::COMPONENTDESCRIPTION_MAP& ScriptDefModule::getComponentDescrs()
 {
-	return persistent_;
+	return componentDescr_;
+}
+
+// 组件模块标记只描述 EntityDef 结构，不触碰实体对象生命周期。
+// The component-module flag describes EntityDef structure without changing entity object lifetime.
+INLINE bool ScriptDefModule::isComponentModule() const
+{
+	return isComponentModule_;
+}
+
+// 设置组件模块标记，供 EntityDef 加载器和 SDK 生成器共享。
+// Set the component-module flag shared by the EntityDef loader and SDK generators.
+INLINE void ScriptDefModule::isComponentModule(bool value)
+{
+	isComponentModule_ = value;
+}
+
+// 保持 Nex SDK 所需的属性数量查询语义，仅统计 base 和 cell 属性。
+// Preserve the Nex SDK property-count semantics by counting base and cell properties only.
+INLINE size_t ScriptDefModule::numPropertys() const
+{
+	return basePropertyDescr_.size() + cellPropertyDescr_.size();
 }
 
 //-------------------------------------------------------------------------------------
-INLINE void ScriptDefModule::isPersistent(bool v)
+INLINE bool ScriptDefModule::isPersistent() const
 {
-	persistent_ = v;
+	return persistentPropertyDescr_uidmap_.size() > 0;
 }
 
 //-------------------------------------------------------------------------------------

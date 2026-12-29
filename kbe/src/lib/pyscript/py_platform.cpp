@@ -22,7 +22,6 @@ along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
 #include "py_platform.h"
 #include "py_macros.h"
 #include "helper/profile.h"
-#include "common/common.h"
 
 namespace KBEngine{ namespace script {
 	

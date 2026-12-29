@@ -1,8 +1,28 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "baseapp.h"
 #include "initprogress_handler.h"
 #include "entity_autoloader.h"
+#include "server/plugin_runtime.h"
+#include "server/asyncio_helper.h"
 #include "network/bundle.h"
 #include "network/channel.h"
 
@@ -91,9 +111,10 @@ bool InitProgressHandler::sendRegisterNewApps()
 	{
 		if (++appInfos.count > 10)
 		{
-			ERROR_MSG(fmt::format("InitProgressHandler::sendRegisterNewApps(): connect to {}({}) error!\n"));
+			ERROR_MSG(fmt::format("InitProgressHandler::sendRegisterNewApps(): connect to {}({}) error!\n",
+				COMPONENT_NAME_EX(appInfos.componentType), appInfos.componentID));
 			Baseapp::getSingleton().dispatcher().breakProcessing();
-			return false;
+			return true;
 		}
 		else
 		{
@@ -109,15 +130,15 @@ bool InitProgressHandler::sendRegisterNewApps()
 		(*pBundle).newMessage(BaseappInterface::onRegisterNewApp);
 		BaseappInterface::onRegisterNewAppArgs11::staticAddToBundle((*pBundle),
 			getUserUID(), getUsername(), BASEAPP_TYPE, componentID_, startGlobalOrder_, startGroupOrder_,
-			networkInterface_.intTcpAddr().ip, networkInterface_.intTcpAddr().port,
-			networkInterface_.extTcpAddr().ip, networkInterface_.extTcpAddr().port, g_kbeSrvConfig.getConfig().externalAddress);
+			networkInterface_.intaddr().ip, networkInterface_.intaddr().port,
+			networkInterface_.extaddr().ip, networkInterface_.extaddr().port, g_kbeSrvConfig.getConfig().externalAddress);
 		break;
 	case CELLAPP_TYPE:
 		(*pBundle).newMessage(CellappInterface::onRegisterNewApp);
 		CellappInterface::onRegisterNewAppArgs11::staticAddToBundle((*pBundle),
 			getUserUID(), getUsername(), BASEAPP_TYPE, componentID_, startGlobalOrder_, startGroupOrder_,
-			networkInterface_.intTcpAddr().ip, networkInterface_.intTcpAddr().port,
-			networkInterface_.extTcpAddr().ip, networkInterface_.extTcpAddr().port, g_kbeSrvConfig.getConfig().externalAddress);
+			networkInterface_.intaddr().ip, networkInterface_.intaddr().port,
+			networkInterface_.extaddr().ip, networkInterface_.extaddr().port, g_kbeSrvConfig.getConfig().externalAddress);
 		break;
 	default:
 		KBE_ASSERT(false && "no support!\n");
@@ -187,14 +208,16 @@ bool InitProgressHandler::process()
 											const_cast<char*>("O"), 
 											PyBool_FromLong((g_componentGroupOrder == 1) ? 1 : 0));
 
-		if(pyResult != NULL) {
+		if(pyResult != NULL)
+		{
 			AsyncioHelper::submitCoroutine(pyResult);
 			Py_DECREF(pyResult);
 		}
 		else
 			SCRIPT_ERROR_CHECK();
 
-		Baseapp::getSingleton().dispatchPluginEvent("onComponentReady", (g_componentGroupOrder == 1));
+		if (!PluginRuntime::instance().onComponentReady(g_componentGroupOrder == 1))
+			return false;
 
 		return true;
 	}

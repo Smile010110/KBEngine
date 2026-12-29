@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "common.h"
@@ -24,24 +42,50 @@ float g_channelExternalTimeout = 60.f;
 int8 g_channelExternalEncryptType = 0;
 
 uint32 g_SOMAXCONN = 5;
-
 uint32 g_maxCompletionsPerTick = 1024;
-uint32 g_maxCompletionProcessingTimeMS = 5;
+uint32 g_maxCompletionProcessingTimeMS = 8;
 
-// UDP参数
-uint32						g_rudp_intWritePacketsQueueSize = 65535;
-uint32						g_rudp_intReadPacketsQueueSize = 65535;
-uint32						g_rudp_extWritePacketsQueueSize = 65535;
-uint32						g_rudp_extReadPacketsQueueSize = 65535;
-uint32						g_rudp_tickInterval = 10;
-uint32						g_rudp_minRTO = 10;
-uint32						g_rudp_missAcksResend = 1;
-uint32						g_rudp_mtu = 0;
-bool						g_rudp_congestionControl = false;
-bool						g_rudp_nodelay = true;
+// 8 MiB 是内部 completion 发送队列的故障保护上限，不是正常排队目标。可延后生产者在
+// 128 KiB 停止、32 KiB 恢复，使迁移和生命周期控制消息不会排在数十秒的 Witness 数据之后。
+// The 8 MiB internal completion cap is a failure boundary, not a normal queue target. Deferrable
+// producers pause at 128 KiB and resume at 32 KiB so migration/lifecycle control does not wait
+// behind tens of seconds of Witness traffic.
+uint32 g_completionIntTcpSendBackpressureHighBytes = 128 * 1024;
+uint32 g_completionIntTcpSendBackpressureLowBytes = 32 * 1024;
 
-const char*					UDP_HELLO = "62a559f3fa7748bc22f8e0766019d498";
-const char*					UDP_HELLO_ACK = "1432ad7c829170a76dd31982c3501eca";
+// 这些默认值与 Nex 2.8 SDK 的 KCP 参数保持一致，避免协议两端窗口与更新频率失配。
+// These defaults match the Nex 2.8 SDK KCP settings to avoid mismatched windows and update cadence across peers.
+uint32 g_rudp_intWritePacketsQueueSize = 65535;
+uint32 g_rudp_intReadPacketsQueueSize = 65535;
+uint32 g_rudp_extWritePacketsQueueSize = 65535;
+uint32 g_rudp_extReadPacketsQueueSize = 65535;
+// Internal traffic keeps upstream unlimited batching; external fan-out is bounded
+// so one backlogged client cannot monopolize the component dispatcher.
+// 内部流量保留上游无限批处理；外部扇出限制单批，避免单个积压客户端独占组件 dispatcher。
+uint32 g_rudp_intFlushSegmentsBudget = 0;
+uint32 g_rudp_extFlushSegmentsBudget = 4;
+// Bound KCP-owned payload independently from segment count because stream mode
+// intentionally fills segments close to MSS. Zero disables the byte cap.
+// stream 模式会主动把 segment 填充到接近 MSS，因此必须独立限制 KCP payload；零值表示关闭字节上限。
+uint32 g_rudp_extWriteQueueMaxBytes = 64 * 1024;
+// Hysteresis stops CellApp volatile encoding before KCP reaches the hard admission
+// limit. Zero high watermark disables cross-component feedback.
+// 迟滞水位会在 KCP 到达硬准入上限前停止 CellApp 易变数据编码；高水位为零时关闭跨组件反馈。
+uint32 g_rudp_extVolatileBackpressureHighSegments = 128;
+uint32 g_rudp_extVolatileBackpressureLowSegments = 32;
+uint32 g_rudp_extVolatileBackpressureHighBytes = 32 * 1024;
+uint32 g_rudp_extVolatileBackpressureLowBytes = 8 * 1024;
+uint32 g_rudp_tickInterval = 10;
+// 500 通道 completion 排队会轻易超过 10ms；50ms 下限可抑制伪重传，fast resend 仍负责真实丢包的快速恢复。
+// Completion queuing across 500 channels easily exceeds 10ms; a 50ms floor suppresses spurious retransmits while fast resend still recovers real loss quickly.
+uint32 g_rudp_minRTO = 50;
+uint32 g_rudp_missAcksResend = 1;
+uint32 g_rudp_mtu = 0;
+bool g_rudp_congestionControl = false;
+bool g_rudp_nodelay = true;
+
+const char* UDP_HELLO = "62a559f3fa7748bc22f8e0766019d498";
+const char* UDP_HELLO_ACK = "1432ad7c829170a76dd31982c3501eca";
 
 // network stats
 uint64						g_numPacketsSent = 0;
@@ -73,11 +117,7 @@ uint32						g_extReSendRetries = 3;
 std::string					g_sslCertificate = "";
 std::string					g_sslPrivateKey = "";
 
-// KBEngine.urlopen default timeout settings.
-uint32						g_urlopenTimeout = 10;
-uint32						g_urlopenConnectTimeout = 10;
-uint32						g_urlopenLowSpeedTime = 5;
-uint32						g_urlopenLowSpeedLimit = 30;
+HttpRequestTimeoutConfig	g_httpRequestTimeoutConfig = { 10, 10, 5, 30 };
 
 bool initializeWatcher()
 {
@@ -127,9 +167,9 @@ void finalise(void)
 	Network::destroyObjPool();
 }
 
-#if KBE_PLATFORM != PLATFORM_WIN32	
+#if KBE_PLATFORM != PLATFORM_WIN32		
 #include <sys/poll.h>
-bool kbe_poll(int fd)
+bool kbe_poll(KBESOCKET fd)
 {
 	int32 timeout = 100000;
 	int maxi = 0;
@@ -165,7 +205,7 @@ bool kbe_poll(int fd)
 	}
 }
 #else
-bool kbe_poll(int fd)
+bool kbe_poll(KBESOCKET fd)
 {
 	fd_set	frds;
 	struct timeval tv = { 0, 1000000 }; // 1s
@@ -173,7 +213,9 @@ bool kbe_poll(int fd)
 	FD_ZERO(&frds);
 	FD_SET(fd, &frds);
 
-	int selgot = select(static_cast<int>(fd + 1), &frds, NULL, NULL, &tv);
+	// Winsock 忽略 nfds，传零可避免把完整宽度 SOCKET 再缩窄为 select 的 int 参数。
+	// Winsock ignores nfds, so zero avoids narrowing a full-width SOCKET back to select's int parameter.
+	int selgot = select(0, &frds, NULL, NULL, &tv);
 	if (selgot <= 0)
 		return false;
 	else

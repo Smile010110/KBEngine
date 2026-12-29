@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #ifndef KBE_DATA_TYPES_H
@@ -9,9 +27,9 @@
 #pragma warning (disable : 4910)
 #pragma warning (disable : 4251)
 #endif
-// common include
+// common include	
 #include "datatype.h"
-#include "xml/xml.h"
+#include "xml/xml.h"	
 #include "common/smartpointer.h"
 
 namespace KBEngine{
@@ -19,16 +37,17 @@ typedef SmartPointer<DataType> DataTypePtr;
 
 class DataTypes
 {
-public:
+public:	
 	typedef std::map<std::string, DataTypePtr> DATATYPE_MAP;
 	typedef std::map<DATATYPE_UID, DataType*> UID_DATATYPE_MAP;
 	typedef std::vector< std::string > DATATYPE_ORDERS;
 
 	DataTypes();
-	virtual ~DataTypes();
+	virtual ~DataTypes();	
 
-	static bool initialize(const std::string& file);
-	static bool initialize(const std::string& file, const std::string& requiredPrefix, const std::string& sourceName);
+	static bool initialize(std::string file);
+	static bool initialize(const std::string& file, const std::string& requiredPrefix,
+		const std::string& sourceName);
 	static void finalise(void);
 
 	static bool addDataType(std::string name, DataType* dataType);
@@ -43,10 +62,12 @@ public:
 	static bool validTypeName(const std::string& typeName);
 	static bool validTypeNameWithPrefix(const std::string& typeName, const std::string& prefix);
 
-	static bool loadTypes(const std::string& file);
-	static bool loadTypes(const std::string& file, const std::string& requiredPrefix, const std::string& sourceName);
+	static bool loadTypes(std::string& file);
+	static bool loadTypes(const std::string& file, const std::string& requiredPrefix,
+		const std::string& sourceName);
 	static bool loadTypes(SmartPointer<XML>& xml);
-	static bool loadTypes(SmartPointer<XML>& xml, const std::string& requiredPrefix, const std::string& sourceName);
+	static bool loadTypes(SmartPointer<XML>& xml, const std::string& requiredPrefix,
+		const std::string& sourceName);
 
 	static const DATATYPE_MAP& dataTypes() { return dataTypes_; }
 	static const UID_DATATYPE_MAP& uid_dataTypes() { return uid_dataTypes_; }

@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_MEMORYSTREAM_H
 #define KBE_MEMORYSTREAM_H
@@ -7,28 +25,30 @@
 #include "common/objectpool.h"
 #include "helper/debug_helper.h"
 #include "common/memorystream_converter.h"
+#include <limits>
+#include <stdexcept>
+#include <type_traits>
 	
 namespace KBEngine{
 
-class MemoryStreamException : public std::exception
+class MemoryStreamException
 {
     public:
         MemoryStreamException(bool _add, size_t _pos, size_t _opsize, size_t _size)
-            : _m_add(_add), _m_pos(_pos), _m_opsize(_opsize), _m_size(_size),
-			errStr_(fmt::format("Attempted to {} in MemoryStream (pos:{}, size:{}, opsize:{})!\n",
-				(_m_add ? "put" : "get"), _m_pos, _m_size, _m_opsize))
+            : _m_add(_add), _m_pos(_pos), _m_opsize(_opsize), _m_size(_size)
         {
             PrintPosError();
         }
 
-        void PrintPosError() const
-        {
-			ERROR_MSG(what());
-        }
-
-		const char* what() const noexcept override
+		void PrintPosError() const
 		{
-			return errStr_.c_str();
+			ERROR_MSG(what());
+		}
+
+		std::string what() const
+		{
+			return fmt::format("Attempted to {} in MemoryStream (pos:{}, size:{}, opsize:{})!\n",
+				(_m_add ? "put" : "get"), _m_pos, _m_size, _m_opsize);
 		}
 
     private:
@@ -36,7 +56,6 @@ class MemoryStreamException : public std::exception
         size_t 		_m_pos;
         size_t 		_m_opsize;
         size_t 		_m_size;
-		std::string errStr_;
 };
 
 class MemoryStreamWriteOverflow
@@ -109,6 +128,9 @@ public:
 	virtual void onReclaimObject();
 
     const static size_t DEFAULT_SIZE = 0x100;
+	// 常规网络包约为 1.5 KiB；保留 64 KiB 可覆盖中小序列化，同时阻止偶发大消息长期占住对象池内存。
+	// Regular network packets are about 1.5 KiB; retaining 64 KiB covers small and medium serialization while preventing occasional large messages from pinning pool memory.
+	const static size_t MAX_RETAINED_CAPACITY = 64 * 1024;
 	const static size_t MAX_SIZE = 10000000;
 
     MemoryStream(): rpos_(0), wpos_(0)
@@ -363,7 +385,11 @@ public:
 
     size_t rpos() const { return rpos_; }
 
-    size_t rpos(int rpos)
+    // 有符号位置保留历史负值归零语义；无符号调用统一匹配下方的 size_t 重载。
+    // Signed positions preserve the legacy negative-to-zero behavior; unsigned callers resolve to the size_t overload below.
+    template<typename Position>
+    typename std::enable_if<std::is_integral<Position>::value && std::is_signed<Position>::value, size_t>::type
+    rpos(Position rpos)
     {
 		if(rpos < 0)
 			rpos = 0;
@@ -372,13 +398,29 @@ public:
         return rpos_;
     }
 
+    size_t rpos(size_t rpos)
+    {
+        rpos_ = rpos;
+        return rpos_;
+    }
+
     size_t wpos() const { return wpos_; }
 
-    size_t wpos(int wpos)
+    // 有符号写位置继续接受历史差值计算，无符号位置不再经过 int 窄化。
+    // Signed write positions continue to accept legacy delta calculations, while unsigned positions no longer narrow through int.
+    template<typename Position>
+    typename std::enable_if<std::is_integral<Position>::value && std::is_signed<Position>::value, size_t>::type
+    wpos(Position wpos)
     {
 		if(wpos < 0)
 			wpos = 0;
 
+        wpos_ = wpos;
+        return wpos_;
+    }
+
+    size_t wpos(size_t wpos)
+    {
         wpos_ = wpos;
         return wpos_;
     }
@@ -403,10 +445,12 @@ public:
 
     template <typename T> T read(size_t pos) const
     {
-        if(sizeof(T) > length())
-            throw MemoryStreamException(false, pos, sizeof(T), length());
+        const size_t end = (std::min)(wpos(), data_.size());
+        if (pos > end || sizeof(T) > end - pos)
+            throw MemoryStreamException(false, pos, sizeof(T), pos > end ? 0 : end - pos);
 
-        T val = *((T const*)&data_[pos]);
+        T val;
+        memcpy(&val, &data_[pos], sizeof(T));
         EndianConvert(val);
         return val;
     }
@@ -437,6 +481,14 @@ public:
 		}
 
 		return rsize;
+	}
+
+	std::string readBlobChecked()
+	{
+		const auto size = read<ArraySize>();
+		const auto offset = rpos();
+		read_skip(size);
+		return size ? std::string(reinterpret_cast<const char*>(data() + offset), size) : std::string();
 	}
 
 	void readPackXYZ(float& x, float&y, float& z, float minf = -256.f)
@@ -504,6 +556,10 @@ public:
 	// vector的大小
     virtual size_t size() const { return data_.size(); }
 
+	// 暴露容量用于池内存观测和确定性回归测试，不参与任何线上协议编码。
+	// Expose capacity for pool-memory observability and deterministic regression tests; it does not participate in wire encoding.
+	size_t capacity() const { return data_.capacity(); }
+
 	// vector是否为空
     virtual bool empty() const { return data_.empty(); }
 
@@ -538,9 +594,15 @@ public:
             data_.reserve(ressize);
     }
 
-    void appendBlob(const char *src, ArraySize cnt)
+    void appendBlob(const char *src, size_t cnt)
     {
-        (*this) << cnt;
+		// Blob长度属于线上协议的32位字段，必须在写入前拒绝本机size_t无法表示的值，避免静默截断后破坏后续消息边界。
+		// Blob length is a 32-bit wire field, so reject values that cannot be represented before writing to avoid silent truncation corrupting subsequent message boundaries.
+		if(cnt > static_cast<size_t>(std::numeric_limits<ArraySize>::max()))
+			throw std::length_error("MemoryStream blob exceeds ArraySize");
+
+		const ArraySize wireSize = static_cast<ArraySize>(cnt);
+        (*this) << wireSize;
 
 		if(cnt > 0)
 			append(src, cnt);
@@ -548,20 +610,12 @@ public:
 
 	void appendBlob(const std::string& datas)
     {
-		ArraySize len = (ArraySize)datas.size();
-		(*this) << len;
-
-		if(len > 0)
-			append(datas.data(), len);
+		appendBlob(datas.data(), datas.size());
     }
 
 	void appendBlob(const MemoryStream *stream)
 	{
-		ArraySize len = (ArraySize)stream->length();
-		(*this) << len;
-
-		if (len > 0)
-			append(*stream);
+		appendBlob(reinterpret_cast<const char*>(stream->data() + stream->rpos()), stream->length());
 	}
 
     void append(const std::string& str)
@@ -591,8 +645,8 @@ public:
 			return;
 		}
 
-        if (data_.size() < expectedSize)
-            data_.resize(expectedSize);
+		if (data_.size() < expectedSize)
+			data_.resize(expectedSize);
 
         memcpy(&data_[wpos_], src, cnt);
         wpos_ += cnt;
@@ -845,7 +899,10 @@ protected:
 template <typename T>
 inline MemoryStream &operator<<(MemoryStream &b, std::vector<T> v)
 {
-	uint32 vsize = v.size();
+	if(v.size() > static_cast<size_t>(std::numeric_limits<ArraySize>::max()))
+		throw std::length_error("MemoryStream vector exceeds ArraySize");
+
+	const ArraySize vsize = static_cast<ArraySize>(v.size());
     b << vsize;
     for (typename std::vector<T>::iterator i = v.begin(); i != v.end(); ++i)
     {
@@ -872,7 +929,10 @@ inline MemoryStream &operator>>(MemoryStream &b, std::vector<T> &v)
 template <typename T>
 inline MemoryStream &operator<<(MemoryStream &b, std::list<T> v)
 {
-	ArraySize vsize = v.size();
+	if(v.size() > static_cast<size_t>(std::numeric_limits<ArraySize>::max()))
+		throw std::length_error("MemoryStream list exceeds ArraySize");
+
+	const ArraySize vsize = static_cast<ArraySize>(v.size());
     b << vsize;
     for (typename std::list<T>::iterator i = v.begin(); i != v.end(); ++i)
     {
@@ -899,7 +959,10 @@ inline MemoryStream &operator>>(MemoryStream &b, std::list<T> &v)
 template <typename K, typename V>
 inline MemoryStream &operator<<(MemoryStream &b, std::map<K, V> &m)
 {
-	ArraySize vsize = m.size();
+	if(m.size() > static_cast<size_t>(std::numeric_limits<ArraySize>::max()))
+		throw std::length_error("MemoryStream map exceeds ArraySize");
+
+	const ArraySize vsize = static_cast<ArraySize>(m.size());
     b << vsize;
     for (typename std::map<K, V>::iterator i = m.begin(); i != m.end(); ++i)
     {

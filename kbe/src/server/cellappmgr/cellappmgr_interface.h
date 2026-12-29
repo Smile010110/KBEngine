@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #if defined(DEFINE_IN_INTERFACE)
 	#undef KBE_CELLAPPMGR_INTERFACE_H
@@ -68,11 +86,13 @@ NETWORK_INTERFACE_DECLARE_BEGIN(CellappmgrInterface)
 	CELLAPPMGR_MESSAGE_DECLARE_STREAM(queryWatcher,							NETWORK_VARIABLE_MESSAGE)
 
 	// 更新cellapp信息。
-	CELLAPPMGR_MESSAGE_DECLARE_ARGS4(updateCellapp,							NETWORK_FIXED_MESSAGE,
+	CELLAPPMGR_MESSAGE_DECLARE_ARGS6(updateCellapp,							NETWORK_FIXED_MESSAGE,
 									COMPONENT_ID,							componentID,
 									ENTITY_ID,								numEntities,
 									float,									load,
-									uint32,									flags)
+									uint32,									flags,
+									uint64,									activeWitnesses,
+									uint64,									pendingWitnesses)
 
 	// 开始profile
 	CELLAPPMGR_MESSAGE_DECLARE_STREAM(startProfile,							NETWORK_VARIABLE_MESSAGE)
@@ -99,6 +119,22 @@ NETWORK_INTERFACE_DECLARE_BEGIN(CellappmgrInterface)
 
 	// 工具请求改变space查看器（含添加和删除功能）
 	CELLAPPMGR_MESSAGE_DECLARE_STREAM(setSpaceViewer,						NETWORK_VARIABLE_MESSAGE)
+
+	// 完成运行模式确认后，CellApp 才能进入初始化完成和空间分配流程。
+	CELLAPPMGR_MESSAGE_DECLARE_ARGS6(reportSpacePartitioningMode,			NETWORK_FIXED_MESSAGE,
+									COMPONENT_ID,							cid,
+									uint8,									mode,
+									uint32,									pid,
+									uint64,									processStart,
+									uint64,									pidNamespace,
+									uint64,									process)
+
+	// 固定布局、资源和生命周期消息仅接受已确认的 CellApp 内部连接。
+	CELLAPPMGR_MESSAGE_DECLARE_STREAM(onSpaceLayoutRequest, NETWORK_VARIABLE_MESSAGE)
+	CELLAPPMGR_MESSAGE_DECLARE_STREAM(reqCellRecoveryScope, NETWORK_VARIABLE_MESSAGE)
+	CELLAPPMGR_MESSAGE_DECLARE_STREAM(manageSpaceLayout, NETWORK_VARIABLE_MESSAGE)
+	CELLAPPMGR_MESSAGE_DECLARE_ARGS3(reqCellRunLease, NETWORK_FIXED_MESSAGE, uint64, process, uint64, request,
+		uint8, acknowledged)
 
 NETWORK_INTERFACE_DECLARE_END()
 

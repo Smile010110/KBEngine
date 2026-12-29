@@ -3,10 +3,11 @@
 import socket
 import sys, os, struct
 import traceback
-import select
 
 from . import Define
 from . import MessageStream
+
+_MESSAGE_HEADER = struct.Struct("=HH")
 
 
 class ServerApp:
@@ -16,36 +17,45 @@ class ServerApp:
 		self.socket_ = None
 		self.buffer_ = "".encode() # py25兼容
 		self.msgProcesser_ = {} # { msgID : func, ... }
-		
-	def connect(self, host, port):
+
+	def connect(self, host, port, timeout=None):
 		"""
 		"""
 		assert self.socket_ is None
-		self.socket_ = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-		self.socket_.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-		self.socket_.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 5 * 1024 * 1024)
-		self.socket_.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-		#self.socket_.setblocking(False)
-		self.socket_.connect((host, port))
-	
+		sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+		self.socket_ = sock
+		try:
+			sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+			sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 5 * 1024 * 1024)
+			sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+			sock.settimeout(timeout)
+			sock.connect((host, port))
+			sock.settimeout(None)
+		except BaseException:
+			sock.close()
+			self.socket_ = None
+			raise
+
 	def close(self):
 		"""
 		"""
+		# 半条消息只能由原连接补齐，重连后必须从新的消息头开始。
+		self.buffer_ = "".encode()
 		if self.socket_:
 			self.socket_.close()
 			self.socket_ = None
-	
+
 	def connected(self):
 		"""
 		"""
 		return self.socket_ is not None
-		
+
 	def registerMsg(self, msgID, func):
 		"""
 		"""
 		assert msgID not in self.msgProcesser_
 		self.msgProcesser_[msgID] = func
-		
+
 	def deregisterMsg(self, msgID):
 		"""
 		"""
@@ -55,9 +65,8 @@ class ServerApp:
 		"""
 		"""
 		msg = streamWriter.build()
-		r = self.socket_.send( msg )
-		assert r == len(msg), "r = %s, len(msg) = %s" % (r, len(msg))
-		
+		self.socket_.sendall(msg)
+
 	def recv(self):
 		"""
 		"""
@@ -68,28 +77,37 @@ class ServerApp:
 		"""
 		if not self.connected():
 			return
-			
-		rl, wl, el = select.select([self.socket_.fileno()], [], [], timeout)
-		if rl:
-			data = self.socket_.recv(4096)
-			if len(data) == 0:
-				self.socket_.close()
-				self.socket_ = None
-			
-			self.buffer_ += data
-			return self.processMsg()
-	
+
+		sock = self.socket_
+		previous_timeout = sock.gettimeout()
+		try:
+			sock.settimeout(max(float(timeout), 0.001))
+			data = sock.recv(4096)
+		except socket.timeout:
+			return
+		finally:
+			if self.socket_ is sock:
+				sock.settimeout(previous_timeout)
+
+		if len(data) == 0:
+			self.close()
+			return
+
+		self.buffer_ += data
+		return self.processMsg()
+
 	def processMsg(self):
 		"""
 		"""
-		while len(self.buffer_) > 0:
-			msgID = struct.unpack("=H", self.buffer_[:2])[0]
+		# 一次接收可能只包含下一条消息的部分头部，留给下次接收补齐。
+		while len(self.buffer_) >= _MESSAGE_HEADER.size:
+			msgID, bodyLength = _MESSAGE_HEADER.unpack_from(self.buffer_)
 			assert msgID in self.msgProcesser_, "unknown message id %s" % msgID
-			
-			msgLength = struct.unpack("=H", self.buffer_[2:4])[0] + 4
+
+			msgLength = _MESSAGE_HEADER.size + bodyLength
 			if len(self.buffer_) < msgLength:
 				return
-			
-			stream = MessageStream.MessageStreamReader(self.buffer_[4:msgLength])
+
+			stream = MessageStream.MessageStreamReader(self.buffer_[_MESSAGE_HEADER.size:msgLength])
 			self.buffer_ = self.buffer_[msgLength:]
 			self.msgProcesser_[msgID](stream)

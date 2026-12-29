@@ -21,14 +21,7 @@
 #include <utility>
 #include <vector>
 
-
-#if defined(__UNREAL__) || defined(UE_BUILD_DEBUG) || defined(UE_SERVER) || defined(UE_GAME) || defined(UE_CLIENT) || defined(UE_BUILD_DEVELOPMENT) || defined(UE_BUILD_SHIPPING)
-    #define KBE_PLATFORM_UE 1
-#elif defined(CC_TARGET_PLATFORM)
-    #define KBE_PLATFORM_COCOS 1
-#else
-    #define KBE_PLATFORM_CPP 1
-#endif
+#include "KBEPlatform.h"
 
 
 // #ifdef _WIN32
@@ -142,9 +135,10 @@ struct KBString : public KBStringBase
     }
 
     // ---- 转 std::string ----
-    operator std::string() const {
-        return *this; // 本来就是 UTF-8 string
-    }
+    // 派生类到基类本就隐式可转换，此转换运算符永远不会被使用，删除以避免
+    // clang -Wclass-conversion（KBString 直接继承 std::string）。
+    // A derived-to-base conversion is already implicit, so this operator would
+    // never be used; removed to satisfy clang -Wclass-conversion (KBString inherits std::string).
 
     // ---- AppendInt ----
     void AppendInt(int value)
@@ -233,7 +227,7 @@ struct KBString : public KBStringBase
     }
 
     
-#if defined(KBE_PLATFORM_UE)
+#if KBE_PLATFORM_UE
     // 添加 FString 构造
     KBString(const FString& fstr)
     {
@@ -360,7 +354,7 @@ constexpr int64  MAX_INT64  = INT64_MAX;
 // -------------------------
 // 检测是否在 Unreal Engine 下
 // -------------------------
-#if defined(__UNREAL__) || defined(UE_BUILD_DEBUG) || defined(UE_BUILD_SHIPPING)
+#if KBE_PLATFORM_UE
     #include "CoreMinimal.h" // 引入 FVector 等
     #define KBVECTOR_USE_UE 1
 #else
@@ -498,6 +492,7 @@ struct KBVector4f
     void normalize() { float len = length(); if(len>0) { x/=len; y/=len; z/=len; w/=len; } }
     static float dot(const KBVector4f& a, const KBVector4f& b) { return a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w; }
 
+    bool operator==(const KBVector4f& b) const { return x == b.x && y == b.y && z == b.z && w == b.w; }
     KBVector4f operator+(const KBVector4f& b) const { return KBVector4f(x+b.x, y+b.y, z+b.z, w+b.w); }
     KBVector4f operator-(const KBVector4f& b) const { return KBVector4f(x-b.x, y-b.y, z-b.z, w-b.w); }
     KBVector4f operator*(float s) const { return KBVector4f(x*s, y*s, z*s, w*s); }
@@ -538,7 +533,7 @@ public:
 
 
     // UE TArray 构造与赋值
-#if defined(KBE_PLATFORM_UE)
+#if KBE_PLATFORM_UE
     // ===========================
     // TArray 构造与赋值
     // ===========================

@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "method.h"
@@ -21,10 +39,10 @@ SCRIPT_INIT(RemoteEntityMethod, tp_call, 0, 0, 0, 0)
 
 //-------------------------------------------------------------------------------------
 RemoteEntityMethod::RemoteEntityMethod(MethodDescription* methodDescription, 
-	EntityCallAbstract* entityCall, PyTypeObject* pyType):
+	EntityCallAbstract* entitycall, PyTypeObject* pyType):
 script::ScriptObject((pyType == NULL ? getScriptType() : pyType), false),
 methodDescription_(methodDescription),
-pEntityCall_(entityCall)
+pEntityCall_(entitycall)
 {
 	Py_INCREF(pEntityCall_);
 }
@@ -44,7 +62,10 @@ const char* RemoteEntityMethod::getName(void) const
 //-------------------------------------------------------------------------------------
 PyObject* RemoteEntityMethod::tp_call(PyObject* self, PyObject* args, 
 	PyObject* kwds)	
-{	
+{
+	if (!MethodDescription::checkRpcKeywords(kwds))
+		return nullptr;
+
 	RemoteEntityMethod* rmethod = static_cast<RemoteEntityMethod*>(self);
 	MethodDescription* methodDescription = rmethod->getDescription();
 	EntityCallAbstract* entityCall = rmethod->getEntityCall();
@@ -63,7 +84,7 @@ PyObject* RemoteEntityMethod::tp_call(PyObject* self, PyObject* args,
 		}
 		catch (MemoryStreamWriteOverflow & err)
 		{
-			ERROR_MSG(fmt::format("RemoteEntityMethod::tp_call(): {}.{}() {}, error={}\n", 
+			ERROR_MSG(fmt::format("RemoteEntityMethod::tp_call(): {}.{}() {}, error={}\n",
 				entityCall->pScriptDefModule()->getName(), rmethod->getName(), entityCall->id(), err.what()));
 
 			MemoryStream::reclaimPoolObject(mstream);
@@ -78,7 +99,7 @@ PyObject* RemoteEntityMethod::tp_call(PyObject* self, PyObject* args,
 		entityCall->newCall((*pSendBundle));
 
 		if(mstream->wpos() > 0)
-			(*pSendBundle).append(mstream->data(), static_cast<int>(mstream->wpos()));
+			(*pSendBundle).append(mstream->data(), mstream->wpos());
 
 		MemoryStream::reclaimPoolObject(mstream);
 		entityCall->sendCall(pSendBundle);

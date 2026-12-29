@@ -1,8 +1,28 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "orders.h"
 #include "profile.h"
 #include "interfaces.h"
+#include "dbmgr/raw_database_command.h"
+#include "db_interface/db_query_result.h"
 #include "interfaces_tasks.h"
 #include "interfaces_interface.h"
 #include "network/common.h"
@@ -11,6 +31,9 @@
 #include "network/message_handler.h"
 #include "thread/threadpool.h"
 #include "server/components.h"
+#include "server/plugin_runtime.h"
+#include "server/asyncio_helper.h"
+#include "server/interfaces_payload_guard.h"
 #include "server/telnet_server.h"
 
 #include "baseapp/baseapp_interface.h"
@@ -20,10 +43,24 @@
 #include "loginapp/loginapp_interface.h"
 #include "dbmgr/dbmgr_interface.h"	
 
-#include "server/asyncio_helper.h"
-
 namespace KBEngine{
-	
+
+namespace
+{
+bool parseResponseCode(PyObject* value, SERVER_ERROR_CODE& code)
+{
+	// H 会把 65536 截断为 SERVER_SUCCESS。必须在查找和移除待处理请求前校验原值。
+	return script::parseBoundedUnsigned(value, code, SERVER_ERROR_CODE(SERVER_ERR_MAX - 1), "errorCode");
+}
+
+bool isAvailableDbmgrChannel(Network::Channel* pChannel, COMPONENT_ID expectedComponentID = 0)
+{
+	return pChannel != NULL && !pChannel->isDestroyed() && pChannel->condemn() == 0 &&
+		(expectedComponentID == 0 || pChannel->componentID() == expectedComponentID) &&
+		Components::getSingleton().isExpectedComponentChannel(DBMGR_TYPE, pChannel);
+}
+}
+
 ServerConfig g_serverConfig;
 KBE_SINGLETON_INIT(Interfaces);
 
@@ -35,6 +72,8 @@ Interfaces::Interfaces(Network::EventDispatcher& dispatcher,
 			 COMPONENT_ID componentID):
 	PythonApp(dispatcher, ninterface, componentType, componentID),
 	mainProcessTimer_(),
+	orders_(),
+	nextOrdersTimeout_(0),
 	reqCreateAccount_requests_(),
 	reqAccountLogin_requests_(),
 	pTelnetServer_(NULL),
@@ -54,9 +93,11 @@ Interfaces::~Interfaces()
 		REQCREATE_MAP::iterator iter = reqCreateAccount_requests_.begin();
 		for(; iter != reqCreateAccount_requests_.end(); ++iter)
 		{
-			WARNING_MSG(fmt::format("Interfaces::~Interfaces(): Discarding {0}/{1} reqCreateAccount[{2:p}] tasks.\n", 
+			WARNING_MSG(fmt::format("Interfaces::~Interfaces(): Discarding {0}/{1} reqCreateAccount[{2:p}] tasks.\n",
 				++i, reqCreateAccount_requests_.size(), (void*)iter->second));
+			delete iter->second;
 		}
+		reqCreateAccount_requests_.clear();
 	}
 
 	if(reqAccountLogin_requests_.size() > 0)
@@ -65,9 +106,11 @@ Interfaces::~Interfaces()
 		REQLOGIN_MAP::iterator iter = reqAccountLogin_requests_.begin();
 		for(; iter != reqAccountLogin_requests_.end(); ++iter)
 		{
-			WARNING_MSG(fmt::format("Interfaces::~Interfaces(): Discarding {0}/{1} reqAccountLogin[{2:p}] tasks.\n", 
+			WARNING_MSG(fmt::format("Interfaces::~Interfaces(): Discarding {0}/{1} reqAccountLogin[{2:p}] tasks.\n",
 				++i, reqAccountLogin_requests_.size(), (void*)iter->second));
+			delete iter->second;
 		}
+		reqAccountLogin_requests_.clear();
 	}
 }
 
@@ -117,6 +160,34 @@ void Interfaces::handleMainTick()
 	
 	threadPool_.onMainThreadTick();
 	networkInterface().processChannels(&InterfacesInterface::messageHandlers);
+	cleanupExpiredOrders();
+}
+
+//-------------------------------------------------------------------------------------
+void Interfaces::cleanupExpiredOrders()
+{
+	const uint64 now = timestamp();
+	if (nextOrdersTimeout_ == 0 || now < nextOrdersTimeout_)
+		return;
+
+	size_t expiredCount = 0;
+	nextOrdersTimeout_ = 0;
+	for (ORDERS::iterator iter = orders_.begin(); iter != orders_.end();)
+	{
+		if (iter->second->timeout <= now)
+		{
+			iter = orders_.erase(iter);
+			++expiredCount;
+			continue;
+		}
+
+		if (nextOrdersTimeout_ == 0 || iter->second->timeout < nextOrdersTimeout_)
+			nextOrdersTimeout_ = iter->second->timeout;
+		++iter;
+	}
+
+	if (expiredCount > 0)
+		WARNING_MSG(fmt::format("Interfaces::cleanupExpiredOrders: expiredCount={}.\n", expiredCount));
 }
 
 //-------------------------------------------------------------------------------------
@@ -135,13 +206,11 @@ bool Interfaces::inInitialize()
 	return true;
 }
 
-
-//-------------------------------------------------------------------------------------	
-
 //-------------------------------------------------------------------------------------
 bool Interfaces::initializeEnd()
 {
-	PythonApp::initializeEnd();
+	if (!PythonApp::initializeEnd())
+		return false;
 
 	mainProcessTimer_ = this->dispatcher().addTimer(1000000 / g_kbeSrvConfig.gameUpdateHertz(), this,
 							reinterpret_cast<void *>(TIMEOUT_TICK));
@@ -159,7 +228,8 @@ bool Interfaces::initializeEnd()
 										const_cast<char*>("onInterfaceAppReady"), 
 										const_cast<char*>(""));
 
-	if (pyResult != NULL) {
+	if(pyResult != NULL)
+	{
 		AsyncioHelper::submitCoroutine(pyResult);
 		Py_DECREF(pyResult);
 	}
@@ -174,7 +244,10 @@ bool Interfaces::initializeEnd()
 		g_kbeSrvConfig.getInterfaces().telnet_port);
 
 	Components::getSingleton().extraData4(pTelnetServer_->port());
-	return ret;
+	if (!ret)
+		return false;
+
+	return PluginRuntime::instance().onComponentReady(true);
 }
 
 //-------------------------------------------------------------------------------------		
@@ -190,10 +263,10 @@ void Interfaces::onInstallPyModules()
 		}
 	}
 
-	APPEND_SCRIPT_MODULE_METHOD(module,		chargeResponse,					__py_chargeResponse,									METH_VARARGS,	0);
-	APPEND_SCRIPT_MODULE_METHOD(module,		accountLoginResponse,			__py_accountLoginResponse,								METH_VARARGS,	0);
-	APPEND_SCRIPT_MODULE_METHOD(module,		createAccountResponse,			__py_createAccountResponse,								METH_VARARGS,	0);
-	APPEND_SCRIPT_MODULE_METHOD(module,		executeRawDatabaseCommand,		__py_executeRawDatabaseCommand,							METH_VARARGS,	0);
+	APPEND_SCRIPT_FAST_METHOD(module, chargeResponse, __py_chargeResponse);
+	APPEND_SCRIPT_FAST_METHOD(module, accountLoginResponse, __py_accountLoginResponse);
+	APPEND_SCRIPT_FAST_METHOD(module, createAccountResponse, __py_createAccountResponse);
+	APPEND_SCRIPT_FAST_METHOD(module, executeRawDatabaseCommand, __py_executeRawDatabaseCommand);
 }
 
 //-------------------------------------------------------------------------------------		
@@ -236,68 +309,19 @@ void Interfaces::onRegisterNewApp(Network::Channel* pChannel, int32 uid, std::st
 		InterfacesInterface::onRegisterNewAppArgs11::staticAddToBundle((*pBundle), getUserUID(), getUsername(),
 			g_componentType, g_componentID,
 			g_componentGlobalOrder, g_componentGroupOrder,
-			networkInterface().intTcpAddr().ip, networkInterface().intTcpAddr().port,
-			networkInterface().extTcpAddr().ip, networkInterface().extTcpAddr().port, g_kbeSrvConfig.getConfig().externalAddress);
+			networkInterface().intaddr().ip,networkInterface().intaddr().port,
+			networkInterface().extaddr().ip, networkInterface().extaddr().port, g_kbeSrvConfig.getConfig().externalAddress);
 
 		pChannel->send(pBundle);
 	}
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* Interfaces::__py_executeRawDatabaseCommand(PyObject* self, PyObject* args)
+PyObject* Interfaces::__py_executeRawDatabaseCommand(PyObject* self, const script::Args& args)
 {
-	Py_ssize_t argCount = PyTuple_Size(args);
-	PyObject* pycallback = NULL;
-	PyObject* pyDBInterfaceName = NULL;
-	int ret = 0;
-	ENTITY_ID eid = -1;
-
-	char* data = NULL;
-	Py_ssize_t size;
-
-	if (argCount == 4)
-		ret = PyArg_ParseTuple(args, "s#|O|i|O", &data, &size, &pycallback, &eid, &pyDBInterfaceName);
-	else if (argCount == 3)
-		ret = PyArg_ParseTuple(args, "s#|O|i", &data, &size, &pycallback, &eid);
-	else if (argCount == 2)
-		ret = PyArg_ParseTuple(args, "s#|O", &data, &size, &pycallback);
-	else if (argCount == 1)
-		ret = PyArg_ParseTuple(args, "s#", &data, &size);
-
-	if (!ret)
-	{
-		PyErr_Format(PyExc_TypeError, "KBEngine::executeRawDatabaseCommand: args error!");
-		PyErr_PrintEx(0);
-		S_Return;
-	}
-
-	std::string dbInterfaceName = "default";
-	if (pyDBInterfaceName)
-	{
-		dbInterfaceName = PyUnicode_AsUTF8AndSize(pyDBInterfaceName, NULL);
-
-		if (!g_kbeSrvConfig.dbInterface(dbInterfaceName))
-		{
-			PyErr_Format(PyExc_TypeError, "KBEngine::executeRawDatabaseCommand: args4, incorrect dbInterfaceName(%s)!",
-				dbInterfaceName.c_str());
-
-			PyErr_PrintEx(0);
-			S_Return;
-		}
-	}
-
-	Interfaces::getSingleton().executeRawDatabaseCommand(data, (uint32)size, pycallback, eid, dbInterfaceName);
-	S_Return;
-}
-
-//-------------------------------------------------------------------------------------
-void Interfaces::executeRawDatabaseCommand(const char* datas, uint32 size, PyObject* pycallback, ENTITY_ID eid, const std::string& dbInterfaceName)
-{
-	if (datas == NULL)
-	{
-		ERROR_MSG("KBEngine::executeRawDatabaseCommand: execute error!\n");
-		return;
-	}
+	RawDatabaseCommand command;
+	if (!command.parse(args))
+		return nullptr;
 
 	Components::COMPONENTS& cts = Components::getSingleton().getComponents(DBMGR_TYPE);
 	Components::ComponentInfos* dbmgrinfos = NULL;
@@ -308,43 +332,19 @@ void Interfaces::executeRawDatabaseCommand(const char* datas, uint32 size, PyObj
 		dbmgrinfos = &(cts[(rand() % cts.size())]);
 	}
 
-	if (dbmgrinfos == NULL || dbmgrinfos->pChannel == NULL || dbmgrinfos->cid == 0)
-	{
-		ERROR_MSG("KBEngine::executeRawDatabaseCommand: not found dbmgr!\n");
-		return;
-	}
-
-	int dbInterfaceIndex = g_kbeSrvConfig.dbInterfaceName2dbInterfaceIndex(dbInterfaceName);
-	if (dbInterfaceIndex < 0)
-	{
-		ERROR_MSG(fmt::format("KBEngine::executeRawDatabaseCommand: not found dbInterface({})!\n",
-			dbInterfaceName));
-
-		return;
-	}
-
-	//INFO_MSG(fmt::format("KBEngine::executeRawDatabaseCommand{}:{}.\n", (eid > 0 ? fmt::format("(entityID={})", eid) : ""), datas));
-
-	Network::Bundle* pBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
-	(*pBundle).newMessage(DbmgrInterface::executeRawDatabaseCommand);
-	(*pBundle) << eid;
-	(*pBundle) << (uint16)dbInterfaceIndex;
-	(*pBundle) << componentID_ << componentType_;
-
-	CALLBACK_ID callbackID = 0;
-
-	if (pycallback && PyCallable_Check(pycallback))
-		callbackID = callbackMgr().save(pycallback);
-
-	(*pBundle) << callbackID;
-	(*pBundle) << size;
-	(*pBundle).append(datas, size);
-	dbmgrinfos->pChannel->send(pBundle);
+	if (!command.send(dbmgrinfos, getSingleton().callbackMgr()))
+		return nullptr;
+	S_Return;
 }
 
 //-------------------------------------------------------------------------------------
 void Interfaces::onExecuteRawDatabaseCommandCB(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 {
+	if (!isAvailableDbmgrChannel(pChannel))
+	{
+		s.done();
+		return;
+	}
 	std::string err;
 	CALLBACK_ID callbackID = 0;
 	uint32 nrows = 0;
@@ -383,20 +383,8 @@ void Interfaces::onExecuteRawDatabaseCommandCB(Network::Channel* pChannel, KBEng
 				PyObject* pRow = PyList_New(nfields);
 				for (uint32 j = 0; j < nfields; ++j)
 				{
-					std::string cell;
-					s.readBlob(cell);
-
-					PyObject* pCell = NULL;
-
-					if (cell == "KBE_QUERY_DB_NULL")
-					{
-						Py_INCREF(Py_None);
-						pCell = Py_None;
-					}
-					else
-					{
-						pCell = PyBytes_FromStringAndSize(cell.data(), cell.length());
-					}
+					const auto cell = DBQueryResult::readCell(s);
+					PyObject* pCell = cell ? PyBytes_FromStringAndSize(cell->data(), cell->size()) : Py_NewRef(Py_None);
 
 					PyList_SET_ITEM(pRow, j, pCell);
 				}
@@ -443,7 +431,8 @@ void Interfaces::onExecuteRawDatabaseCommandCB(Network::Channel* pChannel, KBEng
 	{
 		SCOPED_PROFILE(SCRIPTCALL_PROFILE);
 
-		PyObjectPtr pyfunc = pyCallbackMgr_.take(callbackID);
+		PyObjectPtr pyfunc = pyCallbackMgr_.take(callbackID,
+			CallbackSourceContext::component(DBMGR_TYPE, pChannel->componentID(), pChannel->sessionEpoch()));
 		if (pyfunc != NULL)
 		{
 			PyObject* pyResult = PyObject_CallFunction(pyfunc.get(),
@@ -472,12 +461,16 @@ void Interfaces::onExecuteRawDatabaseCommandCB(Network::Channel* pChannel, KBEng
 void Interfaces::eraseOrders(std::string ordersid)
 {
 	ORDERS::iterator iter = orders_.find(ordersid);
-	if(iter != orders_.end())
+	if(iter == orders_.end())
 	{
-		ERROR_MSG(fmt::format("Interfaces::eraseOrders: chargeID={} not found!\n", ordersid));
+		ERROR_MSG(fmt::format("Interfaces::eraseOrders: chargeIDSize={} not found.\n", ordersid.size()));
+		return;
 	}
 
+	const bool erasedNextOrder = iter->second->timeout == nextOrdersTimeout_;
 	orders_.erase(iter);
+	if (erasedNextOrder)
+		nextOrdersTimeout_ = timestamp();
 }
 
 //-------------------------------------------------------------------------------------
@@ -536,7 +529,8 @@ void Interfaces::reqCreateAccount(Network::Channel* pChannel, KBEngine::MemorySt
 										password.c_str(),
 										datas.c_str(), datas.length());
 
-	if (pyResult != NULL) {
+	if(pyResult != NULL)
+	{
 		AsyncioHelper::submitCoroutine(pyResult);
 		Py_DECREF(pyResult);
 	}
@@ -552,17 +546,20 @@ void Interfaces::createAccountResponse(std::string commitName, std::string realA
 	if (iter == reqCreateAccount_requests_.end())
 	{
 		// 理论上不可能找不到，但如果真找不到，这是个很恐怖的事情，必须写日志记录下来
-		ERROR_MSG(fmt::format("Interfaces::createAccountResponse: accountName '{}' not found!" \
-			"realAccountName = '{}', extra datas = '{}', error code = '{}'\n", 
-			commitName, 
-			realAccountName, 
-			extraDatas, 
-			errorCode));
+		ERROR_MSG(fmt::format("Interfaces::createAccountResponse: request not found, "
+			"commitNameSize={}, realAccountNameSize={}, extraDatasSize={}, errorCode={}\n",
+			commitName.size(), realAccountName.size(), extraDatas.size(), errorCode));
 
 		return;
 	}
 
 	CreateAccountTask *task = iter->second;
+	if (!task->enable)
+	{
+		reqCreateAccount_requests_.erase(iter);
+		delete task;
+		return;
+	}
 
 	Network::Bundle* pBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
 
@@ -590,7 +587,7 @@ void Interfaces::createAccountResponse(std::string commitName, std::string realA
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* Interfaces::__py_createAccountResponse(PyObject* self, PyObject* args)
+PyObject* Interfaces::__py_createAccountResponse(PyObject* self, const script::Args& args)
 {
 	const char *commitName;
 	const char *realAccountName;
@@ -598,7 +595,9 @@ PyObject* Interfaces::__py_createAccountResponse(PyObject* self, PyObject* args)
     Py_ssize_t extraDatas_size = 0;
 	KBEngine::SERVER_ERROR_CODE errCode;
 
-	if (!PyArg_ParseTuple(args, "ssy#H", &commitName, &realAccountName, &extraDatas, &extraDatas_size, &errCode))
+	PyObject* pyCode;
+	if (!args.parse(script::sig::createAccountResponse, &commitName, &realAccountName, &extraDatas, &extraDatas_size, &pyCode) ||
+		!parseResponseCode(pyCode, errCode))
 		return NULL;
 
 	Interfaces::getSingleton().createAccountResponse(std::string(commitName),
@@ -650,7 +649,8 @@ void Interfaces::onAccountLogin(Network::Channel* pChannel, KBEngine::MemoryStre
 										password.c_str(), 
 										datas.c_str(), datas.length());
 
-	if (pyResult != NULL) {
+	if(pyResult != NULL)
+	{
 		AsyncioHelper::submitCoroutine(pyResult);
 		Py_DECREF(pyResult);
 	}
@@ -666,17 +666,20 @@ void Interfaces::accountLoginResponse(std::string commitName, std::string realAc
 	if (iter == reqAccountLogin_requests_.end())
 	{
 		// 理论上不可能找不到，但如果真找不到，这是个很恐怖的事情，必须写日志记录下来
-		ERROR_MSG(fmt::format("Interfaces::accountLoginResponse: commitName '{}' not found! " \
-			"realAccountName = '{}', extra datas = '{}', error code = '{}'\n", 
-			commitName, 
-			realAccountName, 
-			extraDatas, 
-			errorCode));
+		ERROR_MSG(fmt::format("Interfaces::accountLoginResponse: request not found, "
+			"commitNameSize={}, realAccountNameSize={}, extraDatasSize={}, errorCode={}\n",
+			commitName.size(), realAccountName.size(), extraDatas.size(), errorCode));
 
 		return;
 	}
 
 	LoginAccountTask *task = iter->second;
+	if (!task->enable)
+	{
+		reqAccountLogin_requests_.erase(iter);
+		delete task;
+		return;
+	}
 
 	Network::Bundle* pBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
 	
@@ -704,7 +707,7 @@ void Interfaces::accountLoginResponse(std::string commitName, std::string realAc
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* Interfaces::__py_accountLoginResponse(PyObject* self, PyObject* args)
+PyObject* Interfaces::__py_accountLoginResponse(PyObject* self, const script::Args& args)
 {
 	const char *commitName;
 	const char *realAccountName;
@@ -712,7 +715,9 @@ PyObject* Interfaces::__py_accountLoginResponse(PyObject* self, PyObject* args)
     Py_ssize_t extraDatas_size = 0;
 	KBEngine::SERVER_ERROR_CODE errCode;
 
-	if (!PyArg_ParseTuple(args, "ssy#H", &commitName, &realAccountName, &extraDatas, &extraDatas_size, &errCode))
+	PyObject* pyCode;
+	if (!args.parse(script::sig::accountLoginResponse, &commitName, &realAccountName, &extraDatas, &extraDatas_size, &pyCode) ||
+		!parseResponseCode(pyCode, errCode))
 		return NULL;
 
 	Interfaces::getSingleton().accountLoginResponse(std::string(commitName),
@@ -727,6 +732,19 @@ PyObject* Interfaces::__py_accountLoginResponse(PyObject* self, PyObject* args)
 //-------------------------------------------------------------------------------------
 void Interfaces::charge(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 {
+	if (!isAvailableDbmgrChannel(pChannel))
+	{
+		WARNING_MSG("Interfaces::charge: rejected non-DBMgr source.\n");
+		s.done();
+		return;
+	}
+	if (!InterfacesPayloadGuard::validateInterfacesChargeStream(s))
+	{
+		WARNING_MSG("Interfaces::charge: rejected malformed or oversized payload.\n");
+		s.done();
+		return;
+	}
+
 	OrdersCharge* pOrdersCharge = new OrdersCharge();
 
 	pOrdersCharge->timeout = timestamp() + uint64(g_kbeSrvConfig.interfaces_orders_timeout_ * stampsPerSecond());
@@ -740,21 +758,23 @@ void Interfaces::charge(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 	s.readBlob(pOrdersCharge->postDatas);
 	s >> pOrdersCharge->cbid;
 
-	INFO_MSG(fmt::format("Interfaces::charge: componentID={4}, chargeID={0}, dbid={1}, cbid={2}, datas={3}!\n",
-		pOrdersCharge->ordersID, pOrdersCharge->dbid, pOrdersCharge->cbid, pOrdersCharge->postDatas, pOrdersCharge->baseappID));
+	// Provider payloads are opaque and may contain signed receipts or credentials.
+	// 平台载荷是不透明数据，可能包含签名收据或凭据，日志仅记录长度。
+	INFO_MSG(fmt::format("Interfaces::charge: componentID={}, chargeIDSize={}, dbid={}, cbid={}, datasSize={}!\n",
+		pOrdersCharge->baseappID, pOrdersCharge->ordersID.size(), pOrdersCharge->dbid,
+		pOrdersCharge->cbid, pOrdersCharge->postDatas.size()));
 
 	ORDERS::iterator iter = orders_.find(pOrdersCharge->ordersID);
 	if(iter != orders_.end())
 	{
-		ERROR_MSG(fmt::format("Interfaces::charge: chargeID={} is exist!\n", pOrdersCharge->ordersID));
+		ERROR_MSG(fmt::format("Interfaces::charge: duplicate chargeIDSize={}.\n", pOrdersCharge->ordersID.size()));
 		delete pOrdersCharge;
 		return;
 	}
 
-	ChargeTask* pinfo = new ChargeTask();
-	pinfo->orders = *pOrdersCharge;
-	pinfo->pOrders = pOrdersCharge;
 	orders_[pOrdersCharge->ordersID].reset(pOrdersCharge);
+	if (nextOrdersTimeout_ == 0 || pOrdersCharge->timeout < nextOrdersTimeout_)
+		nextOrdersTimeout_ = pOrdersCharge->timeout;
 	
 	// 把请求交由脚本处理
 	SCOPED_PROFILE(SCRIPTCALL_PROFILE);
@@ -767,7 +787,8 @@ void Interfaces::charge(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 										pOrdersCharge->dbid, 
 										pOrdersCharge->postDatas.c_str(), pOrdersCharge->postDatas.length());
 
-	if (pyResult != NULL) {
+	if(pyResult != NULL)
+	{
 		AsyncioHelper::submitCoroutine(pyResult);
 		Py_DECREF(pyResult);
 	}
@@ -778,45 +799,45 @@ void Interfaces::charge(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 //-------------------------------------------------------------------------------------
 void Interfaces::chargeResponse(std::string orderID, std::string extraDatas, KBEngine::SERVER_ERROR_CODE errorCode)
 {
+	if (!InterfacesPayloadGuard::isValidChargeID(orderID) ||
+		!InterfacesPayloadGuard::isValidChargeData(extraDatas) ||
+		!InterfacesPayloadGuard::isValidErrorCode(errorCode))
+	{
+		WARNING_MSG(fmt::format("Interfaces::chargeResponse: rejected fields, orderIDSize={}, extraDatasSize={}, errorCode={}.\n",
+			orderID.size(), extraDatas.size(), errorCode));
+		return;
+	}
+
 	ORDERS::iterator iter = orders_.find(orderID);
 	if (iter == orders_.end())
 	{
-		ERROR_MSG(fmt::format("Interfaces::chargeResponse: order id '{}' not found! extra datas = '{}', error code = '{}'\n", 
-			orderID, 
-			extraDatas, 
-			errorCode));
-		
+		ERROR_MSG(fmt::format("Interfaces::chargeResponse: order not found, "
+			"orderIDSize={}, extraDatasSize={}, errorCode={}\n", orderID.size(), extraDatas.size(), errorCode));
+
 		// 这种情况也需要baseapp处理onLoseChargeCB
 		// 例如某些时候客户端出问题未向服务器注册这个订单号，但是计费平台有返回的情况
 		// 将订单发送给注册的所有的dbmgr
-		const Network::NetworkInterface::ChannelMap& channels = Interfaces::getSingleton().networkInterface().channels();
-		if(channels.size() > 0)
+		Components::COMPONENTS& dbmgrs = Components::getSingleton().getComponents(DBMGR_TYPE);
+		bool sent = false;
+		for (Components::COMPONENTS::iterator componentIter = dbmgrs.begin();
+			componentIter != dbmgrs.end(); ++componentIter)
 		{
-			Network::NetworkInterface::ChannelMap::const_iterator channeliter = channels.begin();
-			for(; channeliter != channels.end(); ++channeliter)
-			{
-				Network::Channel* pChannel = channeliter->second;
-				if(pChannel)
-				{
-					COMPONENT_ID baseappID = 0;
-					DBID dbid = 0;
-					CALLBACK_ID cbid = 0;
+			Network::Channel* pDbmgrChannel = componentIter->pChannel;
+			if (!isAvailableDbmgrChannel(pDbmgrChannel, componentIter->cid))
+				continue;
 
-					Network::Bundle* pBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
-
-					(*pBundle).newMessage(DbmgrInterface::onChargeCB);
-					(*pBundle) << baseappID << orderID << dbid;
-					(*pBundle).appendBlob(extraDatas);
-					(*pBundle) << cbid;
-					(*pBundle) << errorCode;
-					pChannel->send(pBundle);
-				}
-			}
+			Network::Bundle* pBundle = Network::Bundle::createPoolObject(OBJECTPOOL_POINT);
+			(*pBundle).newMessage(DbmgrInterface::onChargeCB);
+			(*pBundle) << COMPONENT_ID(0) << orderID << DBID(0);
+			(*pBundle).appendBlob(extraDatas);
+			(*pBundle) << CALLBACK_ID(0) << errorCode;
+			pDbmgrChannel->send(pBundle);
+			sent = true;
 		}
-		else
+		if (!sent)
 		{
-			ERROR_MSG(fmt::format("Interfaces::chargeResponse: not found channels. orders={}, datas={}\n", 
-				orderID, extraDatas));
+			ERROR_MSG(fmt::format("Interfaces::chargeResponse: not found DBMgr channels, orderIDSize={}, datasSize={}\n",
+				orderID.size(), extraDatas.size()));
 		}
 
 		return;
@@ -835,42 +856,40 @@ void Interfaces::chargeResponse(std::string orderID, std::string extraDatas, KBE
 
 	Network::Channel* pChannel = networkInterface().findChannel(orders->address);
 
-	if(pChannel)
+	if(isAvailableDbmgrChannel(pChannel, orders->dbmgrID))
 	{
 		pChannel->send(pBundle);
 	}
 	else
 	{
-		ERROR_MSG(fmt::format("Interfaces::chargeResponse: not found channels. orders={}, datas={}\n", 
-			orderID, extraDatas));
+		ERROR_MSG(fmt::format("Interfaces::chargeResponse: stale DBMgr session, orderIDSize={}, datasSize={}\n",
+			orderID.size(), extraDatas.size()));
 
 		Network::Bundle::reclaimPoolObject(pBundle);
 	}
 
+	const bool erasedNextOrder = orders->timeout == nextOrdersTimeout_;
 	orders_.erase(iter);
+	if (erasedNextOrder)
+		nextOrdersTimeout_ = timestamp();
 }
 
 //-------------------------------------------------------------------------------------
-PyObject* Interfaces::__py_chargeResponse(PyObject* self, PyObject* args)
+PyObject* Interfaces::__py_chargeResponse(PyObject* self, const script::Args& args)
 {
 	const char *orderID;
     char *extraDatas = NULL;
     Py_ssize_t extraDatas_size = 0;
 	KBEngine::SERVER_ERROR_CODE errCode;
 
-	if (!PyArg_ParseTuple(args, "sy#H", &orderID, &extraDatas, &extraDatas_size, &errCode))
+	PyObject* pyCode;
+	if (!args.parse(script::sig::chargeResponse, &orderID, &extraDatas, &extraDatas_size, &pyCode) ||
+		!parseResponseCode(pyCode, errCode))
 		return NULL;
 
-	if (errCode < SERVER_ERR_MAX)
-	{
-		Interfaces::getSingleton().chargeResponse(std::string(orderID),
-			(extraDatas && extraDatas_size > 0) ? std::string(extraDatas, extraDatas_size) : std::string(""),
-			errCode);
-	}
-	else
-	{
-		//ERROR_MSG(fmt::format());
-	}
+	Interfaces::getSingleton().chargeResponse(std::string(orderID),
+		(extraDatas && extraDatas_size > 0) ? std::string(extraDatas, extraDatas_size) : std::string(""),
+		errCode);
 
 	SCRIPT_ERROR_CHECK();
 	S_Return;
@@ -879,18 +898,29 @@ PyObject* Interfaces::__py_chargeResponse(PyObject* self, PyObject* args)
 //-------------------------------------------------------------------------------------
 void Interfaces::eraseClientReq(Network::Channel* pChannel, std::string& logkey)
 {
+	if (!isAvailableDbmgrChannel(pChannel))
+	{
+		WARNING_MSG("Interfaces::eraseClientReq: rejected non-DBMgr source.\n");
+		return;
+	}
+	if (!InterfacesPayloadGuard::isValidClientRequestKey(logkey))
+	{
+		WARNING_MSG(fmt::format("Interfaces::eraseClientReq: rejected keySize={}.\n", logkey.size()));
+		return;
+	}
+
 	REQCREATE_MAP::iterator citer = reqCreateAccount_requests_.find(logkey);
 	if(citer != reqCreateAccount_requests_.end())
 	{
 		citer->second->enable = false;
-		DEBUG_MSG(fmt::format("Interfaces::eraseClientReq: reqCreateAccount_logkey={} set disabled!\n", logkey));
+		DEBUG_MSG(fmt::format("Interfaces::eraseClientReq: create request keySize={} disabled.\n", logkey.size()));
 	}
 
 	REQLOGIN_MAP::iterator liter = reqAccountLogin_requests_.find(logkey);
 	if(liter != reqAccountLogin_requests_.end())
 	{
 		liter->second->enable = false;
-		DEBUG_MSG(fmt::format("Interfaces::eraseClientReq: reqAccountLogin_logkey={} set disabled!\n", logkey));
+		DEBUG_MSG(fmt::format("Interfaces::eraseClientReq: login request keySize={} disabled.\n", logkey.size()));
 	}
 }
 

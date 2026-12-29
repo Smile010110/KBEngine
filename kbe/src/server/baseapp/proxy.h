@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #ifndef KBE_PROXY_H
@@ -81,9 +99,7 @@ public:
 	*/
 	void onClientEnabled(void);
 	
-	/**
-		一个数据下载任务完成
-	*/
+	bool ownsDownload(const DataDownload& task) const { return dataDownloads_.contains(task); }
 	void onStreamComplete(int16 id, bool success);
 
 	/**
@@ -112,12 +128,12 @@ public:
 	*/
 	INLINE COMPONENT_CLIENT_TYPE getClientType() const;
 	INLINE void setClientType(COMPONENT_CLIENT_TYPE ctype);
-	DECLARE_PY_MOTHOD_ARG0(pyGetClientType);
+	PyObject* pyGetClientType();
 
 	/**
 		断开客户端连接
 	*/
-	DECLARE_PY_MOTHOD_ARG0(pyDisconnect);
+	PyObject* pyDisconnect();
 
 	/**
 		获取前端附带数据
@@ -128,7 +144,7 @@ public:
 	INLINE const std::string& getCreateDatas();
 	INLINE void setCreateDatas(const std::string& datas);
 
-	DECLARE_PY_MOTHOD_ARG0(pyGetClientDatas);
+	PyObject* pyGetClientDatas();
 
 	/**
 		每个proxy创建之后都会由系统产生一个uuid， 提供前端重登陆时用作身份识别
@@ -140,21 +156,21 @@ public:
 		将其自身所关联的客户端转给另一个proxy去关联 
 	*/
 	void giveClientTo(Proxy* proxy);
-	void onGiveClientTo(Network::Channel* lpChannel);
+	void onGiveClientTo(Network::Channel* lpChannel, ENTITY_ID previousProxyID);
 	void onGiveClientToFailure();
-	DECLARE_PY_MOTHOD_ARG1(pyGiveClientTo, PyObject_ptr);
+	PyObject* pyGiveClientTo(PyObject*);
 
 	/**
 		文件流数据下载
 	*/
-	static PyObject* __py_pyStreamFileToClient(PyObject* self, PyObject* args);
+	static PyObject* __py_pyStreamFileToClient(PyObject* self, const script::Args& args);
 	int16 streamFileToClient(PyObjectPtr objptr, 
 		const std::string& descr = "", int16 id = -1);
 
 	/**
 		字符串流数据下载
 	*/
-	static PyObject* __py_pyStreamStringToClient(PyObject* self, PyObject* args);
+	static PyObject* __py_pyStreamStringToClient(PyObject* self, const script::Args& args);
 	int16 streamStringToClient(PyObjectPtr objptr, 
 		const std::string& descr = "", int16 id = -1);
 

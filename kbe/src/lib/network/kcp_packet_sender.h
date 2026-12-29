@@ -1,5 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
 
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_NETWORKKCPPACKET_SENDER_H
 #define KBE_NETWORKKCPPACKET_SENDER_H
@@ -14,7 +31,7 @@
 #include "network/udp_packet_sender.h"
 #include "network/ikcp.h"
 
-namespace KBEngine { 
+namespace KBEngine {
 namespace Network
 {
 
@@ -28,7 +45,7 @@ public:
 	static void reclaimPoolObject(KCPPacketSender* obj);
 	virtual void onReclaimObject();
 	static void destroyObjPool();
-	
+
 	KCPPacketSender():UDPPacketSender(){}
 	KCPPacketSender(EndPoint & endpoint, NetworkInterface & networkInterface);
 	virtual ~KCPPacketSender();
@@ -38,6 +55,9 @@ public:
 protected:
 	virtual void onSent(Packet* pPacket);
 	virtual Reason processFilterPacket(Channel* pChannel, Packet * pPacket, int userarg);
+	// KCP 背压表示发送窗口或底层队列暂时饱和，必须保留 Channel 并等待后续重试。
+	// KCP backpressure means the send window or lower queue is temporarily full; keep the Channel and retry later.
+	virtual bool closeOnSustainedBackpressure() const { return false; }
 
 };
 }

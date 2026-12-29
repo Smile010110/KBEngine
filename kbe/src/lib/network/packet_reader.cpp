@@ -1,28 +1,98 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "packet_reader.h"
 #include "network/channel.h"
+#include "network/event_dispatcher.h"
+#include "network/event_poller.h"
 #include "network/message_handler.h"
+#include "network/network_interface.h"
 #include "network/network_stats.h"
-#include <limits>
+#include "common/timestamp.h"
+#include "common/runtime_health.h"
 
-namespace KBEngine { 
-namespace Network
-{
 namespace
 {
-inline int toIntSize(size_t v)
+std::string formatPacketByteWindow(const KBEngine::MemoryStream& stream, size_t focus,
+	size_t bytesBefore, size_t bytesAfter, size_t& windowStart, size_t& windowEnd)
 {
-	KBE_ASSERT(v <= static_cast<size_t>(std::numeric_limits<int>::max()));
-	return static_cast<int>(v);
+	const size_t streamEnd = stream.wpos();
+	if(focus > streamEnd)
+		focus = streamEnd;
+
+	windowStart = focus > bytesBefore ? focus - bytesBefore : 0;
+	windowEnd = streamEnd - focus > bytesAfter ? focus + bytesAfter : streamEnd;
+
+	static const char HEX_DIGITS[] = "0123456789abcdef";
+	std::string result;
+	result.reserve((windowEnd - windowStart) * 3);
+	const KBEngine::uint8* bytes = stream.data();
+	for(size_t i = windowStart; i < windowEnd; ++i)
+	{
+		if(i > windowStart)
+			result.push_back(' ');
+
+		result.push_back(HEX_DIGITS[(bytes[i] >> 4) & 0x0f]);
+		result.push_back(HEX_DIGITS[bytes[i] & 0x0f]);
+	}
+
+	return result;
 }
 
-inline uint32 toUint32Size(size_t v)
+class ScopedMessageProcessingSample
 {
-	KBE_ASSERT(v <= static_cast<size_t>(std::numeric_limits<uint32>::max()));
-	return static_cast<uint32>(v);
+public:
+	explicit ScopedMessageProcessingSample(KBEngine::Network::MessageHandler& handler) :
+		metrics_(KBEngine::Network::MessageHandlers::processingMetrics()),
+		category_(handler.processingCategory),
+		handlerID_(handler.msgID),
+		handlerName_(handler.name),
+		sampled_(metrics_.beginCall(category_)),
+		started_(sampled_ ? KBEngine::timestamp() : 0)
+	{
+	}
+
+	~ScopedMessageProcessingSample()
+	{
+		if (!sampled_)
+			return;
+
+		const std::uint64_t elapsed = KBEngine::timestamp() - started_;
+		const std::uint64_t nanos = static_cast<std::uint64_t>(
+			static_cast<double>(elapsed) * 1000000000.0 / KBEngine::stampsPerSecondD());
+		metrics_.recordSample(category_, nanos, handlerID_, handlerName_);
+	}
+
+private:
+	KBEngine::Network::MessageProcessingMetrics& metrics_;
+	KBEngine::Network::MessageProcessingCategory category_;
+	KBEngine::Network::MessageID handlerID_;
+	const std::string& handlerName_;
+	bool sampled_;
+	std::uint64_t started_;
+};
 }
-}
+
+namespace KBEngine {
+namespace Network
+{
 
 
 //-------------------------------------------------------------------------------------
@@ -34,6 +104,9 @@ PacketReader::PacketReader(Channel* pChannel):
 	pFragmentStream_(NULL),
 	currMsgID_(0),
 	currMsgLen_(0),
+	currMsgIDFragmented_(false),
+	lastCompletedMsgID_(0),
+	lastCompletedMsgLen_(0),
 	pChannel_(pChannel)
 {
 }
@@ -53,6 +126,9 @@ void PacketReader::reset()
 	pFragmentDatasRemain_ = 0;
 	currMsgID_ = 0;
 	currMsgLen_ = 0;
+	currMsgIDFragmented_ = false;
+	lastCompletedMsgID_ = 0;
+	lastCompletedMsgLen_ = 0;
 	
 	SAFE_RELEASE_ARRAY(pFragmentDatas_);
 	MemoryStream::reclaimPoolObject(pFragmentStream_);
@@ -62,8 +138,14 @@ void PacketReader::reset()
 //-------------------------------------------------------------------------------------
 void PacketReader::processMessages(KBEngine::Network::MessageHandlers* pMsgHandlers, Packet* pPacket)
 {
+	auto& network = pChannel_->networkInterface();
+	const auto* poller = network.dispatcher().pPoller();
 	while(pPacket->length() > 0 || pFragmentStream_ != NULL)
 	{
+		if (pChannel_->condemn() && !pChannel_->isGracefulClosing())
+			break;
+		if (poller)
+			poller->checkTraffic();
 		if(fragmentDatasFlag_ == FRAGMENT_DATA_UNKNOW)
 		{
 			// 如果没有ID信息，先获取ID
@@ -76,6 +158,7 @@ void PacketReader::processMessages(KBEngine::Network::MessageHandlers* pMsgHandl
 				}
 
 				(*pPacket) >> currMsgID_;
+				currMsgIDFragmented_ = false;
 				pPacket->messageID(currMsgID_);
 			}
 
@@ -84,25 +167,36 @@ void PacketReader::processMessages(KBEngine::Network::MessageHandlers* pMsgHandl
 			if(pMsgHandler == NULL)
 			{
 				MemoryStream* pPacket1 = pFragmentStream_ != NULL ? pFragmentStream_ : pPacket;
-				#pragma warning(push)
-				#pragma warning(disable:4267)
-				TRACE_MESSAGE_PACKET(true, pPacket1, pMsgHandler, toIntSize(pPacket1->length()), pChannel_->c_str(), false);
-				#pragma warning(pop)
+				TRACE_MESSAGE_PACKET(true, pPacket1, pMsgHandler, pPacket1->length(), pChannel_->c_str(), false);
 				
 				// 用作调试时比对
-				uint32 rpos = toUint32Size(pPacket1->rpos());
+				size_t rpos = pPacket1->rpos();
 				pPacket1->rpos(0);
-				#pragma warning(push)
-				#pragma warning(disable:4267)
-				TRACE_MESSAGE_PACKET(true, pPacket1, pMsgHandler, toIntSize(pPacket1->length()), pChannel_->c_str(), false);
-				#pragma warning(pop)
+				TRACE_MESSAGE_PACKET(true, pPacket1, pMsgHandler, pPacket1->length(), pChannel_->c_str(), false);
 				pPacket1->rpos(rpos);
 
-				ERROR_MSG(fmt::format("PacketReader::processMessages: not found msgID={}, msglen={}, from {}.\n",
-					currMsgID_, pPacket1->length(), pChannel_->c_str()));
+				Network::MessageHandler* pLastCompletedHandler =
+					lastCompletedMsgID_ != 0 ? pMsgHandlers->find(lastCompletedMsgID_) : NULL;
+				// 仅在致命协议错误时生成有限窗口，正常收包路径不承担格式化和内存分配开销。
+				const size_t packetReadPos = pPacket->rpos();
+				const size_t messageIDOffset = !currMsgIDFragmented_ && packetReadPos >= NETWORK_MESSAGE_ID_SIZE ?
+					packetReadPos - NETWORK_MESSAGE_ID_SIZE : packetReadPos;
+				size_t byteWindowStart = 0;
+				size_t byteWindowEnd = 0;
+				const std::string byteWindow = formatPacketByteWindow(*pPacket, messageIDOffset,
+					32, 64, byteWindowStart, byteWindowEnd);
+				RuntimeHealth::unknownMessages.fetch_add(1, std::memory_order_relaxed);
+				ERROR_MSG(fmt::format("PacketReader::processMessages: not found msgID={}, msglen={}, "
+					"lastCompletedMsgID={}, lastCompletedMsgName={}, lastCompletedMsgLen={}, "
+					"messageIDFragmented={}, packetReadPos={}, byteWindow=[{},{}), messageIDOffset={}, bytes={}, from {}.\n",
+					currMsgID_, pPacket1->length(), lastCompletedMsgID_,
+					pLastCompletedHandler != NULL ? pLastCompletedHandler->name : std::string("none"),
+					lastCompletedMsgLen_, currMsgIDFragmented_, packetReadPos, byteWindowStart,
+					byteWindowEnd, messageIDOffset, byteWindow, pChannel_->c_str()));
 
 				currMsgID_ = 0;
 				currMsgLen_ = 0;
+				currMsgIDFragmented_ = false;
 				pChannel_->condemn("PacketReader::processMessages: not found msgID");
 				break;
 			}
@@ -172,18 +266,12 @@ void PacketReader::processMessages(KBEngine::Network::MessageHandlers* pMsgHandl
 				currMsgLen_ > NETWORK_MESSAGE_MAX_SIZE)
 			{
 				MemoryStream* pPacket1 = pFragmentStream_ != NULL ? pFragmentStream_ : pPacket;
-				#pragma warning(push)
-				#pragma warning(disable:4267)
-				TRACE_MESSAGE_PACKET(true, pPacket1, pMsgHandler, toIntSize(pPacket1->length()), pChannel_->c_str(), false);
-				#pragma warning(pop)
+				TRACE_MESSAGE_PACKET(true, pPacket1, pMsgHandler, pPacket1->length(), pChannel_->c_str(), false);
 
 				// 用作调试时比对
-				uint32 rpos = toUint32Size(pPacket1->rpos());
+				size_t rpos = pPacket1->rpos();
 				pPacket1->rpos(0);
-				#pragma warning(push)
-				#pragma warning(disable:4267)
-				TRACE_MESSAGE_PACKET(true, pPacket1, pMsgHandler, toIntSize(pPacket1->length()), pChannel_->c_str(), false);
-				#pragma warning(pop)
+				TRACE_MESSAGE_PACKET(true, pPacket1, pMsgHandler, pPacket1->length(), pChannel_->c_str(), false);
 				pPacket1->rpos(rpos);
 
 				WARNING_MSG(fmt::format("PacketReader::processMessages({0}): msglen exceeds the limit! msgID={1}, msglen=({2}:{3}), maxlen={5}, from {4}.\n", 
@@ -196,11 +284,12 @@ void PacketReader::processMessages(KBEngine::Network::MessageHandlers* pMsgHandl
 
 			if(pFragmentStream_ != NULL)
 			{
-				#pragma warning(push)
-				#pragma warning(disable:4267)
 				TRACE_MESSAGE_PACKET(true, pFragmentStream_, pMsgHandler, currMsgLen_, pChannel_->c_str(), false);
-				#pragma warning(pop)
-				pMsgHandler->handle(pChannel_, *pFragmentStream_);
+				if (network.acceptsMessage(*pChannel_, currMsgID_))
+				{
+					ScopedMessageProcessingSample processingSample(*pMsgHandler);
+					pMsgHandler->handle(pChannel_, *pFragmentStream_);
+				}
 				MemoryStream::reclaimPoolObject(pFragmentStream_);
 				pFragmentStream_ = NULL;
 			}
@@ -216,13 +305,16 @@ void PacketReader::processMessages(KBEngine::Network::MessageHandlers* pMsgHandl
 				size_t wpos = pPacket->wpos();
 				// size_t rpos = pPacket->rpos();
 				size_t frpos = pPacket->rpos() + currMsgLen_;
-				pPacket->wpos(toIntSize(frpos));
+				pPacket->wpos(frpos);
 
-				#pragma warning(push)
-				#pragma warning(disable:4267)
 				TRACE_MESSAGE_PACKET(true, pPacket, pMsgHandler, currMsgLen_, pChannel_->c_str(), true);
-				#pragma warning(pop)
-				pMsgHandler->handle(pChannel_, *pPacket);
+				if (network.acceptsMessage(*pChannel_, currMsgID_))
+				{
+					ScopedMessageProcessingSample processingSample(*pMsgHandler);
+					pMsgHandler->handle(pChannel_, *pPacket);
+				}
+				else
+					pPacket->rpos(frpos);
 
 				// 如果handler没有处理完数据则输出一个警告
 				if(currMsgLen_ > 0)
@@ -232,15 +324,19 @@ void PacketReader::processMessages(KBEngine::Network::MessageHandlers* pMsgHandl
 						WARNING_MSG(fmt::format("PacketReader::processMessages({}): rpos({}) invalid, expect={}. msgID={}, msglen={}.\n",
 							pMsgHandler->name.c_str(), pPacket->rpos(), frpos, currMsgID_, currMsgLen_));
 
-						pPacket->rpos(toIntSize(frpos));
+						pPacket->rpos(frpos);
 					}
 				}
 
-				pPacket->wpos(toIntSize(wpos));
+				pPacket->wpos(wpos);
 			}
+
+			lastCompletedMsgID_ = currMsgID_;
+			lastCompletedMsgLen_ = currMsgLen_;
 
 			currMsgID_ = 0;
 			currMsgLen_ = 0;
+			currMsgIDFragmented_ = false;
 		}
 		else
 		{
@@ -255,12 +351,14 @@ void PacketReader::writeFragmentMessage(FragmentDataTypes fragmentDatasFlag, Pac
 	KBE_ASSERT(pFragmentDatas_ == NULL);
 
 	size_t opsize = pPacket->length();
-	KBE_ASSERT(opsize <= std::numeric_limits<uint32>::max());
-	pFragmentDatasRemain_ = datasize - toUint32Size(opsize);
+	// 调用方只在当前包不足以填满协议字段时进入，因此转换前已经证明长度可由uint32表示。
+	KBE_ASSERT(opsize < static_cast<size_t>(datasize));
+	const uint32 fragmentSize = static_cast<uint32>(opsize);
+	pFragmentDatasRemain_ = datasize - fragmentSize;
 	pFragmentDatas_ = new uint8[opsize + pFragmentDatasRemain_ + 1];
 
 	fragmentDatasFlag_ = fragmentDatasFlag;
-	pFragmentDatasWpos_ = static_cast<uint32>(opsize);
+	pFragmentDatasWpos_ = fragmentSize;
 
 	if(pPacket->length() > 0)
 	{
@@ -282,7 +380,7 @@ void PacketReader::mergeFragmentMessage(Packet* pPacket)
 	if(pPacket->length() >= pFragmentDatasRemain_)
 	{
 		memcpy(pFragmentDatas_ + pFragmentDatasWpos_, pPacket->data() + pPacket->rpos(), pFragmentDatasRemain_);
-		pPacket->rpos(toIntSize(pPacket->rpos() + pFragmentDatasRemain_));
+		pPacket->rpos(pPacket->rpos() + pFragmentDatasRemain_);
 
 		KBE_ASSERT(pFragmentStream_ == NULL);
 
@@ -290,6 +388,7 @@ void PacketReader::mergeFragmentMessage(Packet* pPacket)
 		{
 		case FRAGMENT_DATA_MESSAGE_ID:			// 消息ID信息不全
 			memcpy(&currMsgID_, pFragmentDatas_, NETWORK_MESSAGE_ID_SIZE);
+			currMsgIDFragmented_ = true;
 			break;
 
 		case FRAGMENT_DATA_MESSAGE_LENGTH:		// 消息长度信息不全
@@ -323,10 +422,11 @@ void PacketReader::mergeFragmentMessage(Packet* pPacket)
 	else
 	{
 		memcpy(pFragmentDatas_ + pFragmentDatasWpos_, pPacket->data(), opsize);
-		KBE_ASSERT(opsize <= std::numeric_limits<uint32>::max());
-		pFragmentDatasRemain_ -= toUint32Size(opsize);
-		pFragmentDatasWpos_ += static_cast<uint32>(opsize);
-		pPacket->rpos(toIntSize(pPacket->rpos() + opsize));
+		// 当前分支已证明opsize小于32位剩余长度，单次转换后同时更新剩余量和写入位置。
+		const uint32 fragmentSize = static_cast<uint32>(opsize);
+		pFragmentDatasRemain_ -= fragmentSize;
+		pFragmentDatasWpos_ += fragmentSize;
+		pPacket->rpos(pPacket->rpos() + opsize);
 
 		//DEBUG_MSG(fmt::format("PacketReader::mergeFragmentMessage({}): channel[{:p}], fragmentDatasFlag={}, remainsize={}, currMsgID={}, currMsgLen={}.\n",
 		//	pChannel_->c_str(), (void*)pChannel_, fragmentDatasFlag_, pFragmentDatasRemain_, currMsgID_, currMsgLen_));

@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_WEBSOCKET_PROTOCOL_H
 #define KBE_WEBSOCKET_PROTOCOL_H
@@ -48,8 +66,9 @@ public:
 		PING_FRAME = 0x89,
 		PONG_FRAME = 0x8A,
 
-		// 关闭连接
-		CLOSE_FRAME = 0x08
+		// 关闭连接。
+		// Close the connection.
+		CLOSE_FRAME = 0x88
 	};
 
 	/**
@@ -65,14 +84,13 @@ public:
 	/**
 		帧解析相关
 	*/
-	static int makeFrame(FrameType frame_type, Packet* pInPacket, Packet* pOutPacket);
+	static size_t makeFrame(FrameType frame_type, Packet* pInPacket, Packet* pOutPacket);
 	static int getFrame(Packet* pPacket, uint8& msg_opcode, uint8& msg_fin, uint8& msg_masked, uint32& msg_mask, 
 		int32& msg_length_field, uint64& msg_payload_length, FrameType& frameType);
 
 	static bool decodingDatas(Packet* pPacket, uint8 msg_masked, uint32 msg_mask);
 
 	static std::string getFrameTypeName(FrameType frame_type);
-
 };
 
 }

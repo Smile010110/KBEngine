@@ -1,5 +1,3 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved.
-
 #ifndef KBE_PLUGIN_MANIFEST_H
 #define KBE_PLUGIN_MANIFEST_H
 

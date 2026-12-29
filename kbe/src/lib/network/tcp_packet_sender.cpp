@@ -1,7 +1,26 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "tcp_packet_sender.h"
+#include "common/runtime_health.h"
 #ifndef CODE_INLINE
 #include "tcp_packet_sender.inl"
 #endif
@@ -15,19 +34,18 @@
 #include "network/event_poller.h"
 #include "network/error_reporter.h"
 #include "network/tcp_packet.h"
-#include "network/udp_packet.h"
 #include <limits>
+#include "network/udp_packet.h"
 
 namespace KBEngine { 
 namespace Network
 {
+
 namespace
 {
-inline int toIntSize(size_t v)
-{
-	KBE_ASSERT(v <= static_cast<size_t>(std::numeric_limits<int>::max()));
-	return static_cast<int>(v);
-}
+// 内部组件链路数量少且受信，但单个游戏线程回调可能在 completion 再次运行前
+// 合法产生数 MiB 数据。外部 socket 仍保持原限制，仅将内部链路有界扩展到 8 MiB。
+const size_t INTERNAL_COMPLETION_TCP_SEND_BACKLOG_BYTES = 8 * 1024 * 1024;
 }
 
 //-------------------------------------------------------------------------------------
@@ -110,6 +128,7 @@ bool TCPPacketSender::processSend(Channel* pChannel, int userarg)
 	{
 		return false;
 	}
+	const auto* poller = dispatcher().pPoller();
 	
 	Channel::Bundles& bundles = pChannel->bundles();
 	Reason reason = REASON_SUCCESS;
@@ -121,6 +140,8 @@ bool TCPPacketSender::processSend(Channel* pChannel, int userarg)
 		Bundle::Packets::iterator iter1 = pakcets.begin();
 		for (; iter1 != pakcets.end(); ++iter1)
 		{
+			if (poller)
+				poller->checkTraffic();
 			reason = processPacket(pChannel, (*iter1), userarg);
 			if(reason != REASON_SUCCESS)
 				break; 
@@ -141,6 +162,7 @@ bool TCPPacketSender::processSend(Channel* pChannel, int userarg)
 
 			if (reason == REASON_RESOURCE_UNAVAILABLE)
 			{
+				RuntimeHealth::sendBackpressure.fetch_add(1, std::memory_order_relaxed);
 				/* 此处输出可能会造成debugHelper处死锁
 					WARNING_MSG(fmt::format("TCPPacketSender::processSend: "
 						"Transmit queue full, waiting for space(kbengine.xml->channelCommon->writeBufferSize->{})...\n",
@@ -148,39 +170,14 @@ bool TCPPacketSender::processSend(Channel* pChannel, int userarg)
 				*/
 
 				++sendfailCount_;
-
-				// External channels keep strict behavior.
-				if (pChannel->isExternal())
-				{
-					if (sendfailCount_ >= 10)
-					{
-						onGetError(pChannel, "TCPPacketSender::processSend: sendfailCount >= 10");
-
-						this->dispatcher().errorReporter().reportException(reason, pEndpoint_->addr(),
-							fmt::format("TCPPacketSender::processSend(external, sendfailCount({}) >= 10)", (int)sendfailCount_).c_str());
-					}
-					else
-					{
-						this->dispatcher().errorReporter().reportException(reason, pEndpoint_->addr(),
-							fmt::format("TCPPacketSender::processSend(external, {})", (int)sendfailCount_).c_str());
-					}
-				}
-				else
-				{
-					// Internal channels: startup bursts on macOS can transiently hit EAGAIN.
-					// Retry silently and only report occasionally to reduce noise.
-					if ((sendfailCount_ % 100) == 0)
-					{
-						this->dispatcher().errorReporter().reportException(reason, pEndpoint_->addr(),
-							fmt::format("TCPPacketSender::processSend(internal, {})", (int)sendfailCount_).c_str());
-					}
-				}
+				// completion 队列暂满是正常的流控状态，不能因为重试次数达到阈值就断开连接。
+				// 真正的 socket 错误会在下面的非 RESOURCE_UNAVAILABLE 分支中负责断开。
 			}
 			else
 			{
 				if (pChannel->isExternal())
 				{
-#if KBE_PLATFORM_UNIX_FAMILY
+#if KBE_PLATFORM != PLATFORM_WIN32
 					this->dispatcher().errorReporter().reportException(reason, pEndpoint_->addr(), "TCPPacketSender::processSend(external)",
 						fmt::format(", errno: {}", errno).c_str());
 #else
@@ -190,7 +187,7 @@ bool TCPPacketSender::processSend(Channel* pChannel, int userarg)
 				}
 				else
 				{
-#if KBE_PLATFORM_UNIX_FAMILY
+#if KBE_PLATFORM != PLATFORM_WIN32
 					this->dispatcher().errorReporter().reportException(reason, pEndpoint_->addr(), "TCPPacketSender::processSend(internal)",
 						fmt::format(", errno: {}, {}", errno, pChannel->c_str()).c_str());
 #else
@@ -199,6 +196,7 @@ bool TCPPacketSender::processSend(Channel* pChannel, int userarg)
 #endif
 				}
 
+				RuntimeHealth::sendFailures.fetch_add(1, std::memory_order_relaxed);
 				onGetError(pChannel, fmt::format("TCPPacketSender::processSend: errno={}", kbe_lasterror()));
 			}
 
@@ -209,20 +207,7 @@ bool TCPPacketSender::processSend(Channel* pChannel, int userarg)
 	bundles.clear();
 
 	if(noticed)
-	{
-		EventPoller* pPoller = this->dispatcher().pPoller();
-		if (pPoller != NULL && pPoller->supportsCompletion())
-		{
-			// 写通知可能只是“某次 send completion 到达”。
-			// 如果 poller 内部还有 pending 发送，Channel 仍处于发送中，
-			// 不能提前 onSendCompleted，否则 FLAG_SENDING 会被过早清掉。
-			if (pPoller->hasPendingSend(static_cast<int>(*pEndpoint_)))
-			{
-				return true;
-			}
-		}
 		pChannel->onSendCompleted();
-	}
 
 	return true;
 }
@@ -236,31 +221,52 @@ Reason TCPPacketSender::processFilterPacket(Channel* pChannel, Packet * pPacket,
 	}
 
 	EndPoint* pEndpoint = pChannel->pEndPoint();
+	const size_t packetLength = pPacket->length();
+	if(pPacket->sentSize > packetLength)
+	{
+		ERROR_MSG(fmt::format(
+			"TCPPacketSender::processFilterPacket: invalid send state, sentSize={}, packetLength={}, channel={}.\n",
+			pPacket->sentSize, packetLength, pChannel->c_str()));
+		return REASON_GENERAL_NETWORK;
+	}
 
+	const size_t remainingSize = packetLength - pPacket->sentSize;
+	if(remainingSize > static_cast<size_t>(std::numeric_limits<int>::max()))
+	{
+		// EndPoint 与完成模型的单次发送长度均为 int；拒绝异常超大 Packet，避免截断后错发或错误完成。
+		ERROR_MSG(fmt::format(
+			"TCPPacketSender::processFilterPacket: remaining packet length exceeds socket API limit, remaining={}, channel={}.\n",
+			remainingSize, pChannel->c_str()));
+		return REASON_GENERAL_NETWORK;
+	}
+
+	const int remaining = static_cast<int>(remainingSize);
 	EventPoller* pPoller = this->dispatcher().pPoller();
 	if (pPoller != NULL && pPoller->supportsCompletion())
 	{
-		// completion 模式下 processFilterPacket 只负责把数据交给 poller 队列。
-		// 真实发送完成由 TCP_SEND completion 驱动，所以上层 packet 可以
-		// 标记为已交付，避免旧的同步 send 半包重试逻辑和 IOCP 队列重复发送。
-		const int sendSize = toIntSize(pPacket->length() - pPacket->sentSize);
-		if (sendSize <= 0)
+		// 完成模型会在 WSASend 完成前持有 packet 副本，因此此处可以立即移出 Channel 队列。
+		if (pEndpoint->usesSSLMemoryBIO())
 		{
-			return REASON_SUCCESS;
+			// TLS record 序列号会在 SSL_write 时推进，因此加密或密文入队失败必须关闭连接，不能重放同一明文。
+			if (!pEndpoint->encryptSSLNetworkData(pPacket->data() + pPacket->sentSize, remaining) ||
+				!pChannel->flushSSLNetworkOutput())
+			{
+				return REASON_GENERAL_NETWORK;
+			}
 		}
-
-		if (!pPoller->queueTcpSend(static_cast<int>(*pEndpoint),
-			pPacket->data() + pPacket->sentSize, sendSize))
+		else if (!pPoller->queueTcpSend(*pEndpoint, pPacket->data() + pPacket->sentSize, remaining,
+			pChannel->isInternal() ? INTERNAL_COMPLETION_TCP_SEND_BACKLOG_BYTES : 0))
 		{
+			// 队列上限会设置 would-block 并保持可重试；无效或已关闭 socket 必须沿用同步发送的错误分类并关闭 Channel。
 			return checkSocketErrors(pEndpoint);
 		}
 
-		pPacket->sentSize += sendSize;
-		pChannel->onPacketSent(sendSize, true);
+		pPacket->sentSize += remaining;
+		pChannel->onPacketSent(remaining, true);
 		return REASON_SUCCESS;
 	}
 
-	int len = pEndpoint->send(pPacket->data() + pPacket->sentSize, toIntSize(pPacket->length() - pPacket->sentSize));
+	int len = pEndpoint->send(pPacket->data() + pPacket->sentSize, remaining);
 
 	if(len > 0)
 	{
@@ -268,7 +274,7 @@ Reason TCPPacketSender::processFilterPacket(Channel* pChannel, Packet * pPacket,
 		// DEBUG_MSG(fmt::format("TCPPacketSender::processFilterPacket: sent={}, sentTotalSize={}.\n", len, pPacket->sentSize));
 	}
 
-	bool sentCompleted = pPacket->sentSize == pPacket->length();
+	bool sentCompleted = pPacket->sentSize == packetLength;
 	pChannel->onPacketSent(len, sentCompleted);
 
 	if (sentCompleted)
@@ -288,4 +294,3 @@ Reason TCPPacketSender::processFilterPacket(Channel* pChannel, Packet * pPacket,
 //-------------------------------------------------------------------------------------
 }
 }
-

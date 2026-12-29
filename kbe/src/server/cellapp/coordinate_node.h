@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_COORDINATE_NODE_H
 #define KBE_COORDINATE_NODE_H
@@ -121,7 +139,7 @@ public:
 	/**
 		父节点删除
 	*/
-	virtual void onParentRemove(CoordinateNode* pParentNode) {
+	virtual void onParentRemove(CoordinateNode* /* pParentNode */) {
 	}
 
 	/**
@@ -134,7 +152,9 @@ public:
 	void descr(const std::string& str) { descr_ = str; }
 	virtual const char* descr() { return descr_.c_str(); }
 #else
-	void descr(const std::string& str){}
+	// Release 下 descr_ 不存在，参数刻意忽略（保持签名一致）。
+	// In Release builds descr_ does not exist; the parameter is intentionally ignored (signature kept identical).
+	void descr(const std::string& /* str */){}
 	virtual const char* descr(){ return ""; }
 #endif
 

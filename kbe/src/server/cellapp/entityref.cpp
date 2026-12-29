@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 #include "entityref.h"
 #include "entity.h"
 #include "cellapp.h"
@@ -11,7 +29,12 @@ EntityRef::EntityRef(Entity* pEntity):
 id_(0),
 aliasID_(0),
 pEntity_(pEntity),
-flags_(ENTITYREF_FLAG_UNKONWN)
+flags_(ENTITYREF_FLAG_UNKONWN),
+generation_(0),
+volatileQueued_(false),
+structuralQueued_(false),
+producerPending_(false),
+detailLevel_(DETAIL_LEVEL_NONE)
 {
 	id_ = pEntity->id();
 }
@@ -21,7 +44,12 @@ EntityRef::EntityRef():
 id_(0),
 aliasID_(0),
 pEntity_(NULL),
-flags_(ENTITYREF_FLAG_UNKONWN)
+flags_(ENTITYREF_FLAG_UNKONWN),
+generation_(0),
+volatileQueued_(false),
+structuralQueued_(false),
+producerPending_(false),
+detailLevel_(DETAIL_LEVEL_NONE)
 {
 }
 
@@ -71,6 +99,12 @@ void EntityRef::onReclaimObject()
 	aliasID_ =  0;
 	pEntity_ = NULL;
 	flags_ = ENTITYREF_FLAG_UNKONWN;
+	generation_ = 0;
+	volatileQueued_ = false;
+	structuralQueued_ = false;
+	producerPending_ = false;
+	detailLevel_ = DETAIL_LEVEL_NONE;
+	boundaryGhostSnapshot_ = 0;
 }
 
 //-------------------------------------------------------------------------------------
@@ -89,14 +123,14 @@ void EntityRef::addToStream(KBEngine::MemoryStream& s)
 	if(pEntity_)
 		eid = pEntity_->id();
 
-	s << id_ << aliasID_ << flags_ << eid;
+	s << id_ << aliasID_ << flags_ << eid << detailLevel_;
 }
 
 //-------------------------------------------------------------------------------------
 void EntityRef::createFromStream(KBEngine::MemoryStream& s)
 {
 	ENTITY_ID eid = 0;
-	s >> id_ >> aliasID_ >> flags_ >> eid;
+	s >> id_ >> aliasID_ >> flags_ >> eid >> detailLevel_;
 
 	if(eid > 0)
 	{

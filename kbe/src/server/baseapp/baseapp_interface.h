@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #if defined(DEFINE_IN_INTERFACE)
@@ -116,26 +134,28 @@ NETWORK_INTERFACE_DECLARE_BEGIN(BaseappInterface)
 	BASEAPP_MESSAGE_DECLARE_STREAM(onCreateEntityAnywhere,							NETWORK_VARIABLE_MESSAGE)
 
 	// createEntityAnywhere成功之后回调消息到发起层createEntityAnywhere的baseapp的entity。
-	BASEAPP_MESSAGE_DECLARE_STREAM(onCreateEntityAnywhereCallback,					NETWORK_FIXED_MESSAGE)
+	BASEAPP_MESSAGE_DECLARE_STREAM(onCreateEntityAnywhereCallback,					NETWORK_VARIABLE_MESSAGE)
 
 	// createEntityRemotely成功之后回调消息到发起层createEntityRemotely的baseapp的entity。
-	BASEAPP_MESSAGE_DECLARE_STREAM(onCreateEntityRemotely,							NETWORK_FIXED_MESSAGE)
+	BASEAPP_MESSAGE_DECLARE_STREAM(onCreateEntityRemotely,							NETWORK_VARIABLE_MESSAGE)
 
 	// createEntityRemotely成功之后回调消息到发起层createEntityRemotely的baseapp的entity。
-	BASEAPP_MESSAGE_DECLARE_STREAM(onCreateEntityRemotelyCallback,					 NETWORK_FIXED_MESSAGE)
+	BASEAPP_MESSAGE_DECLARE_STREAM(onCreateEntityRemotelyCallback,					 NETWORK_VARIABLE_MESSAGE)
 
 	// createCellEntity的cell实体创建成功回调。
-	BASEAPP_MESSAGE_DECLARE_ARGS3(onEntityGetCell,									NETWORK_FIXED_MESSAGE,
-									ENTITY_ID,										id,
-									COMPONENT_ID,									componentID,
-									SPACE_ID,										spaceID)
+	BASEAPP_MESSAGE_DECLARE_STREAM(onEntityGetCell, NETWORK_VARIABLE_MESSAGE)
 
-	// createCellEntity的cell实体创建失败回调。
+	// createCellEntity的cell实体创建成功回调。
 	BASEAPP_MESSAGE_DECLARE_ARGS1(onCreateCellFailure,								NETWORK_FIXED_MESSAGE,
 									ENTITY_ID,										entityID)
 
-	// 转发createCellEntity请求到Space所在的baseapp（支持 CELL_VIA_BASE）
+	// 由目标 Space 所在 BaseApp 接收并转发跨 BaseApp 的 createCellEntity 请求。
+	// The BaseApp owning the target Space forwards a cross-BaseApp createCellEntity request.
 	BASEAPP_MESSAGE_DECLARE_STREAM(onForwardCreateCellEntity,						NETWORK_VARIABLE_MESSAGE)
+
+	// Machine 转发的运行标志更新，目标 App 会再次校验 management token。
+	// Runtime flag update forwarded by Machine; the target App validates the management token again.
+	BASEAPP_MESSAGE_DECLARE_STREAM(reqSetFlags,								NETWORK_VARIABLE_MESSAGE)
 
 	// loginapp向自己注册一个将要登录的账号, 由baseappmgr转发。
 	BASEAPP_MESSAGE_DECLARE_STREAM(registerPendingLogin,							NETWORK_VARIABLE_MESSAGE)
@@ -197,9 +217,6 @@ NETWORK_INTERFACE_DECLARE_BEGIN(BaseappInterface)
 	// 请求关闭服务器
 	BASEAPP_MESSAGE_DECLARE_STREAM(reqCloseServer,									NETWORK_VARIABLE_MESSAGE)
 
-	// 请求设置flags
-	BASEAPP_MESSAGE_DECLARE_STREAM(reqSetFlags,										NETWORK_VARIABLE_MESSAGE)
-
 	// 写entity到db回调。
 	BASEAPP_MESSAGE_DECLARE_ARGS5(onWriteToDBCallback,								NETWORK_FIXED_MESSAGE,
 									ENTITY_ID,										eid,
@@ -209,16 +226,16 @@ NETWORK_INTERFACE_DECLARE_BEGIN(BaseappInterface)
 									bool,											success)
 
 	// createEntityFromDBID的回调
-	BASEAPP_MESSAGE_DECLARE_STREAM(onCreateEntityFromDBIDCallback,					NETWORK_FIXED_MESSAGE)
+	BASEAPP_MESSAGE_DECLARE_STREAM(onCreateEntityFromDBIDCallback,					NETWORK_VARIABLE_MESSAGE)
 
 	// createEntityAnywhereFromDBID的回调
-	BASEAPP_MESSAGE_DECLARE_STREAM(onGetCreateEntityAnywhereFromDBIDBestBaseappID,	NETWORK_FIXED_MESSAGE)
+	BASEAPP_MESSAGE_DECLARE_STREAM(onGetCreateEntityAnywhereFromDBIDBestBaseappID,	NETWORK_VARIABLE_MESSAGE)
 
 	// createEntityAnywhereFromDBID的回调
-	BASEAPP_MESSAGE_DECLARE_STREAM(onCreateEntityAnywhereFromDBIDCallback,			NETWORK_FIXED_MESSAGE)
+	BASEAPP_MESSAGE_DECLARE_STREAM(onCreateEntityAnywhereFromDBIDCallback,			NETWORK_VARIABLE_MESSAGE)
 
 	// createEntityAnywhereFromDBID的回调
-	BASEAPP_MESSAGE_DECLARE_STREAM(createEntityAnywhereFromDBIDOtherBaseapp,		NETWORK_FIXED_MESSAGE)
+	BASEAPP_MESSAGE_DECLARE_STREAM(createEntityAnywhereFromDBIDOtherBaseapp,		NETWORK_VARIABLE_MESSAGE)
 
 	// createEntityAnywhereFromDBID的回调
 	BASEAPP_MESSAGE_DECLARE_ARGS5(onCreateEntityAnywhereFromDBIDOtherBaseappCallback,NETWORK_VARIABLE_MESSAGE,
@@ -229,10 +246,10 @@ NETWORK_INTERFACE_DECLARE_BEGIN(BaseappInterface)
 									DBID,											dbid)
 
 	// createEntityRemotelyFromDBID的回调
-	BASEAPP_MESSAGE_DECLARE_STREAM(onCreateEntityRemotelyFromDBIDCallback,			NETWORK_FIXED_MESSAGE)
+	BASEAPP_MESSAGE_DECLARE_STREAM(onCreateEntityRemotelyFromDBIDCallback,			NETWORK_VARIABLE_MESSAGE)
 
 	// createEntityRemotelyFromDBID的回调
-	BASEAPP_MESSAGE_DECLARE_STREAM(createEntityRemotelyFromDBIDOtherBaseapp,		NETWORK_FIXED_MESSAGE)
+	BASEAPP_MESSAGE_DECLARE_STREAM(createEntityRemotelyFromDBIDOtherBaseapp,		NETWORK_VARIABLE_MESSAGE)
 
 	// createEntityRemotelyFromDBID的回调
 	BASEAPP_MESSAGE_DECLARE_ARGS5(onCreateEntityRemotelyFromDBIDOtherBaseappCallback,NETWORK_VARIABLE_MESSAGE,
@@ -320,20 +337,31 @@ NETWORK_INTERFACE_DECLARE_BEGIN(BaseappInterface)
 	ENTITY_MESSAGE_DECLARE_ARGS2(onTeleportCB,										NETWORK_FIXED_MESSAGE,
 								SPACE_ID,											spaceID,
 								bool,												fromCellTeleport)
+	ENTITY_MESSAGE_DECLARE_STREAM(onLocalTeleport, NETWORK_VARIABLE_MESSAGE)
 
 	// 某个entity请求teleport后的回调结果
 	ENTITY_MESSAGE_DECLARE_ARGS1(onGetDBID,											NETWORK_FIXED_MESSAGE,
 								DBID,												dbid)
 
 	// entity请求迁移到另一个cellapp上的space过程开始
-	ENTITY_MESSAGE_DECLARE_ARGS2(onMigrationCellappStart,							NETWORK_FIXED_MESSAGE,
-								COMPONENT_ID,										sourceCellAppID,
-								COMPONENT_ID,										targetCellAppID)
+	ENTITY_MESSAGE_DECLARE_STREAM(onMigrationCellappStart, NETWORK_VARIABLE_MESSAGE)
 		
 	// entity请求迁移到另一个cellapp上的space过程结束
-	ENTITY_MESSAGE_DECLARE_ARGS2(onMigrationCellappEnd,								NETWORK_FIXED_MESSAGE,
-								COMPONENT_ID,										sourceCellAppID,
-								COMPONENT_ID,										targetCellAppID)
+	ENTITY_MESSAGE_DECLARE_STREAM(onMigrationCellappEnd, NETWORK_VARIABLE_MESSAGE)
+
+	// Target 在提交点再次确认迁移实体仍然存活，BaseApp 收到成功确认后才切路由并释放 Source。
+	// The Target revalidates the migrating Entity at commit time; BaseApp switches routing and releases Source only after success.
+	ENTITY_MESSAGE_DECLARE_STREAM(onMigrationCellappPrepared, NETWORK_VARIABLE_MESSAGE)
+
+	ENTITY_MESSAGE_DECLARE_STREAM(onCellHandoff, NETWORK_VARIABLE_MESSAGE)
+	ENTITY_MESSAGE_DECLARE_STREAM(onMigrationCellappReserve, NETWORK_VARIABLE_MESSAGE)
+
+	BASEAPP_MESSAGE_DECLARE_STREAM(onCellRecoveryScope, NETWORK_VARIABLE_MESSAGE)
+	BASEAPP_MESSAGE_DECLARE_ARGS4(onCellProcessExit, NETWORK_FIXED_MESSAGE, COMPONENT_ID, cid, uint64, process,
+		uint32, ip, uint16, port)
+	BASEAPP_MESSAGE_DECLARE_STREAM(onRecoveryCellBackup, NETWORK_VARIABLE_MESSAGE)
+	BASEAPP_MESSAGE_DECLARE_STREAM(onStageRecoveryCellBackup, NETWORK_VARIABLE_MESSAGE)
+	BASEAPP_MESSAGE_DECLARE_ARGS1(onCellRecoveryPeerProcess, NETWORK_FIXED_MESSAGE, uint64, process)
 
 	//--------------------------------------------Proxy---------------------------------------------------------
 	/**
@@ -342,6 +370,9 @@ NETWORK_INTERFACE_DECLARE_BEGIN(BaseappInterface)
 	//PROXY_MESSAGE_EXPOSED(onClientGetCell)
 	//PROXY_MESSAGE_DECLARE_ARGS0(onClientGetCell,									NETWORK_FIXED_MESSAGE)
 
+	BASEAPP_MESSAGE_DECLARE_ARGS2(onCellRunRevoked, NETWORK_FIXED_MESSAGE, COMPONENT_ID, cid, uint64, process)
+	BASEAPP_MESSAGE_DECLARE_ARGS3(onDBIDCreationForwardFailed, NETWORK_FIXED_MESSAGE,
+		ENTITY_ID, entityID, DBID, dbid, CALLBACK_ID, callbackID)
 NETWORK_INTERFACE_DECLARE_END()
 
 #ifdef DEFINE_IN_INTERFACE

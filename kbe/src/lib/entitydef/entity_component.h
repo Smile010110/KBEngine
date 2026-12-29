@@ -1,4 +1,7 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+实体组件运行时负责承载组件脚本对象、属性编解码和生命周期关联。
+The entity-component runtime owns component script objects, property serialization, and lifecycle binding.
+*/
 
 
 #ifndef KBE_ENTITY_COMPONENT_H
@@ -20,23 +23,15 @@ namespace KBEngine {
 		Py_INCREF(ENTITYOBJ);																					\
 		PyObject* pyTempObj = ENTITYOBJ;																		\
 		CALLCODE;																								\
-		CALL_ENTITY_COMPONENTS_METHOD(ENTITYOBJ, CALLCODE);														\
+		if (!isDestroyed())																						\
+			CALL_ENTITY_COMPONENTS_METHOD(ENTITYOBJ, CALLCODE);													\
 		Py_DECREF(ENTITYOBJ);																					\
 	}																											\
 }																												\
 
 
 #define CALL_COMPONENTS_AND_ENTITY_METHOD(ENTITYOBJ, CALLCODE)													\
-{																												\
-	{																											\
-		Py_INCREF(ENTITYOBJ);																					\
-		PyObject* pyTempObj = ENTITYOBJ;																		\
-		CALL_ENTITY_COMPONENTS_METHOD(ENTITYOBJ, CALLCODE);														\
-		bool GETERR = false;																					\
-		CALLCODE;																								\
-		Py_DECREF(ENTITYOBJ);																					\
-	}																											\
-}																												\
+	CALL_ENTITY_AND_COMPONENTS_METHOD(ENTITYOBJ, CALLCODE)														\
 
 
 #define CALL_ENTITY_COMPONENTS_METHOD(ENTITYOBJ, CALLCODE)														\
@@ -67,6 +62,8 @@ namespace KBEngine {
 			{																									\
 				CALLCODE;																						\
 				Py_DECREF(pyTempObj);																			\
+				if (isDestroyed())																				\
+					break;																						\
 			}																									\
 			else																								\
 			{																									\
@@ -108,8 +105,8 @@ public:
 
 	DECLARE_PY_GET_MOTHOD(pyGetClassName);
 
-	DECLARE_PY_MOTHOD_ARG3(pyAddTimer, float, float, int32);
-	DECLARE_PY_MOTHOD_ARG1(pyDelTimer, PyObject_ptr);
+	PyObject* pyAddTimer(float, float, int32);
+	PyObject* pyDelTimer(PyObject*);
 
 	/**
 		获得描述
@@ -159,7 +156,7 @@ public:
 	/**
 		开启一轮组件热更。
 		Entity reload 和全局组件遍历都可能触达同一个 EntityComponent；
-		reloadGeneration_ 用于标记本轮热更代次，避免同一组件重复换类/补属性。
+		reloadGeneration_ 标记当前热更轮次，避免同一组件重复换类或补属性。
 	*/
 	static void beginReload();
 
@@ -180,10 +177,11 @@ public:
 
 	bool isSameType(PyObject* pyValue);
 	void addToStream(MemoryStream* mstream, PyObject* pyValue);
+	bool addToServerStream(MemoryStream* mstream, PyObject* pyValue, bool checked = false);
 	PyObject* createFromStream(MemoryStream* mstream);
 
 	bool isSamePersistentType(PyObject* pyValue);
-	void addPersistentToStream(MemoryStream* mstream, PyObject* pyValue);
+	bool addPersistentToStream(MemoryStream* mstream, PyObject* pyValue);
 	void addPersistentToStreamTemplates(ScriptDefModule* pScriptModule, MemoryStream* mstream);
 	PyObject* createFromPersistentStream(ScriptDefModule* pScriptModule, MemoryStream* mstream);
 
@@ -205,6 +203,15 @@ public:
 
 	typedef std::function<void (EntityComponent*, const PropertyDescription*, PyObject*)> OnDataChangedEvent;
 
+	static bool isEntityDestroyed(PyObject* pEntity);
+	enum class SyncResult { Ignore, RejectFalse };
+	enum class OwnerPhase { Alive, FinalArchive };
+	static bool callSyncMethod(PyObject* target, const char* methodName, PyObject* args = NULL,
+		SyncResult policy = SyncResult::Ignore);
+	static bool callSyncComponents(PyObject* pEntity, ScriptDefModule* pEntityScriptDescrs,
+		const char* methodName, PyObject* args = NULL, SyncResult policy = SyncResult::Ignore,
+		OwnerPhase phase = OwnerPhase::Alive);
+
 	static void onEntityDestroy(PyObject* pEntity, ScriptDefModule* pEntityScriptDescrs, bool callScript, bool beforeDestroy);
 	void onOwnerDestroyBegin(PyObject* pEntity, ScriptDefModule* pEntityScriptDescrs, bool callScript);
 	void onOwnerDestroyEnd(PyObject* pEntity, ScriptDefModule* pEntityScriptDescrs, bool callScript);
@@ -225,6 +232,7 @@ public:
 
 	static void convertDictDataToEntityComponent(ENTITY_ID entityID, PyObject* pEntity, ScriptDefModule* pEntityScriptDescrs, PyObject* cellData, bool persistentData);
 	static std::vector<EntityComponent*> getComponents(const std::string& name, PyObject* pEntity, ScriptDefModule* pEntityScriptDescrs);
+	static PyObject* pyGetComponent(PyObject* entity, ScriptDefModule* module, const script::Args& args);
 
 	/**
 		脚本请求获取client地址
@@ -259,10 +267,9 @@ public:
 	/**
 		调用客户端实体的方法
 	*/
-	DECLARE_PY_MOTHOD_ARG1(pyClientEntity, ENTITY_ID);
+	PyObject* pyClientEntity(ENTITY_ID);
 
 protected:
-	void addToServerStream(MemoryStream* mstream, PyObject* pyValue);
 	void addToClientStream(MemoryStream* mstream, PyObject* pyValue);
 
 protected:
@@ -276,7 +283,7 @@ protected:
 	}
 
 	ENTITY_COMPONENTS::size_type			atIdx_;
-	// 最近一次刷新该组件的热更代次，用于防止同一轮 reload 重复处理。
+	// 记录上次刷新该组件的轮次，避免在同一轮热更中重复处理。
 	uint32									lastReloadGeneration_;
 
 	OnDataChangedEvent						onDataChangedEvent_;
@@ -285,9 +292,9 @@ protected:
 
 private:
 	int32									clientappID_;
-	// 当前全局组件热更代次，每次 EntityComponent::beginReload 自增。
+	// 全局热更轮次编号，每次 EntityComponent::beginReload 递增。
 	static uint32							reloadGeneration_;
-	// 当前热更代次实际刷新成功的组件数量，用于日志输出。
+	// 本轮刷新成功的组件数量，用于日志输出。
 	static uint32							reloadCount_;
 };
 

@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBEMAIN_CLIENT_H
 #define KBEMAIN_CLIENT_H
@@ -15,10 +33,6 @@
 #include "resmgr/resmgr.h"
 #include "resmgr/plugins/plugin_manager.h"
 #include "client_lib/config.h"
-#include "entitydef/entity_component.h"
-#if KBE_PLATFORM == PLATFORM_WIN32
-#include "helper/crashhandler.h"
-#endif
 
 namespace KBEngine{
 
@@ -43,7 +57,8 @@ inline void START_MSG(const char * name, uint64 appuid)
 	INFO_MSG(s);
 	
 #if KBE_PLATFORM == PLATFORM_WIN32
-	printf("%s", s.c_str());
+	if (!DebugHelper::logToConsoleEnabled())
+		printf("%s", s.c_str());
 #endif
 
 	s = (fmt::format("Server {}: {} with {} RAM\n",
@@ -54,7 +69,11 @@ inline void START_MSG(const char * name, uint64 appuid)
 	INFO_MSG(s);
 
 #if KBE_PLATFORM == PLATFORM_WIN32
-	printf("%s\n", s.c_str());
+	if (!DebugHelper::logToConsoleEnabled())
+	{
+		printf("%s\n", s.c_str());
+		fflush(stdout);
+	}
 #endif
 }
 
@@ -94,6 +113,9 @@ inline bool installPyScript(KBEngine::script::Script& script, COMPONENT_TYPE com
 	}
 	else
 	{
+		// Bots 插件使用 plugins.<name> 包名导入，因此解释器必须能看到用户脚本根目录。
+		// Bots plugins import through plugins.<name>, so the interpreter must see the user script root.
+		pyPaths += user_scripts_path + L";";
 		pyPaths += user_scripts_path + L"bots;";
 		pyPaths += user_scripts_path + L"bots/interfaces;";
 		pyPaths += user_scripts_path + L"bots/components;";
@@ -101,17 +123,17 @@ inline bool installPyScript(KBEngine::script::Script& script, COMPONENT_TYPE com
 		if (!PluginManager::instance().initialize())
 			return false;
 
-		// bots 复用 client_lib 的脚本安装入口；这里仅在 bots 分支追加插件路径，不影响 CLIENT_TYPE。
+		// 插件路径保持 plugins.xml 的声明顺序，使 Bots 与服务端组件拥有相同的模块优先级。
+		// Plugin paths retain plugins.xml declaration order so Bots and server components share module precedence.
 		std::vector<std::string> pluginPaths = PluginManager::instance().getComponentPythonPaths(BOTS_TYPE);
-
-		for (std::vector<std::string>::iterator iter = pluginPaths.begin(); iter != pluginPaths.end(); ++iter)
+		for (std::vector<std::string>::const_iterator iter = pluginPaths.begin(); iter != pluginPaths.end(); ++iter)
 		{
-			wchar_t* wpluginPath = KBEngine::strutil::char2wchar(const_cast<char*>(iter->c_str()));
-			if (wpluginPath)
+			wchar_t* pluginPath = KBEngine::strutil::char2wchar(const_cast<char*>(iter->c_str()));
+			if (pluginPath != NULL)
 			{
-				pyPaths += wpluginPath;
+				pyPaths += pluginPath;
 				pyPaths += L";";
-				free(wpluginPath);
+				free(pluginPath);
 			}
 		}
 	}
@@ -125,7 +147,6 @@ inline bool installPyScript(KBEngine::script::Script& script, COMPONENT_TYPE com
 
 	EntityDef::installScript(script.getModule());
 	client::Entity::installScript(script.getModule());
-	EntityComponent::installScript(script.getModule());
 	Entities<client::Entity>::installScript(NULL);
 	EntityGarbages<client::Entity>::installScript(NULL);
 	return ret;
@@ -136,7 +157,6 @@ inline bool uninstallPyScript(KBEngine::script::Script& script)
 	// script::PyGC::set_debug(script::PyGC::DEBUG_STATS|script::PyGC::DEBUG_LEAK);
 	// script::PyGC::collect();
 	client::Entity::uninstallScript();
-	EntityComponent::uninstallScript();
 	Entities<client::Entity>::uninstallScript();
 	EntityGarbages<client::Entity>::uninstallScript();
 	EntityDef::uninstallScript();
@@ -254,9 +274,8 @@ inline void setEvns()
 
 template <class CLIENT_APP>
 int kbeMainT(int argc, char * argv[], COMPONENT_TYPE componentType, 
-	int32 extlisteningTcpPort_min = -1, int32 extlisteningTcpPort_max = -1,
-	int32 extlisteningUdpPort_min = -1, int32 extlisteningUdpPort_max = -1, const char * extlisteningInterface = "",
-	int32 intlisteningPort_min = 0, int32 intlisteningPort_max = 0, const char * intlisteningInterface = "")
+			int32 extlisteningPort_min = -1, int32 extlisteningPort_max = -1, const char * extlisteningInterface = "",
+			int32 intlisteningPort_min = 0, int32 intlisteningPort_max = 0, const char * intlisteningInterface = "")
 {
 	g_componentID = genUUID64();
 	g_componentType = componentType;
@@ -269,9 +288,6 @@ int kbeMainT(int argc, char * argv[], COMPONENT_TYPE componentType,
 		return -1;
 	}
 	
-#if KBE_PLATFORM == PLATFORM_WIN32
-	KBEngine::exception::installCrashHandler(COMPONENT_NAME_EX(componentType), g_componentID);
-#endif
 	DebugHelper::initialize(componentType);
 	INFO_MSG( "-----------------------------------------------------------------------------------------\n\n\n");
 
@@ -279,11 +295,9 @@ int kbeMainT(int argc, char * argv[], COMPONENT_TYPE componentType,
 	DebugHelper::getSingleton().pDispatcher(&dispatcher);
 
 	Network::NetworkInterface networkInterface(&dispatcher, 
-		extlisteningTcpPort_min, extlisteningTcpPort_max, extlisteningUdpPort_min, extlisteningUdpPort_max, extlisteningInterface, 0, 0,
+		extlisteningPort_min, extlisteningPort_max, extlisteningInterface, 0, 0,
 		intlisteningPort_min, intlisteningPort_max, intlisteningInterface, 0, 0);
-
-	DebugHelper::getSingleton().pNetworkInterface(&networkInterface);
-
+	
 	KBEngine::script::Script script;
 	if(!installPyScript(script, componentType))
 	{
@@ -293,41 +307,26 @@ int kbeMainT(int argc, char * argv[], COMPONENT_TYPE componentType,
 
 	CLIENT_APP* pApp = new CLIENT_APP(dispatcher, networkInterface, componentType, g_componentID);
 	pApp->setScript(&script);
-	Components::getSingleton().findLogger();
+
 	START_MSG(COMPONENT_NAME_EX(componentType), g_componentID);
 	if(!pApp->initialize()){
 		ERROR_MSG("app::initialize error!\n");
 		pApp->finalise();
 		Py_DECREF(pApp);
-
-		DebugHelper::getSingleton().finalise();
 		uninstallPyScript(script);
 		return -1;
 	}
 	
 	INFO_MSG(fmt::format("---- {} is running ----\n", COMPONENT_NAME_EX(componentType)));
-	int ret = pApp->run();
+	const bool runSucceeded = pApp->run();
 	pApp->finalise();
 	Py_DECREF(pApp);
 	uninstallPyScript(script);
 	INFO_MSG(fmt::format("{} has shut down.\n", COMPONENT_NAME_EX(componentType)));
-	return ret;
+	// run() 返回是否成功，进程正常退出应返回零，不能直接把 true 转成退出码 1。
+	return runSucceeded ? 0 : 1;
 }
 
-#if KBE_PLATFORM == PLATFORM_WIN32
-#define KBENGINE_MAIN																									\
-kbeMain(int argc, char* argv[]);																						\
-int main(int argc, char* argv[])																						\
-{																														\
-	KBEngine::exception::installCrashHandler("bootstrap", g_componentID);												\
-	int retcode = -1;																									\
-	THREAD_TRY_EXECUTION;																								\
-	retcode = kbeMain(argc, argv);																						\
-	THREAD_HANDLE_CRASH;																								\
-	return retcode;																										\
-}																														\
-int kbeMain
-#else
 #define KBENGINE_MAIN																									\
 kbeMain(int argc, char* argv[]);																						\
 int main(int argc, char* argv[])																						\
@@ -335,7 +334,6 @@ int main(int argc, char* argv[])																						\
 	return kbeMain(argc, argv);																							\
 }																														\
 int kbeMain
-#endif
 
 }
 

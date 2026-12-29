@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "scriptobject.h"
@@ -31,14 +49,14 @@ ScriptObject::ScriptObject(PyTypeObject* pyType, bool isInitialised)
 
 	if (!isInitialised)
 	{
-		PyObject_INIT(static_cast<PyObject*>(this), pyType);
+		PyObject_Init(this, pyType);
 	}
 }
 
 //-------------------------------------------------------------------------------------
 ScriptObject::~ScriptObject()
 {
-	assert(this->ob_refcnt == 0);
+	assert(Py_REFCNT(this) == 0);
 }
 
 //-------------------------------------------------------------------------------------
@@ -106,7 +124,7 @@ PyObject* ScriptObject::tp_repr()
 {
 	if(g_debugEntity)
 		return PyUnicode_FromFormat("%s object at %p, refc=%u.", 
-			this->scriptName(), this, (uint32)static_cast<PyObject*>(this)->ob_refcnt);
+			this->scriptName(), this, (uint32)Py_REFCNT(this));
 	
 	return PyUnicode_FromFormat("%s object at %p.", this->scriptName(), this);
 }
@@ -116,7 +134,7 @@ PyObject* ScriptObject::tp_str()
 {
 	if(g_debugEntity)
 		return PyUnicode_FromFormat("%s object at %p, refc=%u.", 
-				this->scriptName(), this, (uint32)static_cast<PyObject*>(this)->ob_refcnt);
+				this->scriptName(), this, (uint32)Py_REFCNT(this));
 	
 	return PyUnicode_FromFormat("%s object at %p.", this->scriptName(), this);
 }

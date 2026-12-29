@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "bundle_broadcast.h"
@@ -10,20 +28,11 @@
 #include "network/event_dispatcher.h"
 #include "network/network_interface.h"
 #include "network/event_poller.h"
-#include <limits>
 
 
 namespace KBEngine { 
 namespace Network
 {
-namespace
-{
-inline int toIntSize(size_t v)
-{
-	KBE_ASSERT(v <= static_cast<size_t>(std::numeric_limits<int>::max()));
-	return static_cast<int>(v);
-}
-}
 //-------------------------------------------------------------------------------------
 BundleBroadcast::BundleBroadcast(NetworkInterface & networkInterface, 
 								   uint16 bindPort, uint32 recvWindowSize):
@@ -47,11 +56,8 @@ BundleBroadcast::BundleBroadcast(NetworkInterface & networkInterface,
 	}
 	else
 	{
-		epListen_.setreuseaddr(true);
-		epListen_.setreuseport(true);
-
 		int count = 0;
-		bool boundRequestedPort = false;
+		bool bound = false;
 
 		while(true)
 		{
@@ -71,30 +77,26 @@ BundleBroadcast::BundleBroadcast(NetworkInterface & networkInterface,
 			}
 			else
 			{
-				epListen_.addr(htons(bindPort), htonl(INADDR_ANY));
-				good_ = true;
-				boundRequestedPort = true;
-
-				// DEBUG_MSG(fmt::format("BundleBroadcast::BundleBroadcast: epListen {}\n", epListen_.c_str()));
+				bound = true;
 				break;
 			}
 		}
 
-		// Fallback to an ephemeral UDP port when the requested port is busy.
-		// Machine replies to the sender port recorded in message args, so this
-		// remains protocol-compatible and avoids repeated discovery failures.
-		if (!boundRequestedPort)
+		if (bound)
 		{
-			if (epListen_.bind(0, htonl(INADDR_ANY)) == 0)
+			// 端口 0 的实际端口只能在绑定后查询；协议消息必须携带这个网络字节序端口。
+			// The actual port for port zero is known only after bind; protocol messages must carry this network-order port.
+			u_int16_t localPort = 0;
+			u_int32_t localAddr = htonl(INADDR_ANY);
+			if (epListen_.getlocaladdress(&localPort, &localAddr) == 0)
 			{
-				u_int16_t localPort = 0;
-				u_int32_t localAddr = htonl(INADDR_ANY);
-				epListen_.getlocaladdress(&localPort, &localAddr);
 				epListen_.addr(localPort, localAddr);
 				good_ = true;
-
-				WARNING_MSG(fmt::format("BundleBroadcast::BundleBroadcast: Fallback bind to ephemeral port {}.\n",
-					ntohs(localPort)));
+			}
+			else
+			{
+				ERROR_MSG(fmt::format("BundleBroadcast::BundleBroadcast: Cannot query the bound address, {}\n",
+					kbe_strerror()));
 			}
 		}
 	}
@@ -151,39 +153,42 @@ bool BundleBroadcast::broadcast(uint16 port)
 	this->finiMessage();
 	KBE_ASSERT(packets().size() == 1);
 
-	epBroadcast_.sendto(packets()[0]->data(), toIntSize(packets()[0]->length()), htons(port), Network::BROADCAST);
+	auto* packet = packets()[0];
+	const bool broadcastSent = epBroadcast_.sendto(packet->data(), packet->length(), htons(port), Network::BROADCAST) >= 0;
+	if (machine_addresses_.empty())
+		return broadcastSent;
 
-#if defined(__APPLE__)
-	// macOS local-development fallback:
-	// some environments drop local broadcast delivery across processes.
-	// Send one extra unicast copy to localhost so local machine process
-	// can still receive discovery requests.
-	epBroadcast_.sendto(packets()[0]->data(), toIntSize(packets()[0]->length()), htons(port), Network::LOCALHOST);
-#endif
-
-	// 如果指定了地址池，则向所有地址发送消息
-	std::vector< std::string >::iterator addr_iter = machine_addresses_.begin();
-	for (; addr_iter != machine_addresses_.end(); ++addr_iter)
+	// 配置地址可能跨网段，局域网广播成功并不代表已发送给指定的 Machine。
+	bool sent = false;
+	for (const auto& address : machine_addresses_)
 	{
+		u_int32_t uaddress;
+		if (Network::Address::string2ip(address.c_str(), uaddress) != 0)
+		{
+			ERROR_MSG(fmt::format("BundleBroadcast::broadcast: cannot resolve Machine address '{}'\n", address));
+			continue;
+		}
+
 		Network::EndPoint ep;
 		ep.socket(SOCK_DGRAM);
 
 		if (!ep.good())
 		{
 			ERROR_MSG("BundleBroadcast::broadcast: ep error!\n");
-			break;
+			continue;
 		}
 
-		u_int32_t  uaddress;
-		Network::Address::string2ip((*addr_iter).c_str(), uaddress);
-		ep.sendto(packets()[0]->data(), toIntSize(packets()[0]->length()), htons(KBE_MACHINE_BROADCAST_SEND_PORT), uaddress);
+		if (ep.sendto(packet->data(), packet->length(), htons(KBE_MACHINE_BROADCAST_SEND_PORT), uaddress) >= 0)
+			sent = true;
+		else
+			ERROR_MSG(fmt::format("BundleBroadcast::broadcast: send to {} failed, {}\n", address, kbe_strerror()));
 	}
 
-	return true;
+	return sent;
 }
 
 //-------------------------------------------------------------------------------------
-#if !KBE_PLATFORM_UNIX_FAMILY
+#if KBE_PLATFORM != PLATFORM_UNIX
 bool BundleBroadcast::receive(MessageArgs* recvArgs, sockaddr_in* psin, int32 timeout, bool showerr)
 {
 	if (!epListen_.good())
@@ -193,8 +198,11 @@ bool BundleBroadcast::receive(MessageArgs* recvArgs, sockaddr_in* psin, int32 ti
 	fd_set fds;
 	
 	int icount = 1;
-	tv.tv_sec = 0;
-	tv.tv_usec = timeout;
+	// BSD/macOS 的 select 要求 tv_usec < 1000000，超出返回 EINVAL（Linux 虽会内部规范化，但拆分后全平台一致）。
+	// BSD/macOS select requires tv_usec < 1000000 and returns EINVAL otherwise;
+	// Linux normalizes internally, but splitting the timeout works on every platform.
+	tv.tv_sec = timeout / 1000000;
+	tv.tv_usec = timeout % 1000000;
 	
 	if(!pCurrPacket())
 		newPacket();
@@ -202,8 +210,12 @@ bool BundleBroadcast::receive(MessageArgs* recvArgs, sockaddr_in* psin, int32 ti
 	while (1)
 	{
 		FD_ZERO( &fds );
-		FD_SET((int)epListen_, &fds);
-		int selgot = select(static_cast<int>(epListen_ + 1), &fds, NULL, NULL, &tv);
+		FD_SET(epListen_, &fds);
+#if KBE_PLATFORM == PLATFORM_WIN32
+		int selgot = select(0, &fds, NULL, NULL, &tv);
+#else
+		int selgot = select(epListen_ + 1, &fds, NULL, NULL, &tv);
+#endif
 
 		if (selgot == 0)
 		{
@@ -258,7 +270,7 @@ bool BundleBroadcast::receive(MessageArgs* recvArgs, sockaddr_in* psin, int32 ti
 				continue;
 			}
 			
-			//DEBUG_MSG(fmt::format("BundleBroadcast::receive: from {}, datalen={}.\n", 
+			//DEBUG_MSG(fmt::format("BundleBroadcast::receive: from {}, datalen={}.\n",
 			//	inet_ntoa((struct in_addr&)psin->sin_addr.s_addr), len));
 
 			pCurrPacket()->wpos(len);
@@ -307,6 +319,12 @@ bool BundleBroadcast::receive(MessageArgs* recvArgs, sockaddr_in* psin, int32 ti
 
 	while (1)
 	{
+		// poll() writes revents for every call, but clearing it explicitly keeps the
+		// receive loop deterministic on BSD/macOS when a socket transitions through
+		// an error state between component-discovery requests.
+		// poll() 每次都会写入 revents；这里仍显式清零，保证 BSD/macOS 上套接字在
+		// 组件发现请求之间进入错误状态时，不会沿用上一次事件造成不可诊断的忙循环。
+		clientfds[0].revents = 0;
 		int nready = poll(clientfds, maxi + 1, timeout / 1000);
 
 		if (nready == -1)
@@ -340,52 +358,65 @@ bool BundleBroadcast::receive(MessageArgs* recvArgs, sockaddr_in* psin, int32 ti
 			icount++;
 			continue;
 		}
-		else
+		else if (clientfds[0].revents & POLLIN)
 		{
-			if (clientfds[0].revents & POLLIN)
+			sockaddr_in	sin;
+			pCurrPacket()->resetPacket();
+
+			if (psin == NULL)
+				psin = &sin;
+
+			pCurrPacket()->data_resize(recvWindowSize_);
+
+			int len = epListen_.recvfrom(pCurrPacket()->data(), recvWindowSize_, *psin);
+			if (len == -1)
 			{
-				sockaddr_in	sin;
-				pCurrPacket()->resetPacket();
-
-				if (psin == NULL)
-					psin = &sin;
-
-				pCurrPacket()->data_resize(recvWindowSize_);
-
-				int len = epListen_.recvfrom(pCurrPacket()->data(), recvWindowSize_, *psin);
-				if (len == -1)
+				if (showerr)
 				{
-					if (showerr)
-					{
-						ERROR_MSG(fmt::format("BundleBroadcast::receive: recvfrom error. {}.\n",
-							kbe_strerror()));
-					}
+					ERROR_MSG(fmt::format("BundleBroadcast::receive: recvfrom error. {}.\n",
+						kbe_strerror()));
+				}
+
+				continue;
+			}
+
+			//DEBUG_MSG(fmt::format("BundleBroadcast::receive: from {}, datalen={}.\n",
+			//	inet_ntoa((struct in_addr&)psin->sin_addr.s_addr), len));
+
+			pCurrPacket()->wpos(len);
+
+			if (recvArgs != NULL)
+			{
+				try
+				{
+					recvArgs->createFromStream(*pCurrPacket());
+				}
+				catch (MemoryStreamException &)
+				{
+					ERROR_MSG(fmt::format("BundleBroadcast::receive: data wrong. size={}, from {}.\n",
+						len, inet_ntoa((struct in_addr&)psin->sin_addr.s_addr)));
 
 					continue;
 				}
-
-				//DEBUG_MSG(fmt::format("BundleBroadcast::receive: from {}, datalen={}.\n", 
-				//	inet_ntoa((struct in_addr&)psin->sin_addr.s_addr), len));
-
-				pCurrPacket()->wpos(len);
-
-				if (recvArgs != NULL)
-				{
-					try
-					{
-						recvArgs->createFromStream(*pCurrPacket());
-					}
-					catch (MemoryStreamException &)
-					{
-						ERROR_MSG(fmt::format("BundleBroadcast::receive: data wrong. size={}, from {}.\n",
-							len, inet_ntoa((struct in_addr&)psin->sin_addr.s_addr)));
-
-						continue;
-					}
-				}
-
-				break;
 			}
+
+			break;
+		}
+		else
+		{
+			// Error-only poll events must terminate this receive attempt. The previous
+			// implementation looped immediately without consuming an event, pinning a
+			// server process at 100% CPU and preventing app discovery from advancing.
+			// 仅包含错误的 poll 事件必须结束本次接收。旧实现不会消费事件却立即重试，
+			// 会让服务进程占满单核并阻止 app 发现状态机继续推进。
+			if (showerr)
+			{
+				ERROR_MSG(fmt::format(
+					"BundleBroadcast::receive: unexpected poll events=0x{:x}, {}.\n",
+					static_cast<unsigned int>(clientfds[0].revents), kbe_strerror()));
+			}
+
+			return false;
 		}
 	}
 

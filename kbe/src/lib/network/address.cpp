@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "address.h"
@@ -131,7 +149,7 @@ int Address::string2ip(const char * string, u_int32_t & address)
 {
 	u_int32_t	trial;
 
-#if KBE_PLATFORM_UNIX_FAMILY
+#if KBE_PLATFORM == PLATFORM_UNIX
 	if (inet_aton(string, (struct in_addr*)&trial) != 0)
 #else
 	if ((trial = inet_addr(string)) != INADDR_NONE)
@@ -162,7 +180,7 @@ int Address::ip2string(u_int32_t address, char * string)
 	p3 = (address & 0xffff) >> 8;
 	p4 = (address & 0xff);
 	
-	return sprintf(string, "%d.%d.%d.%d", p1, p2, p3, p4);
+	return kbe_snprintf(string, 32, "%d.%d.%d.%d", p1, p2, p3, p4);
 }
 
 }

@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved.
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "entity_table_postgresql.h"
 #include "common.h"
@@ -55,8 +73,9 @@ std::string columnBaseType(const std::string& columnType)
 
 std::string normalizedTypeName(const std::string& type)
 {
-	std::string value = type;
-	std::transform(value.begin(), value.end(), value.begin(), tolower);
+	// PostgreSQL 系统目录值可能和 UTF-8 元数据共存，因此使用公共字节安全规范化函数而不直接调用 ctype。
+	// PostgreSQL catalog values may coexist with UTF-8 metadata; use the shared byte-safe normalizer instead of raw ctype calls.
+	std::string value = strutil::toLower(type);
 
 	KBEngine::strutil::kbe_replace(value, "character varying", "varchar");
 	KBEngine::strutil::kbe_replace(value, " without time zone", "");
@@ -105,7 +124,9 @@ bool loadPostgresqlColumnInfos(DBInterface* pdbi, const std::string& tableName, 
 
 	/*
 		字段同步需要知道当前类型、默认值、NOT NULL 状态。这里一次查完整张表，
+		Column synchronization needs current types, defaults, and NOT NULL state, so load the complete table metadata once.
 		后面逐列判断是否真的需要 ALTER，避免“什么都没改”时也反复 SET NOT NULL。
+		Each column can then decide whether ALTER is necessary instead of repeatedly issuing SET NOT NULL on unchanged schemas.
 	*/
 	PGresult* result = pg(pdbi)->queryResult(sql, "loadPostgresqlColumnInfos", PGRES_TUPLES_OK, false);
 	for (int i = 0; i < PQntuples(result); ++i)
@@ -149,7 +170,9 @@ bool loadPostgresqlIndexNames(DBInterface* pdbi, const std::string& tableName, s
 
 	/*
 		这是同步阶段的元数据探测，不代表真正执行的业务 SQL。
+		This statement probes metadata during synchronization and is not application SQL.
 		不写 lastquery_，否则 DBTask 慢任务日志会把这条探测 SQL 打出来，排查时容易误判。
+		Do not overwrite lastquery_, otherwise slow-task diagnostics would misleadingly report the probe as business work.
 	*/
 	PGresult* result = pg(pdbi)->queryResult(sql, "loadPostgresqlIndexNames", PGRES_TUPLES_OK, false);
 	for (int i = 0; i < PQntuples(result); ++i)
@@ -186,7 +209,9 @@ EntityTableItemPostgresql::EntityTableItemPostgresql(std::string type, std::stri
 {
 	/*
 		DBID、UID 这类类型在实体定义里是别名，数据库表和流读写都按底层整数处理。
+		Types such as DBID and UID are entity-definition aliases represented as their underlying integers in storage and streams.
 		这里统一使用归一化后的 dataSType_，避免列同步和写入流消费各走一套判断。
+		Use normalized dataSType_ consistently so schema synchronization and stream consumption cannot diverge.
 	*/
 	const std::string& dbType = dataSType_;
 
@@ -346,7 +371,7 @@ bool EntityTableItemPostgresql::initialize(const PropertyDescription* pPropertyD
 		pTable->tableName(std::string(pParentTable->tableName()) + "_" + itemName);
 		pTable->isChild(true);
 
-		ScriptDefModule* pOwnerModule = EntityDef::findScriptModule(pParentTable->tableName(), false);
+		ScriptDefModule* pOwnerModule = EntityDef::findScriptModule(pParentTable->tableName());
 		ScriptDefModule::PROPERTYDESCRIPTION_MAP& pdescrsMap = pComponentModule->getPersistentPropertyDescriptions();
 		ScriptDefModule::PROPERTYDESCRIPTION_MAP::const_iterator iter = pdescrsMap.begin();
 
@@ -482,9 +507,13 @@ bool EntityTableItemPostgresql::syncOneColumn(DBInterface* pdbi, const std::stri
 
 	/*
 		MySQL 后端在字段已存在时会继续 MODIFY COLUMN；PostgreSQL 的
+		The MySQL backend continues with MODIFY COLUMN for existing fields, whereas PostgreSQL
 		ADD COLUMN IF NOT EXISTS 只负责补字段，不会管类型、长度、默认值是否已经变了。
+		ADD COLUMN IF NOT EXISTS only fills missing columns and does not reconcile type, length, or default changes.
 		实体 def 调整 DatabaseLength 或基础类型后，如果这里不跟进，运行期读写就会和定义脱节。
+		If an entity definition changes DatabaseLength or its base type, storage must follow or runtime serialization will diverge.
 		因此每次同步都再执行一组幂等 ALTER：类型相同基本无成本，类型不兼容则让数据库明确报错。
+		Run idempotent ALTER operations on each synchronization; matching types are cheap and incompatible changes fail explicitly.
 	*/
 	std::string baseType = columnBaseType(columnType);
 	std::string expectedType = normalizedTypeName(baseType);
@@ -522,6 +551,7 @@ bool EntityTableItemPostgresql::syncOneColumn(DBInterface* pdbi, const std::stri
 	}
 
 	// 老表字段如果曾经允许 NULL，先按当前默认值补齐，再切成 NOT NULL，少一次人工清表。
+	// Backfill legacy nullable columns with the current default before enforcing NOT NULL, avoiding a manual cleanup step.
 	bool wantsNotNull = columnWantsNotNull(columnType);
 	if (wantsNotNull && hasDefault && (!columnExists || !pColumnInfo->notNull))
 	{
@@ -703,7 +733,9 @@ bool EntityTableItemPostgresql::readFixedDictWriteValues(DBInterface* pdbi, DBID
 
 		/*
 			固定字典只是属性的组织方式，不代表所有子项都在当前表里。
+			A fixed dictionary organizes properties but does not imply that every child is stored in the current table.
 			如果子项本身需要拆表，直接让子项按自己的规则消费流并写入子表。
+			When a child requires a separate table, delegate stream consumption and persistence to that child's mapping.
 		*/
 		if (pItem->dataSType_ == "ARRAY" || pItem->dataSType_ == "ENTITY_COMPONENT")
 		{
@@ -1170,8 +1202,11 @@ bool EntityTablePostgresql::syncToDB(DBInterface* pdbi)
 
 	/*
 		对齐 MySQL 后端的字段清理逻辑：def 里删掉普通属性后，数据库里对应的列也要删掉。
+		Match MySQL schema cleanup by dropping persisted columns whose ordinary properties were removed from the definition.
 		id、sm_autoLoad、parentID 是框架列，不能按属性删除；FIXED_DICT 的子字段会通过
+		Framework columns id, sm_autoLoad, and parentID must survive property cleanup; FIXED_DICT children are recognized through
 		isSameKey() 逐列识别，组件/数组是独立子表，表级清理由 EntityTables::syncToDB() 统一处理。
+		isSameKey(), while component and array tables are cleaned centrally by EntityTables::syncToDB().
 	*/
 	for (size_t i = 0; i < dbTableItemNames.size(); ++i)
 	{
@@ -1203,8 +1238,11 @@ bool EntityTablePostgresql::syncToDB(DBInterface* pdbi)
 
 	/*
 		这里注册的是表级 SQL 模板，不直接执行。
+		This registers a table-level SQL template without executing it.
 		模板里保存已经按 PostgreSQL 方言处理过的表名和列名，后面如果要把整行查询、
+		The template retains PostgreSQL-qualified table and column names so future whole-row reads,
 		prepared statement 或批量写入收敛起来，不需要再从 EntityTableItem 重新扫字段。
+		prepared statements, or batch writes can reuse them without rescanning EntityTableItem objects.
 	*/
 	postgresql::EntitySqlStatementMapping& mapping = postgresql::EntitySqlStatementMapping::getSingleton();
 	if (mapping.findQuerySqlStatement(tableName()) == NULL)
@@ -1259,9 +1297,13 @@ bool EntityTablePostgresql::syncIndexToDB(DBInterface* pdbi)
 
 	/*
 		MySQL 版本会按 def 里的 indexType() 同步普通字段索引。PostgreSQL 之前只建了
+		MySQL synchronizes ordinary property indexes from indexType(), while the previous PostgreSQL path created only
 		autoLoad/parentID 两个内部索引，业务字段上的 UNIQUE/INDEX 会被悄悄忽略。
+		the internal autoLoad and parentID indexes and silently ignored application UNIQUE or INDEX declarations.
 		这里不主动删除旧索引，先做到“定义里要求的索引一定存在”；删索引涉及线上数据和查询计划，
+		Ensure every requested index exists but do not remove old indexes automatically because removal affects live data and query plans.
 		应该由迁移脚本显式处理，更稳一点。
+		Obsolete indexes should be handled explicitly by a reviewed migration script.
 	*/
 	EntityTable::TABLEITEM_MAP::iterator iter = tableItems_.begin();
 	for (; iter != tableItems_.end(); ++iter)
@@ -1375,7 +1417,9 @@ bool EntityTablePostgresql::queryFixedOrderItems(DBInterface* pdbi, DBID dbid, M
 
 		/*
 			mapping 的列模板从表公共列开始保存，真正写入实体流时只消费实体属性列。
+			The mapping template begins with framework columns, while entity stream output consumes only property columns.
 			主表跳过 sm_autoLoad，子表还要再跳过 parentID。
+			Skip sm_autoLoad for root tables and skip both sm_autoLoad and parentID for child tables.
 		*/
 		int columnIndex = isChild() ? 2 : 1;
 		std::vector<EntityTableItem*>::iterator iter = tableFixedOrderItems_.begin();
@@ -1437,6 +1481,7 @@ DBID EntityTablePostgresql::writeTable(DBInterface* pdbi, DBID dbid, int8 should
 		(*s) >> pid >> child_pid;
 
 		// 空账号实体模板可能只带一个 0,0 作为占位，末尾没有实际属性数据时直接跳过。
+		// Empty account-entity templates may contain only a trailing 0,0 sentinel, which must not be interpreted as property data.
 		if (pid == 0 && child_pid == 0 && s->length() == 0)
 			break;
 

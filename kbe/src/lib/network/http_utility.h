@@ -1,4 +1,23 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
 #ifndef KBE_HTTP_UTILTY_H
 #define KBE_HTTP_UTILTY_H
 
@@ -108,7 +127,7 @@ namespace Http
 		/* example.com is redirected, so we tell libcurl to follow redirection */
 		Status setFollowURL(int maxRedirs);
 
-		Status setPostData(const void* data, unsigned int size);
+		Status setPostData(const void* data, size_t size);
 
 		Status setTimeout(uint32 time);
 
@@ -137,10 +156,10 @@ namespace Http
 
 		Status perform();
 
-		int getHttpCode() const { return httpCode_; }
-		const char* getReceivedHeader() const { return receivedHeader_.c_str(); }
-		const char* getReceivedContent() const { return receivedContent_.c_str(); }
-		const char* getError() const { return (const char*)&error_[0]; }
+		int getHttpCode() const  { return httpCode_; }
+		const char* getReceivedHeader() const  { return receivedHeader_.c_str(); }
+		const char* getReceivedContent() const  { return receivedContent_.c_str(); }
+		const char* getError() const  { return (const char*)&error_[0]; }
 
 		static size_t receiveHeaderFunction(char *buffer, size_t size, size_t nitems, void *userdata);
 		static size_t receiveContentFunction(char *ptr, size_t size, size_t nmemb, void *userdata);
@@ -194,7 +213,7 @@ namespace Http
 			http async-request
 		*/
 		Request::Status perform(Request* pRequest);
-		Request::Status perform(const std::string& url, const Request::Callback& resultCallback, 
+		Request::Status perform(const std::string& url, const Request::Callback& resultCallback,
 			const std::map<std::string, std::string>& headers = std::map<std::string, std::string>());
 		Request::Status perform(const std::string& url, const Request::Callback& resultCallback, const std::string& postData,
 			const std::map<std::string, std::string>& headers = std::map<std::string, std::string>());
@@ -216,10 +235,11 @@ namespace Http
 	};
 
 	Request::Status perform(Request* pRequest);
-	Request::Status perform(const std::string& url, const Request::Callback& resultCallback, 
+	Request::Status perform(const std::string& url, const Request::Callback& resultCallback,
 		const std::map<std::string, std::string>& headers = std::map<std::string, std::string>());
 	Request::Status perform(const std::string& url, const Request::Callback& resultCallback, const std::string& postData,
 		const std::map<std::string, std::string>& headers = std::map<std::string, std::string>());
+
 }
 }
 }

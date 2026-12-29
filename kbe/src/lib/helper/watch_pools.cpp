@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #include "watcher.h"
 #include "watch_pools.h"
@@ -15,7 +33,7 @@ namespace KBEngine {
 //-------------------------------------------------------------------------------------
 int32 watchBundlePool_size()
 {
-	return static_cast<int>(Network::Bundle::ObjPool().objects().size());
+	return (int)Network::Bundle::ObjPool().objects().size();
 }
 
 int32 watchBundlePool_max()
@@ -49,7 +67,7 @@ uint32 watchBundlePool_bytes()
 //-------------------------------------------------------------------------------------
 int32 watchAddressPool_size()
 {
-	return static_cast<int>(Network::Address::ObjPool().objects().size());
+	return (int)Network::Address::ObjPool().objects().size();
 }
 
 int32 watchAddressPool_max()
@@ -83,7 +101,7 @@ uint32 watchAddressPool_bytes()
 //-------------------------------------------------------------------------------------
 int32 watchMemoryStreamPool_size()
 {
-	return static_cast<int>(MemoryStream::ObjPool().objects().size());
+	return (int)MemoryStream::ObjPool().objects().size();
 }
 
 int32 watchMemoryStreamPool_max()
@@ -117,7 +135,7 @@ uint32 watchMemoryStreamPool_bytes()
 //-------------------------------------------------------------------------------------
 int32 watchTCPPacketPool_size()
 {
-	return static_cast<int>(Network::TCPPacket::ObjPool().objects().size());
+	return (int)Network::TCPPacket::ObjPool().objects().size();
 }
 
 int32 watchTCPPacketPool_max()
@@ -151,7 +169,7 @@ uint32 watchTCPPacketPool_bytes()
 //-------------------------------------------------------------------------------------
 int32 watchTCPPacketReceiverPool_size()
 {
-	return static_cast<int>(Network::TCPPacketReceiver::ObjPool().objects().size());
+	return (int)Network::TCPPacketReceiver::ObjPool().objects().size();
 }
 
 int32 watchTCPPacketReceiverPool_max()
@@ -185,7 +203,7 @@ uint32 watchTCPPacketReceiverPool_bytes()
 //-------------------------------------------------------------------------------------
 int32 watchUDPPacketPool_size()
 {
-	return static_cast<int>(Network::UDPPacket::ObjPool().objects().size());
+	return (int)Network::UDPPacket::ObjPool().objects().size();
 }
 
 int32 watchUDPPacketPool_max()
@@ -219,7 +237,7 @@ uint32 watchUDPPacketPool_bytes()
 //-------------------------------------------------------------------------------------
 int32 watchUDPPacketReceiverPool_size()
 {
-	return static_cast<int>(Network::UDPPacketReceiver::ObjPool().objects().size());
+	return (int)Network::UDPPacketReceiver::ObjPool().objects().size();
 }
 
 int32 watchUDPPacketReceiverPool_max()
@@ -253,7 +271,7 @@ uint32 watchUDPPacketReceiverPool_bytes()
 //-------------------------------------------------------------------------------------
 int32 watchEndPointPool_size()
 {
-	return static_cast<int>(Network::EndPoint::ObjPool().objects().size());
+	return (int)Network::EndPoint::ObjPool().objects().size();
 }
 
 int32 watchEndPointPool_max()
@@ -287,7 +305,7 @@ uint32 watchEndPointPool_bytes()
 //-------------------------------------------------------------------------------------
 int32 watchChannelPool_size()
 {
-	return static_cast<int>(Network::Channel::ObjPool().objects().size());
+	return (int)Network::Channel::ObjPool().objects().size();
 }
 
 int32 watchChannelPool_max()
@@ -384,7 +402,7 @@ std::string watch_tracelogs()
 			Watchers::WATCHER_MAP::iterator fiter = watchers.find(pointName);
 			if (fiter != watchers.end())
 				continue;
-
+			
 			WATCH_OBJECT(fmt::format("objectPools/{}/{}", pathName, pointName).c_str(), oiter->second.count);
 		}
 	}

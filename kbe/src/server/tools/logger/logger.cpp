@@ -1,8 +1,28 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "logger.h"
 #include "logger_interface.h"
+#include "helper/runtime_watcher.h"
+#include <patchlevel.h>
 #include "network/common.h"
 #include "network/tcp_packet.h"
 #include "network/udp_packet.h"
@@ -10,6 +30,7 @@
 #include "network/bundle_broadcast.h"
 #include "thread/threadpool.h"
 #include "server/components.h"
+#include "server/plugin_runtime.h"
 #include <sstream>
 #include "server/telnet_server.h"
 #include "profile.h"	
@@ -55,6 +76,7 @@ Logger::~Logger()
 //-------------------------------------------------------------------------------------		
 bool Logger::initializeWatcher()
 {
+	initializeRuntimeWatcher(PY_VERSION);
 	ProfileVal::setWarningPeriod(stampsPerSecond() / g_kbeSrvConfig.gameUpdateHertz());
 
 	WATCH_OBJECT("stats/totalNumlogs", &totalNumlogs);
@@ -115,7 +137,8 @@ bool Logger::inInitialize()
 //-------------------------------------------------------------------------------------
 bool Logger::initializeEnd()
 {
-	PythonApp::initializeEnd();
+	if (!PythonApp::initializeEnd())
+		return false;
 
 	// 由于logger接收其他app的log，如果跟踪包输出将会非常卡。
 	Network::g_trace_packet = 0;
@@ -146,7 +169,10 @@ bool Logger::initializeEnd()
 		g_kbeSrvConfig.getLogger().telnet_port);
 
 	Components::getSingleton().extraData4(pTelnetServer_->port());
-	return ret;
+	if (!ret)
+		return false;
+
+	return PluginRuntime::instance().onComponentReady(true);
 }
 
 //-------------------------------------------------------------------------------------
@@ -305,14 +331,15 @@ void Logger::writeLog(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 				Py_ssize_t size = 0;
 				const char* data = PyUnicode_AsUTF8AndSize(pyResult, &size);
 
-				if (size > 0)
+				if (data)
 				{
-					if (data)
-						sLog.assign(data, size);
+					sLog.assign(data, size);
+					// 实时订阅和历史回放都从日志对象取文本，空字符串也要替换原文。
+					pLogItem->logstream.str(sLog);
 				}
 				else
 				{
-					sLog = "";
+					SCRIPT_ERROR_CHECK();
 				}
 			}
 
@@ -340,9 +367,11 @@ void Logger::writeLog(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 	}
 
 	LOG_WATCHERS::iterator iter = logWatchers_.begin();
-	for(; iter != logWatchers_.end(); ++iter)
+	while (iter != logWatchers_.end())
 	{
-		iter->second.onMessage(pLogItem);
+		// 查找通道时可能同步注销当前订阅，分发前先保存下一项的位置。
+		LOG_WATCHERS::iterator current = iter++;
+		current->second.onMessage(pLogItem);
 	}
 
 	// 缓存一部分log，提供工具查看log时能快速获取初始上下文
@@ -358,10 +387,12 @@ void Logger::writeLog(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 //-------------------------------------------------------------------------------------
 void Logger::sendInitLogs(LogWatcher& logWatcher)
 {
+	// 回放期间通道可能注销，不能跨多条日志持有订阅表中元素的引用。
+	LogWatcher watcher = logWatcher;
 	std::deque<LOG_ITEM*>::iterator iter = buffered_logs_.begin();
 	for(; iter != buffered_logs_.end(); ++iter)
 	{
-		logWatcher.onMessage((*iter));
+		watcher.onMessage(*iter);
 	}
 }
 
@@ -379,21 +410,38 @@ void Logger::registerLogWatcher(Network::Channel* pChannel, KBEngine::MemoryStre
 		return;
 	}
 
-	pLogwatcher->addr(pChannel->addr());
+	pLogwatcher->addr(pChannel->addr(), pChannel->protocoltype());
 
 	INFO_MSG(fmt::format("Logger::registerLogWatcher: addr={0} is successfully!\n",
 		pChannel->addr().c_str()));
 
 	bool first;
 	s >> first;
+	if (!validateManagementAdminToken(pChannel, s, "registerLogWatcher"))
+	{
+		logWatchers_.erase(pChannel->addr());
+		return;
+	}
 
 	if(first)
 		sendInitLogs(*pLogwatcher);
 }
 
 //-------------------------------------------------------------------------------------
+void Logger::onChannelDeregister(Network::Channel* pChannel)
+{
+	logWatchers_.erase(pChannel->addr());
+	PythonApp::onChannelDeregister(pChannel);
+}
+
+//-------------------------------------------------------------------------------------
 void Logger::deregisterLogWatcher(Network::Channel* pChannel, KBEngine::MemoryStream& s)
 {
+	if (!validateManagementAdminToken(pChannel, s, "deregisterLogWatcher"))
+	{
+		return;
+	}
+
 	logWatchers_.erase(pChannel->addr());
 
 	INFO_MSG(fmt::format("Logger::deregisterLogWatcher: addr={0} is successfully!\n",

@@ -1,10 +1,29 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBENGINE_PROFILE_H
 #define KBENGINE_PROFILE_H
 
 #include "debug_helper.h"
 #include "common/common.h"
+#include "profile_warning_limiter.h"
 #include "common/timer.h"
 #include "common/timestamp.h"
 
@@ -14,6 +33,7 @@ namespace KBEngine
 #if ENABLE_WATCHERS
 
 class ProfileVal;
+class ProfileLatencyWindow;
 
 class ProfileGroup
 {
@@ -53,7 +73,7 @@ private:
 class ProfileVal
 {
 public:
-	ProfileVal(std::string name, ProfileGroup * pGroup = NULL);
+	ProfileVal(std::string name, ProfileGroup * pGroup = NULL, bool collectLatency = false);
 	~ProfileVal();
 
 	bool initializeWatcher();
@@ -96,6 +116,8 @@ public:
 		if (--inProgress_ == 0){
 			lastTime_ = now - lastTime_;
 			sumTime_ += lastTime_;
+			if (pLatencyWindow_)
+				recordLatency(lastTime_, now);
 		}
 
 		lastQuantity_ = qty;
@@ -118,6 +140,7 @@ public:
 			stack.back()->lastIntTime_ = now;
 	}
 
+	
 	INLINE bool stop( const char * filename, int lineNum, uint32 qty = 0);
 
 	INLINE bool running() const;
@@ -139,8 +162,32 @@ public:
 	INLINE uint32 count() const;
 
 	INLINE bool isTooLong() const;
+	void recordLatency(TimeStamp duration, TimeStamp completedAt);
 
-	static void setWarningPeriod(TimeStamp warningPeriod) { warningPeriod_ = warningPeriod; }
+	uint64 latencyCount();
+	double latencyMeanMicros();
+	double latencyP50Micros();
+	double latencyP95Micros();
+	double latencyP99Micros();
+	double latencyP999Micros();
+	double latencyMaxMicros();
+	bool latencyP999Available();
+	uint64 latencyWindowCapacity();
+	double latencyWindowMaxAgeSeconds();
+	uint64 latencyWindowAllocatedBytes();
+	uint64 slowCallCount() const { return warningLimiter_.slowCallCount(); }
+	uint64 warningLogCount() const { return warningLimiter_.warningLogCount(); }
+	uint64 suppressedWarningCount() const { return warningLimiter_.suppressedWarningCount(); }
+	double maxSlowMicros() const;
+
+	static void setWarningPeriod(TimeStamp warningPeriod)
+	{
+		warningPeriod_ = warningPeriod;
+		// A slow call remains observable immediately, while repeated stalls at the same
+		// call site are summarized instead of turning overload into synchronous disk IO.
+		// 首次慢调用仍立即可见；同一调用点的重复阻塞改为汇总，避免过载继续放大同步磁盘 IO。
+		warningLogInterval_ = static_cast<uint64>(10.0 * stampsPerSecondD());
+	}
 
 	// 名称
 	std::string		name_;
@@ -164,13 +211,17 @@ public:
 	uint32			sumQuantity_;	///< The total of all values passed into stop.
 	uint32			count_;			///< The number of times stop has been called.
 
-	// 记录第几次处理, 如递归等
+									// 记录第几次处理, 如递归等
 	int				inProgress_;
 
 	bool			initWatcher_;
+	bool			collectLatencyRequested_;
+	ProfileLatencyWindow*	pLatencyWindow_;
+	ProfileWarningLimiter	warningLimiter_;
 
 private:
 	static TimeStamp warningPeriod_;
+	static TimeStamp warningLogInterval_;
 
 };
 
@@ -205,6 +256,10 @@ private:
 	static ProfileVal _localProfile( NAME );									\
 	ScopedProfile _autoScopedProfile( _localProfile, __FILE__, __LINE__ );
 
+#define AUTO_SCOPED_PROFILE_LATENCY( NAME )								\
+	static ProfileVal _localLatencyProfile( NAME, NULL, true );				\
+	ScopedProfile _autoScopedLatencyProfile( _localLatencyProfile, __FILE__, __LINE__ );
+
 #define SCOPED_PROFILE(PROFILE)													\
 	ScopedProfile PROFILE##_scopedProfile(PROFILE, __FILE__, __LINE__);
 
@@ -220,6 +275,7 @@ uint64 runningTime();
 #else
 
 #define AUTO_SCOPED_PROFILE( NAME )
+#define AUTO_SCOPED_PROFILE_LATENCY( NAME )
 #define STOP_PROFILE_WITH_DATA( PROFILE, DATA )
 #define STOP_PROFILE_WITH_CHECK( PROFILE )
 #define SCOPED_PROFILE(PROFILE)

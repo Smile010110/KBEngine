@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBE_PENDING_LOGIN_MGR_H
 #define KBE_PENDING_LOGIN_MGR_H
@@ -10,6 +28,7 @@
 #include "helper/debug_helper.h"
 #include "server/components.h"
 #include "network/address.h"
+#include "network/common.h"
 
 namespace KBEngine { 
 
@@ -37,6 +56,8 @@ public:
 			lastProcessTime = 0;
 			forceInternalLogin = false;
 			needCheckPassword = true;
+			clientProtocolType = Network::PROTOCOL_TCP;
+			clientChannelEpoch = 0;
 		}
 
 		Network::Address addr;
@@ -51,6 +72,10 @@ public:
 		uint64 deadline;
 		bool forceInternalLogin;
 		bool needCheckPassword;
+		// BaseApp 的数据库查询是异步的；保存传输命名空间和生命周期号，避免回调时仅凭地址命中重号或复用的 Channel。
+		// BaseApp database queries are asynchronous; preserve transport namespace and lifetime identity so callbacks cannot bind a colliding or reused Channel by address alone.
+		Network::ProtocolType clientProtocolType;
+		uint64 clientChannelEpoch;
 	};
 
 	typedef KBEUnordered_map<std::string, PLInfos*> PTINFO_MAP;

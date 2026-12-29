@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 
 #include "packet_sender.h"
@@ -43,20 +61,25 @@ PacketSender::~PacketSender()
 //-------------------------------------------------------------------------------------
 Channel* PacketSender::getChannel()
 {
+	const ProtocolType expectedProtocol = type() == UDP_PACKET_SENDER ? PROTOCOL_UDP : PROTOCOL_TCP;
 	if (pChannel_)
 	{
-		if (pChannel_->isDestroyed())
-			return NULL;
+		if (!pChannel_->isDestroyed() && pChannel_->protocoltype() == expectedProtocol)
+			return pChannel_;
 
-		return pChannel_;
+		pChannel_ = NULL;
 	}
 
-	pChannel_ = pNetworkInterface_->findChannel(pEndpoint_->addr());
+	// Keep sender binding in the same transport namespace as its receiver peer;
+	// address-only lookup is ambiguous when TCP and KCP reuse a numeric port.
+	// sender 必须与 receiver 使用相同的传输命名空间；当 TCP 与 KCP 复用
+	// 数值端口时，仅地址查找存在歧义。
+	pChannel_ = pNetworkInterface_->findChannel(pEndpoint_->addr(), expectedProtocol);
 	return pChannel_;
 }
 
 //-------------------------------------------------------------------------------------
-int PacketSender::handleOutputNotification(int fd)
+int PacketSender::handleOutputNotification(KBESOCKET fd)
 {
 	processSend(NULL, 0);
 	return 0;
@@ -88,18 +111,13 @@ Reason PacketSender::checkSocketErrors(const EndPoint * pEndpoint)
 	int err;
 	Reason reason;
 
-#if KBE_PLATFORM_UNIX_FAMILY
+#if KBE_PLATFORM != PLATFORM_WIN32
 		err = errno;
 
 		switch (err)
 		{
 			case ECONNREFUSED:	reason = REASON_NO_SUCH_PORT; break;
 			case EAGAIN:		reason = REASON_RESOURCE_UNAVAILABLE; break;
-#if defined(__APPLE__)
-			// On macOS, non-blocking TCP channels may transiently report ENOTCONN
-			// during startup races; treat it as retryable instead of fatal.
-			case ENOTCONN:		reason = REASON_RESOURCE_UNAVAILABLE; break;
-#endif
 			case EPIPE:			reason = REASON_CLIENT_DISCONNECTED; break;
 			case ECONNRESET:	reason = REASON_CLIENT_DISCONNECTED; break;
 			case ENOBUFS:		reason = REASON_TRANSMIT_QUEUE_FULL; break;

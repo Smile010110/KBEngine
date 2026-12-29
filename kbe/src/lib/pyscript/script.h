@@ -1,4 +1,22 @@
-// Copyright 2008-2018 Yolo Technologies, Inc. All Rights Reserved. https://www.comblockengine.com
+/*
+This source file is part of KBEngine
+For the latest info, see http://www.kbengine.org/
+
+Copyright (c) 2008-2018 KBEngine.
+
+KBEngine is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+KBEngine is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+ 
+You should have received a copy of the GNU Lesser General Public License
+along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 #ifndef KBENGINE_SCRIPT_H
 #define KBENGINE_SCRIPT_H
@@ -9,7 +27,6 @@
 #include "scriptobject.h"
 #include "scriptstdouterr.h"
 #include "scriptstdouterrhook.h"
-#include "resmgr/resmgr.h"
 
 namespace KBEngine{ namespace script{
 
@@ -18,10 +35,10 @@ namespace KBEngine{ namespace script{
 #define SCRIPT_PATH													\
 					L"../../res/scripts;"							\
 					L"../../res/scripts/common;"					\
+					L"../../res/scripts/common/PyScript;"			\
 					L"../../res/scripts/common/lib-dynload;"		\
 					L"../../res/scripts/common/DLLs;"				\
 					L"../../res/scripts/common/Lib;"				\
-					L"../../res/scripts/common/PyScript;"				\
 					L"../../res/scripts/common/Lib/site-packages;"	\
 					L"../../res/scripts/common/Lib/dist-packages"
 
@@ -29,18 +46,16 @@ namespace KBEngine{ namespace script{
 #define SCRIPT_PATH													\
 					L"../../res/scripts;"							\
 					L"../../res/scripts/common;"					\
+					L"../../res/scripts/common/PyScript;"			\
 					L"../../res/scripts/common/lib-dynload;"		\
 					L"../../res/scripts/common/DLLs;"				\
 					L"../../res/scripts/common/Lib;"				\
-					L"../../res/scripts/common/PyScript;"				\
 					L"../../res/scripts/common/Lib/site-packages;"	\
-					L"../../res/scripts/common/Lib/dist-packages"	
+					L"../../res/scripts/common/Lib/dist-packages"
 
 #endif
 
 #define APPEND_PYSYSPATH(PY_PATHS)									\
-	std::string venvPath = Resmgr::getSingleton().getEnv().venv_path; \
-	if (venvPath != ""){ PY_PATHS +=  strutil::to_wide_string(venvPath); PY_PATHS += L";";} \
 	std::wstring pySysPaths = SCRIPT_PATH;							\
 	wchar_t* pwpySysResPath = strutil::char2wchar(const_cast<char*>(Resmgr::getSingleton().getPySysResPath().c_str()));	\
 	strutil::kbe_replace(pySysPaths, L"../../res/", pwpySysResPath);\
@@ -53,9 +68,9 @@ PyObject * PyTuple_FromStringVector(const std::vector< std::string > & v);
 template<class T>
 PyObject * PyTuple_FromIntVector(const std::vector< T > & v)
 {
-	Py_ssize_t sz = static_cast<Py_ssize_t>(v.size());
+	int sz = v.size();
 	PyObject * t = PyTuple_New( sz );
-	for (Py_ssize_t i = 0; i < sz; ++i)
+	for (int i = 0; i < sz; ++i)
 	{
 		PyTuple_SetItem( t, i, PyLong_FromLong( v[i] ) );
 	}
@@ -66,9 +81,9 @@ PyObject * PyTuple_FromIntVector(const std::vector< T > & v)
 template<>
 inline PyObject * PyTuple_FromIntVector<int64>(const std::vector< int64 > & v)
 {
-	Py_ssize_t sz = static_cast<Py_ssize_t>(v.size());
+	int sz = (int)v.size();
 	PyObject * t = PyTuple_New( sz );
-	for (Py_ssize_t i = 0; i < sz; ++i)
+	for (int i = 0; i < sz; ++i)
 	{
 		PyTuple_SetItem( t, i, PyLong_FromLongLong( v[i] ) );
 	}
@@ -79,9 +94,9 @@ inline PyObject * PyTuple_FromIntVector<int64>(const std::vector< int64 > & v)
 template<>
 inline PyObject * PyTuple_FromIntVector<uint64>(const std::vector< uint64 > & v)
 {
-	Py_ssize_t sz = static_cast<Py_ssize_t>(v.size());
+	int sz = (int)v.size();
 	PyObject * t = PyTuple_New( sz );
-	for (Py_ssize_t i = 0; i < sz; ++i)
+	for (int i = 0; i < sz; ++i)
 	{
 		PyTuple_SetItem( t, i, PyLong_FromUnsignedLongLong( v[i] ) );
 	}
