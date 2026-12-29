@@ -1,9 +1,0 @@
-<Project Sdk="Godot.NET.Sdk/4.4.1">
-  <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
-    <EnableDynamicLoading>true</EnableDynamicLoading>
-  </PropertyGroup>
-  <Target Name="CheckGeneratedSdk" BeforeTargets="CoreCompile" Condition="!Exists('SDK/KBEngine/PlayerBase.cs') Or !Exists('SDK/KBEngine/GodotKBEMain.cs')">
-    <Error Text="Missing KBEngine SDK. Run ..\base_assets\scripts\gensdk.bat first." />
-  </Target>
-</Project>
