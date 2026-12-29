@@ -46,6 +46,20 @@ add_test(NAME runtime.kbcmd_version
 )
 set_tests_properties(runtime.kbcmd_version PROPERTIES LABELS "runtime;smoke")
 
+# Rust is optional for the engine build. The SDK test builds an isolated offline crate.
+find_program(KBE_CARGO_EXECUTABLE cargo)
+if(KBE_CARGO_EXECUTABLE)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME runtime.kbcmd_rust_sdk
+            COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/rust_sdk/run.py"
+                "${KBE_RUNTIME_BIN_DIR}/kbcmd${CMAKE_EXECUTABLE_SUFFIX}"
+        )
+        set_tests_properties(runtime.kbcmd_rust_sdk PROPERTIES LABELS "rust;sdk;runtime" TIMEOUT 210)
+    endif()
+endif()
+
 add_test(NAME runtime.kbcmd_script_check
     COMMAND "${CMAKE_COMMAND}"
         "-DKBE_EXECUTABLE=${KBE_RUNTIME_BIN_DIR}/kbcmd${CMAKE_EXECUTABLE_SUFFIX}"

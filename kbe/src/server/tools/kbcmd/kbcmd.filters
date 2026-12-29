@@ -27,9 +27,6 @@
     <ClCompile Include="kbcmd.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-<<<<<<<< HEAD:kbe/src/server/cellappmgr/cellappmgr.vcxproj.filters
-    <ClCompile Include="space_viewer.cpp">
-========
     <ClCompile Include="profile.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -45,8 +42,10 @@
     <ClCompile Include="client_sdk_gdscript.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="client_sdk_rust.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="client_sdk_typescript.cpp">
->>>>>>>> master:kbe/src/server/tools/kbcmd/kbcmd.filters
       <Filter>Source Files</Filter>
     </ClCompile>
   </ItemGroup>
@@ -73,6 +72,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="client_sdk_gdscript.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="client_sdk_rust.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="client_sdk_typescript.h">

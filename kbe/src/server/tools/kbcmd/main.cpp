@@ -245,7 +245,7 @@ int process_make_client_sdk(int argc, char* argv[], const std::string clientType
 		try
 		{
 			// 先检查目标语言能否表示这些定义，校验失败时保留上次生成的 SDK。
-			if (pClientSDK->validateDefinitions())
+			if (pClientSDK->validateOutputPath(path) && pClientSDK->validateDefinitions())
 			{
 				if (script::PyPlatform::pathExists(path) && !script::PyPlatform::rmdir(path))
 					ERROR_MSG(fmt::format("app::initialize(): delete directorys({}) error!\n", path));
@@ -428,6 +428,7 @@ int process_help(int argc, char* argv[])
 	printf("\tkbcmd.exe --clientsdk=cxx --outpath=c:/cxx_kbesdk\n");
 	printf("\tkbcmd.exe --clientsdk=typescript --outpath=c:/typescript_kbesdk\n");
 	printf("\tkbcmd.exe --clientsdk=gdscript --outpath=c:/gdscript_kbesdk\n");
+	printf("\tkbcmd.exe --clientsdk=rust --outpath=c:/rust_kbesdk\n");
 
 	printf("\n--getuid\n");
 	printf("\tReturns the ID of the server group.\n");

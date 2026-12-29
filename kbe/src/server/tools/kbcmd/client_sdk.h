@@ -47,6 +47,7 @@ public:
 	}
 
 	virtual bool validateDefinitions() const { return true; }
+	virtual bool validateOutputPath(const std::string&) const { return true; }
 	virtual bool create(const std::string& path);
 
 	virtual void onCreateEntityModuleFileName(const std::string& moduleName);

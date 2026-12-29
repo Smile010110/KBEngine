@@ -24,6 +24,7 @@ along with KBEngine.  If not, see <http://www.gnu.org/licenses/>.
 #include "client_sdk_cxx.h"
 #include "client_sdk_typescript.h"
 #include "client_sdk_gdscript.h"
+#include "client_sdk_rust.h"
 #include "entitydef/entitydef.h"
 #include "entitydef/scriptdef_module.h"
 #include "entitydef/property.h"
@@ -88,6 +89,9 @@ ClientSDK* ClientSDK::createClientSDK(const std::string& type)
 {
 	std::string lowerType = type;
 	std::transform(lowerType.begin(), lowerType.end(), lowerType.begin(), tolower);
+
+	if (lowerType == "rust")
+		return new ClientSDKRust();
 
 	if (lowerType == "csharp")
 	{

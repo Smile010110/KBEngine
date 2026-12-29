@@ -23,6 +23,7 @@ kbe_add_server_executable(kbcmd KBE_CMD
         client_sdk_csharp.cpp
         client_sdk_cxx.cpp
         client_sdk_gdscript.cpp
+        client_sdk_rust.cpp
         client_sdk_typescript.cpp
         entity_component.cpp
         kbcmd.cpp
