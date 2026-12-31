@@ -29,7 +29,7 @@ def merge_rectangles(points):
     return rectangles
 
 
-def tile_map(columns, rows, blocked):
+def tile_map(columns, rows, blocked, tileset_file):
     if columns <= 0 or rows <= 0 or any(not 0 <= x < columns or not 0 <= y < rows for x, y in blocked):
         raise ValueError("Invalid Tile dimensions or blocked cell")
 
@@ -37,7 +37,7 @@ def tile_map(columns, rows, blocked):
     tile_size = {"tilewidth": "1", "tileheight": "1"}
     root = ET.Element("map", version="1.0", orientation="orthogonal", **size, **tile_size)
     tileset = ET.SubElement(root, "tileset", firstgid="1", name="ground", **tile_size)
-    ET.SubElement(tileset, "image", source="tiles.png", width=str(WATER_GID), height="1")
+    ET.SubElement(tileset, "image", source=tileset_file, width=str(WATER_GID), height="1")
     layer = ET.SubElement(root, "layer", name="layer0", **size)
     data = ET.SubElement(layer, "data", encoding="csv")
     data.text = ",".join(str(WATER_GID if (col, row) in blocked else GROUND_GID) for row in range(rows) for col in range(columns))
